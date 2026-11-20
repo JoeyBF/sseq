@@ -250,6 +250,19 @@ pub fn gpu_available() -> bool {
     false
 }
 
+/// Seconds a GPU takes for the pair-algebra product `sigma(P(r), P(s))` of every pair `(r, s,
+/// degree)` with the persistent walk kernel, as the d2 composites run it, uploads and readback
+/// included. The products are summed into `rows` rows of pair elements; the result is discarded.
+/// For timing the walk against other formulations of the same products.
+#[cfg(feature = "gpu")]
+pub fn gpu_sigma_walk_secs(
+    algebra: &MilnorAlgebra,
+    pairs: &[(PPart, PPart, i32)],
+    rows: usize,
+) -> anyhow::Result<f64> {
+    super::cuda::sigma_walk_secs(algebra, pairs, rows)
+}
+
 /// Kernel launches so far, process-wide (always 0 without the `gpu` feature). For tests, which
 /// check that a batch they compare against [`cpu_multiply_batch`] actually ran on the device.
 pub fn gpu_launches() -> u64 {

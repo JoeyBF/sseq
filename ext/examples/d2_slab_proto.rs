@@ -2,7 +2,11 @@
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use algebra::{Algebra, pair_algebra::PairAlgebra};
+use algebra::{
+    Algebra,
+    milnor_algebra::{PPart, batch},
+    pair_algebra::PairAlgebra,
+};
 use ext::chain_complex::ChainComplex;
 use fp::{blas::cuda::GpuContext, matrix::Matrix, prime::TWO, vector::FpVector};
 use maybe_rayon::prelude::*;
@@ -33,6 +37,7 @@ fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("build") if args.len() == 9 => build(&args[2..]),
         Some("gemm") if args.len() >= 3 => gemm(&args[2], args.get(3).map_or(Ok(5), |v| v.parse())?),
+        Some("xbatch") if args.len() >= 9 => xbatch(&args[2..]),
         Some("sweep") if args.len() >= 3 => {
             sweep(&args[2], args.get(3).map_or(Ok(5), |v| v.parse())?)
         }
@@ -390,5 +395,230 @@ fn sweep(dir: &str, iters: usize) -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// The `xbatch` mode: real slabs shared across many g1, on the GPU, against the walk.
+///
+/// `d2_slab_proto xbatch <store> <max_n> <max_s> <s> <n_lo> <n_hi> <max_slabs> [iters]` takes
+/// every op `x = d(g)_{g1}` of the generators g of row `s` with stem in `n_lo..=n_hi`, and groups
+/// them by slab: `(k, e, S)`, k the op degree and S a basis element of `A_e` in a component of
+/// `d(g1)` of degree e. A slab's rows are all the ops of degree k into any g1 whose `d(g1)` has S
+/// at degree e, so its M counts g1 across bidegrees. Prints the distribution of M over all slabs
+/// (weighted by the walk's products), then for the `max_slabs` slabs of largest M: builds the
+/// slab on the CPU, runs the four products transposed (`slab^T X^T`), checks every entry
+/// against the CPU sum, and times the walk kernel on the same products (each `(R, S)` once per
+/// g2 whose component holds S, as the composite takes it) in one launch.
+fn xbatch(args: &[String]) -> anyhow::Result<()> {
+    use std::collections::HashSet;
+
+    let store = std::path::PathBuf::from(&args[0]);
+    let max = Bidegree::n_s(args[1].parse()?, args[2].parse()?);
+    let s: i32 = args[3].parse()?;
+    let (n_lo, n_hi): (i32, i32) = (args[4].parse()?, args[5].parse()?);
+    let max_slabs: usize = args[6].parse()?;
+    let iters: usize = args.get(7).map_or(Ok(3), |v| v.parse())?;
+
+    let start = Instant::now();
+    let res = Arc::new(ext::utils::construct("S_2@milnor", Some(store))?);
+    res.compute_through_stem(max);
+    let algebra = res.algebra();
+    eprintln!("XBATCH open_s={:.1}", start.elapsed().as_secs_f64());
+    let (d, d_below) = (res.differential(s), res.differential(s - 1));
+    let (module, mid, bot) = (res.module(s), res.module(s - 1), res.module(s - 2));
+
+    // Every op of the band: (g1, k, x).
+    type Key = (i32, usize);
+    let mut rows: Vec<(Key, i32, FpVector)> = Vec::new();
+    for t in n_lo + s..=n_hi + s {
+        if !res.has_computed_bidegree(Bidegree::s_t(s, t)) {
+            continue;
+        }
+        for g in 0..module.number_of_gens_in_degree(t) {
+            let dg = d.output(t, g);
+            for (g1d, g1i, _, x) in mid.iter_slices(t, dg.as_slice()) {
+                if !x.is_zero() {
+                    let mut v = FpVector::new(TWO, x.len());
+                    v.as_slice_mut().add(x, 1);
+                    rows.push(((g1d, g1i), t - g1d, v));
+                }
+            }
+        }
+    }
+    // Per g1: (e, S, how many components of degree e hold S).
+    let g1s: HashSet<Key> = rows.iter().map(|r| r.0).collect();
+    let g1_data: HashMap<Key, Vec<(i32, usize, u32)>> = g1s
+        .into_iter()
+        .map(|(g1d, g1i)| {
+            let dg1 = d_below.output(g1d, g1i);
+            let mut m: HashMap<(i32, usize), u32> = HashMap::new();
+            for (g2d, _, _, y) in bot.iter_slices(g1d, dg1.as_slice()) {
+                for (sidx, _) in y.iter_nonzero() {
+                    *m.entry((g1d - g2d, sidx)).or_default() += 1;
+                }
+            }
+            ((g1d, g1i), m.into_iter().map(|((e, si), c)| (e, si, c)).collect())
+        })
+        .collect();
+    // Per slab: M (rows) and the walk's products.
+    let mut slabs: HashMap<(i32, i32, usize), (u32, u64)> = HashMap::new();
+    for (key, k, x) in &rows {
+        let nnz = x.iter_nonzero().count() as u64;
+        for &(e, sidx, mult) in &g1_data[key] {
+            let entry = slabs.entry((*k, e, sidx)).or_default();
+            entry.0 += 1;
+            entry.1 += nnz * mult as u64;
+        }
+    }
+    let total_pairs: u64 = slabs.values().map(|v| v.1).sum();
+    let mut hist = [0u64; 16];
+    for &(m, p) in slabs.values() {
+        hist[(32 - m.leading_zeros()).min(15) as usize] += p;
+    }
+    eprintln!(
+        "XBATCH row s={s} stems {n_lo}..={n_hi}: {} ops, {} slabs, {total_pairs} walk products",
+        rows.len(),
+        slabs.len()
+    );
+    for (b, p) in hist.iter().enumerate() {
+        if *p > 0 {
+            eprintln!(
+                "XBATCH   M in [{}, {}): {:.3} of the walk's products",
+                1u64 << b.saturating_sub(1),
+                1u64 << b,
+                *p as f64 / total_pairs as f64
+            );
+        }
+    }
+
+    let mut chosen: Vec<((i32, i32, usize), (u32, u64))> = slabs.into_iter().collect();
+    chosen.sort_by_key(|&(key, (m, p))| (std::cmp::Reverse(m), std::cmp::Reverse(p), key));
+    chosen.truncate(max_slabs);
+
+    let gpu0 = GpuContext::new(0)?;
+    let gpu1 = GpuContext::with_acc_bit(0, 1)?;
+    let mut walk_pairs: Vec<(PPart, PPart, i32)> = Vec::new();
+    let (mut gemm_total, mut bad_total, mut useful_macs) = (0.0, 0usize, 0f64);
+    for &((k, e, sidx), (m, p)) in &chosen {
+        let deg = k + e;
+        let dim_k = algebra.dimension(k);
+        let s_part = algebra.basis_element_from_index(e, sidx).p_part;
+        // The slab's rows: every op of degree k into a g1 holding S at degree e, with that g1's
+        // multiplicity of S.
+        let xs: Vec<(&FpVector, u32)> = rows
+            .iter()
+            .filter(|(_, kk, _)| *kk == k)
+            .filter_map(|(key, _, x)| {
+                g1_data[key]
+                    .iter()
+                    .find(|&&(ee, si, _)| ee == e && si == sidx)
+                    .map(|&(_, _, mult)| (x, mult))
+            })
+            .collect();
+        for &(x, mult) in &xs {
+            for (r, _) in x.iter_nonzero() {
+                let r_part = algebra.basis_element_from_index(k, r).p_part;
+                for _ in 0..mult {
+                    walk_pairs.push((r_part, s_part, deg));
+                }
+            }
+        }
+
+        // The slab as term lists per R: product ones, product twos, Y columns.
+        let probe = algebra.new_pair_element(deg);
+        let (o, _, ys) = probe.parts();
+        let dim = o.len();
+        let ylen: usize = ys.iter().flatten().map(|v| v.len()).sum();
+        let terms: Vec<(Vec<usize>, Vec<usize>, Vec<usize>)> = (0..dim_k)
+            .into_maybe_par_iter()
+            .map(|r| {
+                let mut elt = algebra.new_pair_element(deg);
+                algebra.sigma_multiply_basis(&mut elt, 1, k, r, e, sidx);
+                let (ones, twos, ys) = elt.parts();
+                let mut yl = Vec::new();
+                let mut off = 0;
+                for v in ys.iter().flatten() {
+                    yl.extend(v.iter_nonzero().map(|(i, _)| off + i));
+                    off += v.len();
+                }
+                (
+                    ones.iter_nonzero().map(|(i, _)| i).collect(),
+                    twos.iter_nonzero().map(|(i, _)| i).collect(),
+                    yl,
+                )
+            })
+            .collect();
+        // Transposed planes: one row per output column, one column per R.
+        let plane = |n: usize, pick: &dyn Fn(&(Vec<usize>, Vec<usize>, Vec<usize>)) -> &Vec<usize>| {
+            let mut rows: Vec<FpVector> = (0..n).map(|_| FpVector::new(TWO, dim_k)).collect();
+            for (r, t) in terms.iter().enumerate() {
+                for &c in pick(t) {
+                    rows[c].set_entry(r, 1);
+                }
+            }
+            Matrix::from_rows(TWO, rows, dim_k)
+        };
+        let (b0t, b1t, byt) = (plane(dim, &|t| &t.0), plane(dim, &|t| &t.1), plane(ylen, &|t| &t.2));
+        let mm = xs.len();
+        let mut xt_rows: Vec<FpVector> = (0..dim_k).map(|_| FpVector::new(TWO, mm)).collect();
+        for (g, (x, _)) in xs.iter().enumerate() {
+            for (r, _) in x.iter_nonzero() {
+                xt_rows[r].set_entry(g, 1);
+            }
+        }
+        let xt = Matrix::from_rows(TWO, xt_rows, mm);
+
+        let (p0, t0) = b0t.cuda_mul_timed(&gpu0, &xt, iters)?;
+        let (p0b1, t1) = b0t.cuda_mul_timed(&gpu1, &xt, iters)?;
+        let (p1, t2) = b1t.cuda_mul_timed(&gpu0, &xt, iters)?;
+        let (py, t3) = byt.cuda_mul_timed(&gpu0, &xt, iters)?;
+        let gemm = t0 + t1 + t2 + t3;
+
+        // Check against the CPU sum over R in x of the slab's terms.
+        let mut bad = 0usize;
+        for (g, (x, _)) in xs.iter().enumerate() {
+            let (mut want4, mut wanty) = (vec![0u8; dim], vec![0u8; ylen]);
+            for (r, _) in x.iter_nonzero() {
+                let (ones, twos, yl) = &terms[r];
+                for &c in ones {
+                    want4[c] = (want4[c] + 1) % 4;
+                }
+                for &c in twos {
+                    want4[c] = (want4[c] + 2) % 4;
+                }
+                for &c in yl {
+                    wanty[c] ^= 1;
+                }
+            }
+            for c in 0..dim {
+                let got = p0.row(c).entry(g) + 2 * ((p0b1.row(c).entry(g) + p1.row(c).entry(g)) % 2);
+                bad += (got != want4[c] as u32) as usize;
+            }
+            for c in 0..ylen {
+                bad += (py.row(c).entry(g) != wanty[c] as u32) as usize;
+            }
+        }
+        useful_macs += (mm * dim_k * (2 * dim + ylen)) as f64;
+        gemm_total += gemm;
+        bad_total += bad;
+        println!(
+            "XBATCH slab k={k} e={e} S={sidx} M={m} K={dim_k} N={} walk_products={p} gemm_s={gemm:.6} \
+             mismatches={bad}",
+            2 * dim + ylen
+        );
+    }
+
+    // The walk on the same products, in one launch (warmed first).
+    batch::gpu_sigma_walk_secs(&algebra, &walk_pairs[..walk_pairs.len().min(1000)], 64)?;
+    let walk = batch::gpu_sigma_walk_secs(&algebra, &walk_pairs, 4096)?;
+    println!(
+        "XBATCH total slabs={} walk_products={} walk_s={walk:.4} gemm_s={gemm_total:.4} \
+         walk_over_gemm={:.1} gemm_useful_tmacs={:.0} mismatches={bad_total}",
+        chosen.len(),
+        walk_pairs.len(),
+        walk / gemm_total,
+        useful_macs / gemm_total / 1e12
+    );
+    anyhow::ensure!(bad_total == 0, "{bad_total} entries differ from the CPU");
     Ok(())
 }

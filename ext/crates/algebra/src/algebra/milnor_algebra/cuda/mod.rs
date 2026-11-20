@@ -1002,6 +1002,35 @@ pub(crate) fn sigma_batch(
     Ok((ones, twos))
 }
 
+/// Seconds the device takes for the whole pair-algebra product of every pair `(r, s, degree)`,
+/// uploads and readback included: [`super::batch::gpu_sigma_walk_secs`].
+pub(crate) fn sigma_walk_secs(
+    algebra: &MilnorAlgebra,
+    pairs: &[(PPart, PPart, i32)],
+    rows: usize,
+) -> anyhow::Result<f64> {
+    let Some(max_degree) = pairs.iter().map(|p| p.2).max() else {
+        return Ok(0.0);
+    };
+    let layout = PairLayout::new(algebra, max_degree);
+    let num_cols = pairs.iter().map(|p| layout.bits(p.2)).max().unwrap_or(0);
+    let rows = rows.clamp(1, pairs.len());
+    let items: Vec<SigmaItem> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(r, s, degree))| SigmaItem {
+            r,
+            s,
+            degree,
+            row: (i % rows) as u32,
+            col: 0,
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    sigma_batch(algebra, &layout, PART_PRODUCT | PART_Y, &items, rows, num_cols)?;
+    Ok(start.elapsed().as_secs_f64())
+}
+
 #[cfg(test)]
 mod sigma_tests {
     use std::collections::HashMap;
