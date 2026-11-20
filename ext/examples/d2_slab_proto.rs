@@ -22,7 +22,8 @@ use sseq::coordinates::Bidegree;
 /// - `X B0` with `ACC_BIT = 1` and `X B1`, so that the product terms of `x_g * P(S)` are
 ///   `ones = bit0(X B0)`, `twos = bit1(X B0) + bit0(X B1)`.
 ///
-/// `build` writes `X`, `B0`, `B1`, `BY` and their shapes to `dir`; `gemm` runs the products and
+/// `build` writes `X`, `B0`, `B1`, `BY` and their shapes to `dir`; `sweep` times the Y product in
+/// several shapes (see [`sweep`]); `gemm` runs the products and
 /// checks every entry against the sum of the slab rows R in `x_g` on the CPU, and prints the
 /// kernel-only times beside an estimate of the walk for the same products (the H200 steady-state
 /// fit, 0.557 * D^0.81 ns per pair of total degree D).
@@ -32,6 +33,9 @@ fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("build") if args.len() == 9 => build(&args[2..]),
         Some("gemm") if args.len() >= 3 => gemm(&args[2], args.get(3).map_or(Ok(5), |v| v.parse())?),
+        Some("sweep") if args.len() >= 3 => {
+            sweep(&args[2], args.get(3).map_or(Ok(5), |v| v.parse())?)
+        }
         _ => anyhow::bail!("see the usage in the source"),
     }
 }
@@ -273,5 +277,118 @@ fn gemm(dir: &str, iters: usize) -> anyhow::Result<()> {
         walk_s / gemm_s
     );
     anyhow::ensure!(bad == 0, "{bad} entries differ from the CPU");
+    Ok(())
+}
+
+/// The `sweep` mode: kernel-only times of the Y product over the first `SWEEP_COLS` (default 2^23)
+/// columns of `BY`, in two orientations, `X` replicated R times (M = R m), and column chunks:
+///
+/// - `a`: `X BY`, M rows by the chunk's columns;
+/// - `b`: `BY^T X^T`, the chunk's columns as rows by M columns, so the wide side fills the
+///   kernel's 192-row tiles and the few ops are the narrow side.
+///
+/// Orientation `b` at R = 1 is checked against `a`. Prints, per shape, the times and the useful
+/// multiply-adds per second (M K N, padding excluded).
+fn sweep(dir: &str, iters: usize) -> anyhow::Result<()> {
+    let dir = std::path::Path::new(dir);
+    let meta: Vec<usize> = std::fs::read_to_string(dir.join("meta.txt"))?
+        .split_whitespace()
+        .map(|v| v.parse())
+        .collect::<Result<_, _>>()?;
+    let [_, _, m, dim_k, _, ny, _, _] = meta[..] else {
+        anyhow::bail!("bad meta.txt");
+    };
+    let cols: usize = std::env::var("SWEEP_COLS").map_or(1 << 23, |v| v.parse().unwrap());
+    let cols = cols.min(ny);
+    let x = {
+        let mut f = std::io::BufReader::new(std::fs::File::open(dir.join("x.bin"))?);
+        Matrix::from_bytes(TWO, m, dim_k, &mut f)?
+    };
+    // BY's first `cols` columns.
+    let by = {
+        let mut f = std::io::BufReader::new(std::fs::File::open(dir.join("by.bin"))?);
+        let full = Matrix::from_bytes(TWO, dim_k, ny, &mut f)?;
+        let rows = (0..dim_k)
+            .map(|r| {
+                let mut v = FpVector::new(TWO, cols);
+                v.as_slice_mut().add(full.row(r).restrict(0, cols), 1);
+                v
+            })
+            .collect();
+        Matrix::from_rows(TWO, rows, cols)
+    };
+    let gpu = GpuContext::new(0)?;
+
+    // X replicated R times.
+    let replicate = |r: usize| {
+        let rows = (0..m * r)
+            .map(|i| {
+                let mut v = FpVector::new(TWO, dim_k);
+                v.as_slice_mut().add(x.row(i % m), 1);
+                v
+            })
+            .collect();
+        Matrix::from_rows(TWO, rows, dim_k)
+    };
+    // Rows a..e of the transpose of `mat`: its columns a..e, set bit by set bit.
+    let transpose = |mat: &Matrix, a: usize, e: usize| {
+        let mut rows: Vec<FpVector> = (a..e).map(|_| FpVector::new(TWO, mat.rows())).collect();
+        for r in 0..mat.rows() {
+            for (c, _) in mat.row(r).restrict(a, e).iter_nonzero() {
+                rows[c].set_entry(r, 1);
+            }
+        }
+        Matrix::from_rows(TWO, rows, mat.rows())
+    };
+    let columns = |mat: &Matrix, a: usize, e: usize| {
+        let rows = (0..mat.rows())
+            .map(|r| {
+                let mut v = FpVector::new(TWO, e - a);
+                v.as_slice_mut().add(mat.row(r).restrict(a, e), 1);
+                v
+            })
+            .collect();
+        Matrix::from_rows(TWO, rows, e - a)
+    };
+
+    for chunk in [1usize << 20, 1 << 22] {
+        let starts: Vec<usize> = (0..cols).step_by(chunk).collect();
+        let cbs: Vec<Matrix> = starts
+            .iter()
+            .map(|&a| columns(&by, a, (a + chunk).min(cols)))
+            .collect();
+        let bts: Vec<Matrix> = starts
+            .iter()
+            .map(|&a| transpose(&by, a, (a + chunk).min(cols)))
+            .collect();
+        for r in [1usize, 4, 16, 64] {
+            let xr = replicate(r);
+            let mr = m * r;
+            let xt = transpose(&xr, 0, dim_k);
+            let macs = (mr * dim_k * cols) as f64;
+            let (mut ta, mut tb) = (0.0, 0.0);
+            let mut bad = 0usize;
+            for (cb, bt) in cbs.iter().zip(&bts) {
+                let (pa, da) = xr.cuda_mul_timed(&gpu, cb, iters)?;
+                let (pb, db) = bt.cuda_mul_timed(&gpu, &xt, iters)?;
+                ta += da;
+                tb += db;
+                if r == 1 {
+                    for g in 0..mr {
+                        for c in 0..cb.columns() {
+                            bad += (pa.row(g).entry(c) != pb.row(c).entry(g)) as usize;
+                        }
+                    }
+                }
+            }
+            println!(
+                "SWEEP chunk={chunk} R={r} M={mr} K={dim_k} N={cols} a_s={ta:.6} b_s={tb:.6} \
+                 a_useful_tmacs={:.1} b_useful_tmacs={:.1} b_over_a={:.2} mismatches={bad}",
+                macs / ta / 1e12,
+                macs / tb / 1e12,
+                ta / tb
+            );
+        }
+    }
     Ok(())
 }
