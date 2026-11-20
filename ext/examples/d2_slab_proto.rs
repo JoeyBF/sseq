@@ -493,7 +493,28 @@ fn xbatch(args: &[String]) -> anyhow::Result<()> {
 
     let mut chosen: Vec<((i32, i32, usize), (u32, u64))> = slabs.into_iter().collect();
     chosen.sort_by_key(|&(key, (m, p))| (std::cmp::Reverse(m), std::cmp::Reverse(p), key));
-    chosen.truncate(max_slabs);
+    if std::env::var("XBATCH_PICK").is_ok_and(|v| v == "sample") {
+        // Slabs drawn with probability proportional to their walk products (seeded), so the
+        // sample weighs slabs as the composite's cost does.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut cum = Vec::with_capacity(chosen.len());
+        let mut acc = 0u64;
+        for &(_, (_, p)) in &chosen {
+            acc += p;
+            cum.push(acc);
+        }
+        let mut picked = std::collections::BTreeSet::new();
+        while picked.len() < max_slabs.min(chosen.len()) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let target = seed % acc;
+            picked.insert(cum.partition_point(|&c| c <= target));
+        }
+        chosen = picked.into_iter().map(|i| chosen[i]).collect();
+    } else {
+        chosen.truncate(max_slabs);
+    }
 
     let gpu0 = GpuContext::new(0)?;
     let gpu1 = GpuContext::with_acc_bit(0, 1)?;
