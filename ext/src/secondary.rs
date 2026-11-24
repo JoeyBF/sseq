@@ -6,7 +6,7 @@ use algebra::{
         FreeModule, Module,
         homomorphism::{FreeModuleHomomorphism, ModuleHomomorphism},
     },
-    pair_algebra::PairAlgebra,
+    pair_algebra::{AJob, PairAlgebra, SigmaJob},
 };
 use bivec::BiVec;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -150,17 +150,20 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
         let dx = d1.output(gen_degree, gen_idx);
         let algebra = self.algebra();
 
-        for (gen_deg1, gen_idx1, op_deg1, slice1) in
-            middle.iter_slices(gen_degree - d1.degree_shift(), dx.as_slice())
-        {
-            if slice1.is_zero() {
-                continue;
-            }
-            if gen_deg1 < d0.degree_shift() {
-                continue;
-            }
-            let dy = d0.output(gen_deg1, gen_idx1);
+        // The components of d(g) by g1, with d(g1) for each, kept alive while the jobs borrow them.
+        let parts: Vec<_> = middle
+            .iter_slices(gen_degree - d1.degree_shift(), dx.as_slice())
+            .filter(|&(gen_deg1, _, _, slice1)| !slice1.is_zero() && gen_deg1 >= d0.degree_shift())
+            .map(|(gen_deg1, gen_idx1, op_deg1, slice1)| {
+                (gen_deg1, op_deg1, slice1, d0.output(gen_deg1, gen_idx1))
+            })
+            .collect();
 
+        // One job per (g1, g2) pair; targets are the g2 hit, in order of first appearance.
+        let mut targets: Vec<(i32, usize)> = Vec::new();
+        let mut index: std::collections::HashMap<(i32, usize), usize> = Default::default();
+        let mut jobs = Vec::new();
+        for (gen_deg1, op_deg1, slice1, dy) in &parts {
             for (gen_deg2, gen_idx2, op_deg2, slice2) in self
                 .target
                 .iter_slices(gen_deg1 - d0.degree_shift(), dy.as_slice())
@@ -168,21 +171,56 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
                 if slice2.is_zero() {
                     continue;
                 }
-                let degree = self.degree;
-                algebra.sigma_multiply(
-                    self.composite[gen_deg2][gen_idx2]
-                        .get_or_insert_with(|| algebra.new_pair_element(degree - gen_deg2)),
+                let target = *index.entry((gen_deg2, gen_idx2)).or_insert_with(|| {
+                    targets.push((gen_deg2, gen_idx2));
+                    targets.len() - 1
+                });
+                jobs.push(SigmaJob {
+                    target,
                     coeff,
-                    op_deg1,
-                    slice1,
-                    op_deg2,
-                    slice2,
-                )
+                    r_degree: *op_deg1,
+                    r: *slice1,
+                    s_degree: op_deg2,
+                    s: slice2,
+                });
             }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+
+        // Accumulate into the existing composites (taken out and put back) or new elements.
+        let degree = self.degree;
+        let mut results: Vec<A::Element> = targets
+            .iter()
+            .map(|&(gen_deg2, gen_idx2)| {
+                self.composite[gen_deg2][gen_idx2]
+                    .take()
+                    .unwrap_or_else(|| algebra.new_pair_element(degree - gen_deg2))
+            })
+            .collect();
+        algebra.sigma_multiply_batch(&mut results, &jobs);
+        for (&(gen_deg2, gen_idx2), elt) in targets.iter().zip(results) {
+            self.composite[gen_deg2][gen_idx2] = Some(elt);
         }
     }
 
-    pub fn act(&self, mut result: FpSliceMut, coeff: u32, op_degree: i32, op: FpSlice) {
+    /// Add `coeff` times the action of `op` on this composite into `result`.
+    pub fn act(&self, result: FpSliceMut, coeff: u32, op_degree: i32, op: FpSlice) {
+        let mut jobs = Vec::new();
+        self.act_jobs(coeff, op_degree, op, 0, &mut jobs);
+        self.algebra().a_multiply_batch(result, &jobs);
+    }
+
+    /// The [`AJob`]s of [`Self::act`], with offsets shifted by `base`.
+    fn act_jobs<'a>(
+        &'a self,
+        coeff: u32,
+        op_degree: i32,
+        op: FpSlice<'a>,
+        base: usize,
+        jobs: &mut Vec<AJob<'a, A::Element>>,
+    ) {
         let algebra = self.algebra();
         for (gen_deg, row) in self.composite.iter_enum() {
             let module_op_deg = self.degree - gen_deg;
@@ -196,20 +234,18 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
                     assert!(A::element_is_zero(c));
                     continue;
                 }
-
                 let offset =
                     self.target
                         .generator_offset(self.degree + op_degree - 1, gen_deg, gen_idx);
-                let len = algebra.dimension(module_op_deg + op_degree - 1);
-
-                algebra.a_multiply(
-                    result.slice_mut(offset, offset + len),
+                jobs.push(AJob {
+                    offset: base + offset,
+                    len: algebra.dimension(module_op_deg + op_degree - 1),
                     coeff,
-                    op_degree,
-                    op,
-                    module_op_deg,
-                    c,
-                );
+                    r_degree: op_degree,
+                    r: op,
+                    s_degree: module_op_deg,
+                    s: c,
+                });
             }
         }
     }
@@ -322,6 +358,8 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
         elt: FpSlice,
         full: bool,
     ) {
+        // Every composite's terms go into one batch.
+        let mut jobs = Vec::new();
         for (gen_deg, gen_idx, op_deg, slice) in self.source.iter_slices(elt_degree, elt) {
             if gen_deg < self.composites.min_degree() {
                 continue;
@@ -332,8 +370,9 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
             if slice.is_zero() {
                 continue;
             }
-            self.composites[gen_deg][gen_idx].act(result.copy(), coeff, op_deg, slice);
+            self.composites[gen_deg][gen_idx].act_jobs(coeff, op_deg, slice, 0, &mut jobs);
         }
+        self.source.algebra().a_multiply_batch(result.copy(), &jobs);
 
         if full {
             self.homotopies.apply(result, coeff, elt_degree, elt);

@@ -250,6 +250,19 @@ pub fn gpu_available() -> bool {
     false
 }
 
+/// Run a [`sigma_multiply_batch`](crate::pair_algebra::PairAlgebra::sigma_multiply_batch) on the
+/// GPU: `Ok(false)` without trying when there is no device, the batch is too small to be worth a
+/// launch, or a job has a coefficient other than 1 or 3 (-1 mod 4); `Ok(true)` once every job's
+/// product has been added into `results`. On `Err` the results are untouched.
+#[cfg(feature = "gpu")]
+pub fn gpu_sigma_accumulate(
+    algebra: &MilnorAlgebra,
+    results: &mut [crate::pair_algebra::MilnorPairElement],
+    jobs: &[crate::pair_algebra::SigmaJob<'_>],
+) -> anyhow::Result<bool> {
+    super::cuda::sigma_accumulate(algebra, results, jobs)
+}
+
 /// Seconds a GPU takes for the pair-algebra product `sigma(P(r), P(s))` of every pair `(r, s,
 /// degree)` with the persistent walk kernel, as the d2 composites run it, uploads and readback
 /// included. The products are summed into `rows` rows of pair elements; the result is discarded.

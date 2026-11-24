@@ -73,6 +73,23 @@ pub trait PairAlgebra: Algebra {
         }
     }
 
+    /// [`PairAlgebra::sigma_multiply`] of every job, each added into `results[job.target]`.
+    ///
+    /// The default runs the jobs one after another; an algebra may batch them, for instance on a
+    /// GPU. The result is the same either way.
+    fn sigma_multiply_batch(&self, results: &mut [Self::Element], jobs: &[SigmaJob<'_>]) {
+        for job in jobs {
+            self.sigma_multiply(
+                &mut results[job.target],
+                job.coeff,
+                job.r_degree,
+                job.r,
+                job.s_degree,
+                job.s,
+            );
+        }
+    }
+
     /// Compute $A(r, s)$ and write the result to `result`.
     fn a_multiply(
         &self,
@@ -83,6 +100,24 @@ pub trait PairAlgebra: Algebra {
         s_degree: i32,
         s: &Self::Element,
     );
+
+    /// [`PairAlgebra::a_multiply`] of every job, each into `result[job.offset..job.offset +
+    /// job.len]`.
+    ///
+    /// The default runs the jobs one after another; an algebra may batch them, for instance on a
+    /// GPU. The result is the same either way.
+    fn a_multiply_batch(&self, mut result: FpSliceMut, jobs: &[AJob<'_, Self::Element>]) {
+        for job in jobs {
+            self.a_multiply(
+                result.slice_mut(job.offset, job.offset + job.len),
+                job.coeff,
+                job.r_degree,
+                job.r,
+                job.s_degree,
+                job.s,
+            );
+        }
+    }
 
     /// The element p is classified by a filtration on element in Ext of the underlying algebra,
     /// which is represented by an indecomposable in degree 1. This returns the index of said
@@ -95,6 +130,30 @@ pub trait PairAlgebra: Algebra {
         degree: i32,
         buffer: &mut impl io::Read,
     ) -> io::Result<Self::Element>;
+}
+
+/// One product of a [`PairAlgebra::sigma_multiply_batch`]: `coeff * sigma(r) sigma(s)`, added into
+/// the result `target`.
+#[derive(Clone, Copy)]
+pub struct SigmaJob<'a> {
+    pub target: usize,
+    pub coeff: u32,
+    pub r_degree: i32,
+    pub r: FpSlice<'a>,
+    pub s_degree: i32,
+    pub s: FpSlice<'a>,
+}
+
+/// One product of a [`PairAlgebra::a_multiply_batch`]: `A(coeff r, s)`, added into
+/// `result[offset..offset + len]`.
+pub struct AJob<'a, E> {
+    pub offset: usize,
+    pub len: usize,
+    pub coeff: u32,
+    pub r_degree: i32,
+    pub r: FpSlice<'a>,
+    pub s_degree: i32,
+    pub s: &'a E,
 }
 
 use std::cell::RefCell;
@@ -137,6 +196,22 @@ pub struct MilnorPairElement {
 }
 
 impl MilnorPairElement {
+    /// Add `other` (of the same degree): the product terms mod 4, the Y vectors mod 2.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn add_assign(&mut self, other: &Self) {
+        for (i, _) in other.ones.iter_nonzero() {
+            let c = self.ones.entry(i) + 1;
+            self.ones.set_entry(i, c & 1);
+            self.twos.add_basis_element(i, c >> 1);
+        }
+        self.twos.add(&other.twos, 1);
+        for (row, other_row) in self.ys.iter_mut().zip(&other.ys) {
+            for (y, other_y) in row.iter_mut().zip(other_row) {
+                y.add(other_y, 1);
+            }
+        }
+    }
+
     /// The product terms' coefficients mod 4 as the bit planes `(ones, twos)`, and the Y vectors
     /// `ys[k][l]`.
     pub fn parts(&self) -> (&FpVector, &FpVector, &[Vec<FpVector>]) {
@@ -624,6 +699,100 @@ thread_local! {
 
 /// Compute $A(Sq(R), Y_{k, l})$ where $a = Sq(R)$. This queries the cache and computes it using
 /// [`a_y_inner`] if not available.
+/// [`PairAlgebra::a_multiply_batch`] as one [`multiply_batch`]: the terms of
+/// [`MilnorAlgebraInner::a_multiply_impl`] as batch products, `P(r - e_1)` against `twos` and each
+/// basis element of `A(r, Y_kl)` (summed over `r`) against `ys[k][l]`, all into row 0 of `result`.
+///
+/// [`multiply_batch`]: crate::milnor_algebra::batch::multiply_batch
+#[cfg(feature = "gpu")]
+fn a_multiply_batched(
+    algebra: &MilnorAlgebra,
+    inner: &MilnorAlgebraInner<NoExterior>,
+    mut result: FpSliceMut,
+    jobs: &[AJob<'_, MilnorPairElement>],
+) {
+    use crate::milnor_algebra::batch::{BatchProduct, Terms, multiply_batch, narrow};
+
+    let mut products = Vec::new();
+    let mut max_degree = 0;
+    for job in jobs {
+        let s = job.s;
+        assert!(s.ones.is_zero());
+        if job.coeff % 2 == 0 || job.r_degree == 0 {
+            continue;
+        }
+        max_degree = max_degree.max(job.r_degree + job.s_degree);
+        // The twos terms: P(r - e_1) against twos.
+        if !s.twos.is_zero() {
+            let terms = Terms::bits(Arc::new(s.twos.clone()), 0, s.twos.len());
+            for (r_idx, _) in job.r.iter_nonzero() {
+                let mut r = inner.basis_element_from_index(job.r_degree, r_idx);
+                let r1 = r.p_part.get(0);
+                if r1 == 0 {
+                    continue;
+                }
+                r.p_part.set(0, r1 - 1);
+                r.degree -= 1;
+                products.push(BatchProduct {
+                    r_degree: r.degree,
+                    s_degree: job.s_degree,
+                    r_idx: narrow(inner.basis_element_to_index(&r)),
+                    row: 0,
+                    out_offset: narrow(job.offset),
+                    term_indices: terms.clone(),
+                });
+            }
+        }
+        // The Y terms: each basis element of A(r, Y_kl), summed over r, against ys[k][l].
+        for (k, row) in s.ys.iter().enumerate() {
+            for (l, vec) in row.iter().enumerate() {
+                if vec.is_zero() {
+                    continue;
+                }
+                let degree_shift = (1 << k) + (1 << l) - 1;
+                let a_degree = job.r_degree + degree_shift - 1;
+                let mut a_y = FpVector::new(TWO, inner.dimension(a_degree));
+                for (r_idx, c) in job.r.iter_nonzero() {
+                    let r = inner.basis_element_from_index(job.r_degree, r_idx);
+                    a_y_cached(inner, r, k, l, |v| a_y.add(v, c));
+                }
+                if a_y.is_zero() {
+                    continue;
+                }
+                let terms = Terms::bits(Arc::new(vec.clone()), 0, vec.len());
+                for (a_idx, _) in a_y.iter_nonzero() {
+                    products.push(BatchProduct {
+                        r_degree: a_degree,
+                        s_degree: job.s_degree - degree_shift,
+                        r_idx: narrow(a_idx),
+                        row: 0,
+                        out_offset: narrow(job.offset),
+                        term_indices: terms.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if products.is_empty() {
+        return;
+    }
+    inner.compute_seqno_tables(max_degree);
+    let len = result.as_slice().len();
+    let out = multiply_batch(algebra, len, None, 1, &products);
+    if let Some(row) = out.iter_rows().next() {
+        for (w, &word) in row.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let i = w * 32 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                if i < len {
+                    result.add_basis_element(i, 1);
+                }
+            }
+        }
+    }
+}
+
 fn a_y_cached(
     algebra: &MilnorAlgebraInner<NoExterior>,
     a: MilnorElt,
@@ -710,6 +879,50 @@ impl PairAlgebra for MilnorAlgebra {
     /// Answered directly rather than dispatched, so that it stays total at odd primes.
     fn p_tilde(&self) -> usize {
         0
+    }
+
+    /// Large batches run on the GPU when one is available (the `gpu` feature); otherwise, or if
+    /// the device fails, the jobs run one by one on the CPU. Either way the result is the same.
+    fn sigma_multiply_batch(&self, results: &mut [Self::Element], jobs: &[SigmaJob<'_>]) {
+        #[cfg(feature = "gpu")]
+        match super::milnor_algebra::batch::gpu_sigma_accumulate(self, results, jobs) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => eprintln!("[sigma] the GPU batch failed, computing it on the CPU: {e:#}"),
+        }
+        for job in jobs {
+            self.sigma_multiply(
+                &mut results[job.target],
+                job.coeff,
+                job.r_degree,
+                job.r,
+                job.s_degree,
+                job.s,
+            );
+        }
+    }
+
+    /// With a GPU (the `gpu` feature), every term becomes one product of a single
+    /// [`multiply_batch`](crate::milnor_algebra::batch::multiply_batch); otherwise the jobs run one by
+    /// one. Either way the result is the same.
+    fn a_multiply_batch(&self, mut result: FpSliceMut, jobs: &[AJob<'_, Self::Element>]) {
+        #[cfg(feature = "gpu")]
+        if crate::milnor_algebra::batch::gpu_available()
+            && let MilnorAlgebra::Polynomial(inner) = self
+        {
+            a_multiply_batched(self, inner, result, jobs);
+            return;
+        }
+        for job in jobs {
+            self.a_multiply(
+                result.slice_mut(job.offset, job.offset + job.len),
+                job.coeff,
+                job.r_degree,
+                job.r,
+                job.s_degree,
+                job.s,
+            );
+        }
     }
 
     /// See [`PairAlgebra::element_is_zero`].

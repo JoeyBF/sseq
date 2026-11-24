@@ -1002,6 +1002,151 @@ pub(crate) fn sigma_batch(
     Ok((ones, twos))
 }
 
+/// Batches with fewer basis-element pairs than this run on the CPU.
+const SIGMA_MIN_PAIRS: usize = 1 << 14;
+
+/// Basis-element pairs per launch of a [`sigma_accumulate`].
+const SIGMA_CHUNK: usize = 1 << 24;
+
+/// [`super::batch::gpu_sigma_accumulate`].
+pub(crate) fn sigma_accumulate(
+    algebra: &MilnorAlgebra,
+    results: &mut [crate::pair_algebra::MilnorPairElement],
+    jobs: &[crate::pair_algebra::SigmaJob<'_>],
+) -> anyhow::Result<bool> {
+    use crate::pair_algebra::PairAlgebra;
+
+    if !available() || jobs.iter().any(|j| j.coeff % 4 != 1 && j.coeff % 4 != 3) {
+        return Ok(false);
+    }
+    let pairs: usize = jobs
+        .iter()
+        .map(|j| j.r.iter_nonzero().count() * j.s.iter_nonzero().count())
+        .sum();
+    if pairs < SIGMA_MIN_PAIRS {
+        return Ok(false);
+    }
+    // Each target's degree, from its jobs.
+    let mut degree = vec![None; results.len()];
+    for j in jobs {
+        let d = j.r_degree + j.s_degree;
+        anyhow::ensure!(
+            *degree[j.target].get_or_insert(d) == d,
+            "jobs into one target disagree on its degree"
+        );
+    }
+    let max_degree = degree.iter().flatten().copied().max().unwrap_or(0);
+    let layout = PairLayout::new(algebra, max_degree);
+    let num_rows = results.len();
+    let num_cols = degree.iter().flatten().map(|&d| layout.bits(d)).max().unwrap_or(0);
+    let num_limbs = num_limbs(num_cols);
+
+    // The products land in fresh elements first, so that a failure leaves `results` untouched.
+    let mut fresh: Vec<_> = degree
+        .iter()
+        .map(|d| algebra.new_pair_element(d.unwrap_or(0)))
+        .collect();
+    // Coefficient 3 = -1: those jobs run apart and are negated (product terms only; Y is mod 2).
+    for negate in [false, true] {
+        let mut items = Vec::new();
+        let flush = |items: &mut Vec<SigmaItem>, fresh: &mut Vec<_>| -> anyhow::Result<()> {
+            if items.is_empty() {
+                return Ok(());
+            }
+            let (ones, twos) =
+                sigma_batch(algebra, &layout, PART_PRODUCT | PART_Y, items, num_rows, num_cols)?;
+            for (row, elt) in fresh.iter_mut().enumerate() {
+                let Some(d) = degree[row] else { continue };
+                add_row(algebra, &layout, elt, d, &ones, &twos, row * num_limbs, negate);
+            }
+            items.clear();
+            Ok(())
+        };
+        for j in jobs.iter().filter(|j| (j.coeff % 4 == 3) == negate) {
+            for (ri, _) in j.r.iter_nonzero() {
+                let r = algebra.basis_element_from_index(j.r_degree, ri).p_part;
+                for (si, _) in j.s.iter_nonzero() {
+                    let s = algebra.basis_element_from_index(j.s_degree, si).p_part;
+                    items.push(SigmaItem {
+                        r,
+                        s,
+                        degree: j.r_degree + j.s_degree,
+                        row: u32::try_from(j.target).context("too many targets")?,
+                        col: 0,
+                    });
+                    if items.len() == SIGMA_CHUNK {
+                        flush(&mut items, &mut fresh)?;
+                    }
+                }
+            }
+        }
+        flush(&mut items, &mut fresh)?;
+    }
+    for (elt, f) in results.iter_mut().zip(&fresh) {
+        elt.add_assign(f);
+    }
+    Ok(true)
+}
+
+/// Add one output row of a [`sigma_batch`] (its words from `base` in `ones` and `twos`) into the
+/// pair element `elt` of degree `degree`, negating the product terms if `negate`.
+#[allow(clippy::too_many_arguments)]
+fn add_row(
+    algebra: &MilnorAlgebra,
+    layout: &PairLayout,
+    elt: &mut crate::pair_algebra::MilnorPairElement,
+    degree: i32,
+    ones: &[u32],
+    twos: &[u32],
+    base: usize,
+    negate: bool,
+) {
+    let bit = |v: &[u32], c: usize| (v[base + c / 32] >> (c % 32)) & 1;
+    let set_bits = |v: &[u32], start: usize, len: usize, f: &mut dyn FnMut(usize)| {
+        let mut c = start;
+        while c < start + len {
+            let word = v[base + c / 32] >> (c % 32);
+            if word == 0 {
+                c = (c / 32 + 1) * 32;
+                continue;
+            }
+            let next = c + word.trailing_zeros() as usize;
+            if next >= start + len {
+                break;
+            }
+            f(next);
+            c = next + 1;
+        }
+    };
+    let dim = algebra.dimension(degree);
+    let mut product = |c: usize| {
+        let mut v = bit(ones, c) + 2 * bit(twos, c);
+        if negate {
+            v = (4 - v) % 4;
+        }
+        let total = elt.ones.entry(c) + 2 * elt.twos.entry(c) + v;
+        elt.ones.set_entry(c, total & 1);
+        elt.twos.set_entry(c, (total >> 1) & 1);
+    };
+    // A product column needs a visit if either plane has its bit; visit each once.
+    let mut seen = std::collections::BTreeSet::new();
+    set_bits(ones, 0, dim, &mut |c| {
+        seen.insert(c);
+    });
+    set_bits(twos, 0, dim, &mut |c| {
+        seen.insert(c);
+    });
+    for c in seen {
+        product(c);
+    }
+    for (i, row) in elt.ys.iter_mut().enumerate() {
+        for (j, y) in row.iter_mut().enumerate() {
+            let off = layout.y_offset(degree, i, j);
+            set_bits(ones, off, y.len(), &mut |c| y.add_basis_element(c - off, 1));
+        }
+    }
+}
+
 /// Seconds the device takes for the whole pair-algebra product of every pair `(r, s, degree)`,
 /// uploads and readback included: [`super::batch::gpu_sigma_walk_secs`].
 pub(crate) fn sigma_walk_secs(
