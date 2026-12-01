@@ -36,7 +36,7 @@ cudarc = { version = "0.19", optional = true, default-features = false, features
     "dynamic-loading",
 ] }
 # Experiment: the same kernel written in CubeCL.
-cubecl = { version = "=0.11.4", optional = true, default-features = false, features = ["cuda", "cpu", "pliron-dump"] }
+cubecl = { version = "=0.11.4", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -51,7 +51,14 @@ concurrent = ["fp/concurrent", "maybe-rayon/concurrent"]
 odd-primes = ["fp/odd-primes"]
 # Run large batches of Milnor products at p = 2 on an NVIDIA GPU (see `milnor_algebra::batch`).
 gpu = ["dep:cudarc"]
+# The CubeCL port (experiment): pick one or more runtimes. Only the CUDA and CPU runtimes need
+# LLVM (cubecl-llvm); the wgpu ones do not.
 cubecl = ["dep:cubecl"]
+cubecl-cuda = ["cubecl", "cubecl/cuda"]
+cubecl-cpu = ["cubecl", "cubecl/cpu"]
+cubecl-wgpu = ["cubecl", "cubecl/wgpu"]
+cubecl-vulkan = ["cubecl", "cubecl/wgpu-spirv"]
+cubecl-metal = ["cubecl", "cubecl/wgpu-msl"]
 
 [[bench]]
 name = "milnor"

@@ -666,10 +666,12 @@ pub fn multiply_batch(
         );
         // Whole warps per block; on a device without fixed warps, as many units as a cube allows.
         let plane = dev.plane;
+        // `CUBE_THREADS` overrides the block size, e.g. for a device with less shared memory.
+        let threads = std::env::var("CUBE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(THREADS);
         let nt = if plane > 1 {
-            THREADS.next_multiple_of(plane)
+            threads.next_multiple_of(plane)
         } else {
-            THREADS.min(dev.max_units_per_cube as usize)
+            threads.min(dev.max_units_per_cube as usize)
         };
         let grid = std::env::var("CUBE_GRID_PER_SM").ok().and_then(|v| v.parse::<u32>().ok())
             .map_or(dev.grid, |g| g * dev.grid / 21)

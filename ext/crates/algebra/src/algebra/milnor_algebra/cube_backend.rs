@@ -14,11 +14,8 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use cubecl::{
-    cuda::{CudaDevice, CudaRuntime},
-    prelude::*,
-};
 use cubecl::__private::Runtime;
+use cubecl::prelude::*;
 
 use super::{
     MilnorAlgebra, PPart,
@@ -409,15 +406,36 @@ pub(super) struct Device {
     pub(super) tables: Mutex<Option<Arc<Tables>>>,
 }
 
+/// The runtime `CUBE_RUNTIME` names (`cuda`, `vulkan`, `wgpu`, `metal`, `cpu`), or else the first
+/// of those compiled in. A wgpu runtime takes its adapter from `CUBECL_WGPU_DEFAULT_DEVICE` (e.g.
+/// `IntegratedGpu(0)`), else the best one available.
+fn open_client() -> Client {
+    let want = std::env::var("CUBE_RUNTIME").ok();
+    let wants = |name: &str| want.as_deref().is_none_or(|w| w == name);
+    #[cfg(feature = "cubecl-cuda")]
+    if wants("cuda") {
+        eprintln!("[cube] runtime cuda");
+        return cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0));
+    }
+    #[cfg(any(feature = "cubecl-wgpu", feature = "cubecl-vulkan", feature = "cubecl-metal"))]
+    if wants("vulkan") || wants("wgpu") || wants("metal") {
+        let device = cubecl::wgpu::WgpuDevice::default();
+        let client = cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&device);
+        eprintln!("[cube] runtime wgpu: {:?}", client.properties().hardware);
+        return client;
+    }
+    #[cfg(feature = "cubecl-cpu")]
+    if wants("cpu") {
+        eprintln!("[cube] runtime cpu");
+        return cubecl::cpu::CpuRuntime::client(&Default::default());
+    }
+    panic!("CUBE_RUNTIME={want:?} is not compiled in (features cubecl-cuda/-vulkan/-wgpu/-metal/-cpu)");
+}
+
 pub(super) fn device() -> &'static Device {
     static DEVICE: OnceLock<Device> = OnceLock::new();
     DEVICE.get_or_init(|| {
-        // CUBE_CPU runs the kernels on cubecl's CPU backend (no GPU needed).
-        let client = if std::env::var_os("CUBE_CPU").is_some() {
-            cubecl::cpu::CpuRuntime::client(&Default::default())
-        } else {
-            CudaRuntime::client(&CudaDevice::new(0))
-        };
+        let client = open_client();
         let sms = client
             .properties()
             .hardware
