@@ -19,25 +19,25 @@ pub struct SeqnoTables {
 
 impl SeqnoTables {
     /// The tables rank elements of degree at most this.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", feature = "cubecl"))]
     pub(super) fn max_degree(&self) -> i32 {
         self.max_degree
     }
 
     /// The row width of [`Self::g`]: the number of $\xi_i$.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", feature = "cubecl"))]
     pub(super) fn width(&self) -> usize {
         self.width
     }
 
     /// The table, row-major: entry `(e, h)` at `g[e * width + h]`.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", feature = "cubecl"))]
     pub(super) fn g(&self) -> &[usize] {
         &self.g
     }
 
     /// The degrees of the $\xi_i$.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", feature = "cubecl"))]
     pub(super) fn xi(&self) -> &[i32] {
         self.xi
     }

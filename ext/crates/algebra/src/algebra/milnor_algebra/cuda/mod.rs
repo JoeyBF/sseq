@@ -69,6 +69,9 @@ pub static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 /// Batches that failed on the device and were recomputed on the CPU, process-wide.
 pub static FAILURES: AtomicU64 = AtomicU64::new(0);
 
+/// Experiment: nanoseconds from the first launch of a block to its kernels finishing.
+pub static KERNEL_NS: AtomicU64 = AtomicU64::new(0);
+
 /// The walk width of a product of `degree`: the number of $\xi_i$ that can occur, at least 6.
 fn width_for_degree(degree: i32) -> usize {
     let mut n = 0;
@@ -505,6 +508,7 @@ impl Launch<'_> {
             .context("allocating the counter")?;
         let num_limbs = self.num_limbs as u32;
         let out_len = len as u64;
+        let mut first_launch: Option<std::time::Instant> = None;
         for (gi, (group, chunks)) in groups.iter().zip(chunks).enumerate() {
             let kernel = &self.device.kernels[gi];
             for chunk in chunks {
@@ -548,10 +552,24 @@ impl Launch<'_> {
                 // array is as long as the kernel indexes it: items and products by construction,
                 // `out` checked against `out_len` and `num_limbs`, `pp` by the basis covering
                 // every term's degree, `g` and `xi` by the seqno tables covering every product's.
+                let per_launch = std::env::var_os("PER_LAUNCH").is_some();
+                if per_launch && std::env::var_os("PER_LAUNCH_NO_PRESYNC").is_none() {
+                    stream.synchronize()?;
+                }
+                let t_launch = std::time::Instant::now();
+                first_launch.get_or_insert_with(std::time::Instant::now);
                 unsafe { builder.launch(cfg) }
                     .with_context(|| format!("launching {:?}", cfg.grid_dim))?;
+                if per_launch {
+                    stream.synchronize()?;
+                    eprintln!("[per_launch] cuda width {} items {num_items} grid {} {:.4}s", gi + WIDTHS.start(), cfg.grid_dim.0, t_launch.elapsed().as_secs_f64());
+                }
                 LAUNCHES.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if let Some(t0) = first_launch {
+            stream.synchronize().context("kernels")?;
+            KERNEL_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let mut host = self
             .device

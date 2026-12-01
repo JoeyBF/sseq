@@ -35,6 +35,8 @@ cudarc = { version = "0.19", optional = true, default-features = false, features
     "cuda-12080",
     "dynamic-loading",
 ] }
+# Experiment: the same kernel written in CubeCL.
+cubecl = { version = "=0.11.4", optional = true, default-features = false, features = ["cuda", "cpu", "pliron-dump"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -49,6 +51,7 @@ concurrent = ["fp/concurrent", "maybe-rayon/concurrent"]
 odd-primes = ["fp/odd-primes"]
 # Run large batches of Milnor products at p = 2 on an NVIDIA GPU (see `milnor_algebra::batch`).
 gpu = ["dep:cudarc"]
+cubecl = ["dep:cubecl"]
 
 [[bench]]
 name = "milnor"

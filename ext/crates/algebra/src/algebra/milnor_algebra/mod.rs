@@ -17,7 +17,11 @@ mod basis_element;
 pub mod batch;
 mod bialgebra_impl;
 #[cfg(feature = "gpu")]
-mod cuda;
+pub mod cuda;
+#[cfg(feature = "cubecl")]
+pub mod cube_backend;
+#[cfg(feature = "cubecl")]
+pub mod cube_walk;
 mod generated_impl;
 mod kind;
 mod multiplication;
