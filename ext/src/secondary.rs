@@ -55,12 +55,23 @@ pub struct SecondaryComposite<A: PairAlgebra> {
     ///
     /// A composite hits few of the target's generators, and a pair element is many vectors over
     /// the algebra, so the zero ones are not allocated.
-    composite: BiVec<Vec<Option<A::Element>>>,
+    composite: BiVec<Vec<Option<Box<A::Element>>>>,
 }
 
 impl<A: PairAlgebra> SecondaryComposite<A> {
     pub fn algebra(&self) -> Arc<A> {
         self.target.algebra()
+    }
+
+    /// A composite that holds nothing: what [`SecondaryHomotopy`] keeps in memory for a composite
+    /// that lives in the store.
+    fn placeholder(target: Arc<FreeModule<A>>, degree: i32) -> Self {
+        let composite = BiVec::new(target.min_degree());
+        Self {
+            target,
+            degree,
+            composite,
+        }
     }
 
     pub fn new(target: Arc<FreeModule<A>>, degree: i32, hit_generator: bool) -> Self {
@@ -90,7 +101,7 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
             // Zero elements are written out in full, keeping the format dense.
             let mut zero = None;
             for composite in composites {
-                let elt = composite.as_ref().unwrap_or_else(|| {
+                let elt = composite.as_deref().unwrap_or_else(|| {
                     zero.get_or_insert_with(|| algebra.new_pair_element(self.degree - gen_deg))
                 });
                 algebra.element_to_bytes(elt, buffer)?;
@@ -115,7 +126,7 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
             let mut c = Vec::with_capacity(num_gens);
             for _ in 0..num_gens {
                 let elt = algebra.element_from_bytes(degree - t, buffer)?;
-                c.push((!A::element_is_zero(&elt)).then_some(elt));
+                c.push((!A::element_is_zero(&elt)).then(|| Box::new(elt)));
             }
             composite.push(c);
         }
@@ -130,7 +141,7 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
     pub fn finalize(&mut self) {
         for r in self.composite.iter_mut() {
             for r in r.iter_mut().flatten() {
-                A::finalize_element(r);
+                A::finalize_element(r.as_mut());
             }
         }
     }
@@ -196,12 +207,13 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
             .map(|&(gen_deg2, gen_idx2)| {
                 self.composite[gen_deg2][gen_idx2]
                     .take()
+                    .map(|b| *b)
                     .unwrap_or_else(|| algebra.new_pair_element(degree - gen_deg2))
             })
             .collect();
         algebra.sigma_multiply_batch(&mut results, &jobs);
         for (&(gen_deg2, gen_idx2), elt) in targets.iter().zip(results) {
-            self.composite[gen_deg2][gen_idx2] = Some(elt);
+            self.composite[gen_deg2][gen_idx2] = Some(Box::new(elt));
         }
     }
 
@@ -244,7 +256,7 @@ impl<A: PairAlgebra> SecondaryComposite<A> {
                     r_degree: op_degree,
                     r: op,
                     s_degree: module_op_deg,
-                    s: c,
+                    s: &**c,
                 });
             }
         }
@@ -396,11 +408,7 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
             let _ = self.lazy.set((dir.clone(), s));
         }
         let placeholder = |g: BidegreeGenerator| {
-            SecondaryComposite::new(
-                Arc::clone(&self.target),
-                g.t() - self.shift_t,
-                self.hit_generator,
-            )
+            SecondaryComposite::placeholder(Arc::clone(&self.target), g.t() - self.shift_t)
         };
 
         let tracing_span = tracing::Span::current();
