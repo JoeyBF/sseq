@@ -695,7 +695,20 @@ use std::hash::{BuildHasher, Hash, Hasher};
 
 thread_local! {
     static AY_CACHE: RefCell<HashMap<(MilnorElt, (usize, usize)), FpVector>> = RefCell::new(HashMap::default());
+    /// The bytes of vector data in this thread's [`AY_CACHE`].
+    static AY_CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// The most bytes of vector data one thread's [`AY_CACHE`] holds before it is emptied, from
+/// `EXT_AY_CACHE_MIB`. Larger budgets recompute fewer values; each thread has its own cache, so the
+/// memory held is this times the thread count.
+static AY_CACHE_LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("EXT_AY_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024)
+        << 20
+});
 
 /// The most products [`a_multiply_batched`] gathers before evaluating them, from
 /// `EXT_A_BATCH_PRODUCTS`. Larger batches launch fewer, bigger GPU calls; smaller ones hold less host
@@ -822,7 +835,8 @@ fn a_batch_flush(
 }
 
 /// Compute $A(Sq(R), Y_{k, l})$ where $a = Sq(R)$. This queries the cache and computes it using
-/// [`a_y_inner`] if not available.
+/// [`a_y_inner`] if not available, emptying the cache first if the value would take it past
+/// [`AY_CACHE_LIMIT`].
 fn a_y_cached(
     algebra: &MilnorAlgebraInner<NoExterior>,
     a: MilnorElt,
@@ -846,6 +860,14 @@ fn a_y_cached(
             None => {
                 let v = a_y_inner(algebra, a, k, l);
                 f(&v);
+                let bytes = v.len().div_ceil(8);
+                AY_CACHE_BYTES.with(|total| {
+                    if total.get() + bytes > *AY_CACHE_LIMIT {
+                        cache.clear();
+                        total.set(0);
+                    }
+                    total.set(total.get() + bytes);
+                });
                 cache.insert((a, (k, l)), v);
             }
         }
