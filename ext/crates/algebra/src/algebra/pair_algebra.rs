@@ -697,11 +697,21 @@ thread_local! {
     static AY_CACHE: RefCell<HashMap<(MilnorElt, (usize, usize)), FpVector>> = RefCell::new(HashMap::default());
 }
 
-/// Compute $A(Sq(R), Y_{k, l})$ where $a = Sq(R)$. This queries the cache and computes it using
-/// [`a_y_inner`] if not available.
-/// [`PairAlgebra::a_multiply_batch`] as one [`multiply_batch`]: the terms of
+/// The most products [`a_multiply_batched`] gathers before evaluating them, from
+/// `EXT_A_BATCH_PRODUCTS`. Larger batches launch fewer, bigger GPU calls; smaller ones hold less host
+/// memory, which matters because every thread computing an intermediate holds its own batch.
+#[cfg(feature = "gpu")]
+static A_BATCH_PRODUCTS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("EXT_A_BATCH_PRODUCTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1 << 22)
+});
+
+/// [`PairAlgebra::a_multiply_batch`] as [`multiply_batch`]es: the terms of
 /// [`MilnorAlgebraInner::a_multiply_impl`] as batch products, `P(r - e_1)` against `twos` and each
 /// basis element of `A(r, Y_kl)` (summed over `r`) against `ys[k][l]`, all into row 0 of `result`.
+/// The products are evaluated whenever [`A_BATCH_PRODUCTS`] of them have gathered.
 ///
 /// [`multiply_batch`]: crate::milnor_algebra::batch::multiply_batch
 #[cfg(feature = "gpu")]
@@ -711,11 +721,14 @@ fn a_multiply_batched(
     mut result: FpSliceMut,
     jobs: &[AJob<'_, MilnorPairElement>],
 ) {
-    use crate::milnor_algebra::batch::{BatchProduct, Terms, multiply_batch, narrow};
+    use crate::milnor_algebra::batch::{BatchProduct, Terms, narrow};
 
     let mut products = Vec::new();
     let mut max_degree = 0;
     for job in jobs {
+        if products.len() >= *A_BATCH_PRODUCTS {
+            a_batch_flush(algebra, inner, result.copy(), &mut products, max_degree);
+        }
         let s = job.s;
         assert!(s.ones.is_zero());
         if job.coeff % 2 == 0 || job.r_degree == 0 {
@@ -773,12 +786,27 @@ fn a_multiply_batched(
             }
         }
     }
+    a_batch_flush(algebra, inner, result, &mut products, max_degree);
+}
+
+/// Evaluates `products` (of degree at most `max_degree`) into `result` and empties the list.
+#[cfg(feature = "gpu")]
+fn a_batch_flush(
+    algebra: &MilnorAlgebra,
+    inner: &MilnorAlgebraInner<NoExterior>,
+    mut result: FpSliceMut,
+    products: &mut Vec<crate::milnor_algebra::batch::BatchProduct>,
+    max_degree: i32,
+) {
+    use crate::milnor_algebra::batch::multiply_batch;
+
     if products.is_empty() {
         return;
     }
     inner.compute_seqno_tables(max_degree);
     let len = result.as_slice().len();
-    let out = multiply_batch(algebra, len, None, 1, &products);
+    let out = multiply_batch(algebra, len, None, 1, products);
+    products.clear();
     if let Some(row) = out.iter_rows().next() {
         for (w, &word) in row.iter().enumerate() {
             let mut word = word;
@@ -793,6 +821,8 @@ fn a_multiply_batched(
     }
 }
 
+/// Compute $A(Sq(R), Y_{k, l})$ where $a = Sq(R)$. This queries the cache and computes it using
+/// [`a_y_inner`] if not available.
 fn a_y_cached(
     algebra: &MilnorAlgebraInner<NoExterior>,
     a: MilnorElt,
