@@ -2,7 +2,6 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use algebra::module::Module;
 use ext::{
     chain_complex::ChainComplex,
     save::{SaveDirectory, SaveKind},
@@ -28,7 +27,7 @@ fn main() -> anyhow::Result<()> {
     let max = Bidegree::n_s(args[2].parse()?, args[3].parse()?);
     let res = Arc::new(ext::utils::construct("S_2@milnor", Some(PathBuf::from(&args[1])))?);
     res.compute_through_stem(max);
-    let target = res.save_dir().store().expect("the final store").clone();
+    let target = res.save_dir().store().expect("the final store");
 
     for shard in &args[4..] {
         let dir = SaveDirectory::try_from(Some(PathBuf::from(shard)))?;

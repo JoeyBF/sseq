@@ -1616,7 +1616,7 @@ impl SaveKind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SaveDirectory {
     None,
     /// Shared, so that what reads the store later (such as a lazily loaded homomorphism) uses the

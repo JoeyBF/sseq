@@ -264,6 +264,96 @@ pub struct SecondaryHomotopy<A: PairAlgebra> {
     pub homotopies: FreeModuleHomomorphism<FreeModule<A>>,
 
     hit_generator: bool,
+
+    /// Set by [`Self::add_composite`] when the composites live in the store rather than in
+    /// [`Self::composites`] (which then holds empty placeholders): the store and the row `s`.
+    lazy: std::sync::OnceLock<(SaveDirectory, i32)>,
+
+    /// The composites read back from the store in lazy mode.
+    cache: CompositeCache<A>,
+}
+
+/// Whether composites with a save store behind them are kept out of memory: each is written to the
+/// store as it is computed, a placeholder takes its place, and [`SecondaryHomotopy::act`] reads it
+/// back through a [`CompositeCache`]. Set by `EXT_SECONDARY_LAZY_COMPOSITES`.
+static LAZY_COMPOSITES: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("EXT_SECONDARY_LAZY_COMPOSITES").is_some());
+
+/// The byte budget of a [`CompositeCache`], from `EXT_SECONDARY_COMPOSITE_CACHE_GIB` (default 16).
+/// Larger budgets read the store less often and hold more memory.
+static COMPOSITE_CACHE_BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("EXT_SECONDARY_COMPOSITE_CACHE_GIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(16)
+        << 30
+});
+
+/// Composites read back from the store, evicted by the clock rule once their serialized size
+/// passes [`COMPOSITE_CACHE_BYTES`]: an entry read since the hand last passed it is spared once.
+/// Readers hold an `Arc`, so memory in use can exceed the budget by what they are holding.
+struct CompositeCache<A: PairAlgebra> {
+    inner: std::sync::Mutex<CacheInner<A>>,
+}
+
+/// The entries of a [`CompositeCache`]: composite, size and referenced bit by generator, the clock
+/// order, and the total size.
+struct CacheInner<A: PairAlgebra> {
+    map: std::collections::HashMap<(i32, usize), (Arc<SecondaryComposite<A>>, u64, bool)>,
+    order: std::collections::VecDeque<(i32, usize)>,
+    total: u64,
+}
+
+impl<A: PairAlgebra> CompositeCache<A> {
+    /// An empty cache.
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(CacheInner {
+                map: Default::default(),
+                order: Default::default(),
+                total: 0,
+            }),
+        }
+    }
+
+    /// The composite of generator `key`, read with `load` (which returns it and its size) on a
+    /// miss. Concurrent misses on one key may both read it; the first to finish is kept.
+    fn get(
+        &self,
+        key: (i32, usize),
+        load: impl FnOnce() -> (SecondaryComposite<A>, u64),
+    ) -> Arc<SecondaryComposite<A>> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(entry) = inner.map.get_mut(&key) {
+                entry.2 = true;
+                return Arc::clone(&entry.0);
+            }
+        }
+        let (composite, size) = load();
+        let composite = Arc::new(composite);
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.map.get_mut(&key) {
+            entry.2 = true;
+            return Arc::clone(&entry.0);
+        }
+        inner.map.insert(key, (Arc::clone(&composite), size, true));
+        inner.order.push_back(key);
+        inner.total += size;
+        while inner.total > *COMPOSITE_CACHE_BYTES && inner.order.len() > 1 {
+            let victim = inner.order.pop_front().unwrap();
+            let entry = inner.map.get_mut(&victim).unwrap();
+            if entry.2 {
+                entry.2 = false;
+                inner.order.push_back(victim);
+            } else {
+                let size = entry.1;
+                inner.map.remove(&victim);
+                inner.total -= size;
+            }
+        }
+        composite
+    }
 }
 
 impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
@@ -287,6 +377,8 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
             target,
             shift_t,
             hit_generator,
+            lazy: std::sync::OnceLock::new(),
+            cache: CompositeCache::new(),
         }
     }
 
@@ -299,10 +391,25 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
             assert_eq!(d1.degree_shift() + d0.degree_shift(), self.shift_t);
         }
 
+        let lazy = *LAZY_COMPOSITES && dir.store().is_some();
+        if lazy {
+            let _ = self.lazy.set((dir.clone(), s));
+        }
+        let placeholder = |g: BidegreeGenerator| {
+            SecondaryComposite::new(
+                Arc::clone(&self.target),
+                g.t() - self.shift_t,
+                self.hit_generator,
+            )
+        };
+
         let tracing_span = tracing::Span::current();
         let f = |t, idx| {
             let _tracing_guard = tracing_span.enter();
             let g = BidegreeGenerator::s_t(s, t, idx);
+            if lazy && dir.store().unwrap().exists(SaveKind::SecondaryComposite, g) {
+                return placeholder(g);
+            }
             if let Some(store) = dir.store()
                 && let Some(data) = store.read(SaveKind::SecondaryComposite, g).unwrap()
             {
@@ -334,7 +441,7 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
                 store.write(SaveKind::SecondaryComposite, g, &buf).unwrap();
             }
 
-            composite
+            if lazy { placeholder(g) } else { composite }
         };
 
         self.composites.maybe_par_extend(degree, |t| {
@@ -358,8 +465,8 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
         elt: FpSlice,
         full: bool,
     ) {
-        // Every composite's terms go into one batch.
-        let mut jobs = Vec::new();
+        // The composites involved, then every one's terms in one batch.
+        let mut held = Vec::new();
         for (gen_deg, gen_idx, op_deg, slice) in self.source.iter_slices(elt_degree, elt) {
             if gen_deg < self.composites.min_degree() {
                 continue;
@@ -370,7 +477,11 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
             if slice.is_zero() {
                 continue;
             }
-            self.composites[gen_deg][gen_idx].act_jobs(coeff, op_deg, slice, 0, &mut jobs);
+            held.push((self.composite_for_act(gen_deg, gen_idx), op_deg, slice));
+        }
+        let mut jobs = Vec::new();
+        for (composite, op_deg, slice) in &held {
+            composite.act_jobs(coeff, *op_deg, *slice, 0, &mut jobs);
         }
         self.source.algebra().a_multiply_batch(result.copy(), &jobs);
 
@@ -379,8 +490,59 @@ impl<A: PairAlgebra + Send + Sync> SecondaryHomotopy<A> {
         }
     }
 
+    /// The composite of a generator, held in memory.
+    ///
+    /// # Panics
+    ///
+    /// In lazy mode (`EXT_SECONDARY_LAZY_COMPOSITES`), where the composites live in the store.
     pub fn composite(&self, gen_deg: i32, gen_idx: usize) -> &SecondaryComposite<A> {
+        assert!(
+            self.lazy.get().is_none(),
+            "composites are in the store (EXT_SECONDARY_LAZY_COMPOSITES), not in memory"
+        );
         &self.composites[gen_deg][gen_idx]
+    }
+
+    /// The composite of a generator for [`Self::act`]: from memory, or in lazy mode read back from
+    /// the store through the cache.
+    fn composite_for_act(&self, gen_deg: i32, gen_idx: usize) -> HeldComposite<'_, A> {
+        let Some((dir, s)) = self.lazy.get() else {
+            return HeldComposite::Borrowed(&self.composites[gen_deg][gen_idx]);
+        };
+        let g = BidegreeGenerator::s_t(*s, gen_deg, gen_idx);
+        HeldComposite::Cached(self.cache.get((gen_deg, gen_idx), || {
+            let data = dir
+                .store()
+                .expect("lazy composites have a store")
+                .read(SaveKind::SecondaryComposite, g)
+                .unwrap()
+                .unwrap_or_else(|| panic!("composite {g} is not in the store"));
+            let composite = SecondaryComposite::from_bytes(
+                Arc::clone(&self.target),
+                g.t() - self.shift_t,
+                self.hit_generator,
+                &mut &data[..],
+            )
+            .unwrap();
+            (composite, data.len() as u64)
+        }))
+    }
+}
+
+/// A composite for [`SecondaryHomotopy::act`]: borrowed from memory or held from the cache.
+enum HeldComposite<'a, A: PairAlgebra> {
+    Borrowed(&'a SecondaryComposite<A>),
+    Cached(Arc<SecondaryComposite<A>>),
+}
+
+impl<A: PairAlgebra> std::ops::Deref for HeldComposite<'_, A> {
+    type Target = SecondaryComposite<A>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(c) => c,
+            Self::Cached(c) => c,
+        }
     }
 }
 
