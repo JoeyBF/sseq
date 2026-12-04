@@ -1047,6 +1047,9 @@ pub struct LeanLift {
     pub deg: Vec<i32>,
     /// $D_m(g)$ at `d[g][m - 1]`, each sorted.
     pub d: Vec<Vec<Vec<Term>>>,
+    /// The Koszul part $D_0(g) = \sum_l Q_l g_l$, with $g_l$ the generator with $K$ lowered by
+    /// $v_l$; the terms whose $Q_l$ lies above the box are omitted.
+    pub d0: Vec<Vec<Term>>,
 }
 
 impl LeanLift {
@@ -1295,11 +1298,24 @@ impl KoszulLift {
                 vecs
             );
         }
+        let d0 = gens
+            .iter()
+            .map(|g| {
+                let mut v: Vec<Term> = lower(g)
+                    .into_iter()
+                    .filter(|&(l, _)| q_of[l].1 != u32::MAX)
+                    .filter_map(|(l, gl)| Some((*id.get(&gl)?, q_of[l].1, 0)))
+                    .collect();
+                v.sort_unstable();
+                v
+            })
+            .collect();
         LeanLift {
             gens,
             id,
             deg,
             d: d.into_iter().map(|x| x.into_inner().unwrap()).collect(),
+            d0,
         }
     }
 }
