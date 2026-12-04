@@ -167,37 +167,34 @@ impl KoszulLift {
         }
         let q_down = QDown::new(max_h as u32 + 2, |_| max_d, Convention::Xi);
         let memo = ActMemo::default();
-        // The K' whose image under the up-action of s holds k, shared by the threads and emptied
-        // when it passes `UP_CACHE_LIMIT` entries.
-        const UP_CACHE_LIMIT: usize = 1 << 24;
-        let up_cache: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>> = Default::default();
-        let up = |s: PackedXi, k: QMono| -> Arc<[QMono]> {
+        // The up-action of s as the transpose of the down-action: for the monomials K' of one
+        // length and degree, each K the down-action of s takes some K' to, with those K'. Built
+        // once per block and shared by the threads.
+        type Block = FxHashMap<QMono, Vec<QMono>>;
+        let blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<Block>> = Default::default();
+        let up = |s: PackedXi, k: QMono| -> Vec<QMono> {
             if s == 0 {
-                return Arc::from([k]);
+                return vec![k];
             }
-            if let Some(hit) = up_cache.get(&(s, k)) {
-                return Arc::clone(&hit);
-            }
-            let d2 = qdeg(&k) + rdeg(s);
-            let len = qmono_len(&k);
-            let v: Arc<[QMono]> = q_by
-                .get(&(len, d2))
-                .into_iter()
-                .flatten()
-                .filter(|k2| {
-                    q_down.act_memo(s, k2, &memo, 1 << 22).iter().any(|out| {
-                        let mut out = *out;
-                        out[0] += (len - qmono_len(&out)) as u16;
-                        out == k
-                    })
-                })
-                .copied()
-                .collect();
-            if up_cache.len() > UP_CACHE_LIMIT {
-                up_cache.clear();
-            }
-            up_cache.insert((s, k), Arc::clone(&v));
-            v
+            let key = (s, qmono_len(&k), qdeg(&k) + rdeg(s));
+            let block = match blocks.get(&key) {
+                Some(b) => Arc::clone(&b),
+                None => {
+                    let (s, len, d2) = key;
+                    let mut block = Block::default();
+                    for k2 in q_by.get(&(len, d2)).into_iter().flatten() {
+                        for out in q_down.act_memo(s, k2, &memo, 1 << 22).iter() {
+                            let mut out = *out;
+                            out[0] += (len - qmono_len(&out)) as u16;
+                            block.entry(out).or_default().push(*k2);
+                        }
+                    }
+                    let block = Arc::new(block);
+                    blocks.insert(key, Arc::clone(&block));
+                    block
+                }
+            };
+            block.get(&k).cloned().unwrap_or_default()
         };
         let chi = chi_table(max_d);
 
@@ -303,9 +300,9 @@ impl KoszulLift {
                     .as_ref()
                     .map_or(0, |c: &CompactD1| c.terms.iter().map(Vec::len).sum());
             eprintln!(
-                "new_box: {n} D_1 terms; act memo {} entries; up cache {} entries",
+                "new_box: {n} D_1 terms; act memo {} entries; {} up-action blocks",
                 memo.len(),
-                up_cache.len()
+                blocks.len()
             );
         }
 
