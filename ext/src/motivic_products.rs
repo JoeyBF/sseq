@@ -350,8 +350,19 @@ impl<'a> Ktilde<'a> {
     /// The generators of level `h` with degree in `lo..=hi` and stem at most
     /// [`Self::max_stem`].
     pub fn cells(&self, h: i32, lo: i32, hi: i32) -> impl Iterator<Item = u32> + '_ {
+        self.cells_to(h, lo, hi, self.max_stem)
+    }
+
+    /// [`Self::cells`] with stem at most `max_stem` as well.
+    pub fn cells_to(
+        &self,
+        h: i32,
+        lo: i32,
+        hi: i32,
+        max_stem: i32,
+    ) -> impl Iterator<Item = u32> + '_ {
         let deg = &self.lift.deg;
-        let hi = hi.min(self.max_stem + h);
+        let hi = hi.min(self.max_stem.min(max_stem) + h);
         self.by_level
             .get(h as usize)
             .into_iter()
@@ -383,7 +394,7 @@ impl<'a> Ktilde<'a> {
 
     /// The chain map $G = g f$ lifting the cocycle with cells `rep` of level `s`, degree `t`
     /// and weight `w`, through $G_{\mathrm{depth}}$, on generators of degree at most
-    /// `t + extra`.
+    /// `t + extra` and stem at most `max_stem`.
     ///
     /// $f\colon \tilde K \to B(A_\mathbb{C})$ lifts the cocycle along the contracting homotopy
     /// of the normalized bar resolution and $g\colon B(A_\mathbb{C}) \to \tilde K$ along
@@ -397,6 +408,7 @@ impl<'a> Ktilde<'a> {
         (s, t, w): (i32, i32, i32),
         depth: i32,
         extra: i32,
+        max_stem: i32,
     ) -> ChainMap {
         let deg = &self.lift.deg;
         let mut levels: Vec<FxHashMap<u32, Vec<Cell>>> = vec![
@@ -407,7 +419,7 @@ impl<'a> Ktilde<'a> {
         ];
         for i in 1..=depth {
             let prev = &levels[i as usize - 1];
-            let cells: Vec<u32> = self.cells(s + i, t, t + extra).collect();
+            let cells: Vec<u32> = self.cells_to(s + i, t, t + extra, max_stem).collect();
             let next: FxHashMap<u32, Vec<Cell>> = cells
                 .as_slice()
                 .into_maybe_par_iter()
@@ -638,7 +650,12 @@ impl Ring {
                     .map(|&y| classes[y as usize].t)
                     .max()
                     .unwrap();
-                let g = k.lift_cocycle(&cx.rep, (cx.h, cx.t, cx.w), depth, extra);
+                let reach = partners
+                    .iter()
+                    .map(|&y| classes[y as usize].n())
+                    .max()
+                    .unwrap();
+                let g = k.lift_cocycle(&cx.rep, (cx.h, cx.t, cx.w), depth, extra, cx.n() + reach);
                 lifts += 1;
                 lifted_cells += g.levels.iter().map(FxHashMap::len).sum::<usize>();
                 let results: Vec<(u32, Vec<(u32, u32)>)> = partners
