@@ -169,16 +169,22 @@
 #![allow(clippy::upper_case_acronyms)]
 #![deny(clippy::use_self, unsafe_op_in_unsafe_fn)]
 
+pub mod algebraic_novikov;
+pub mod bp;
 pub mod chain_complex;
 pub mod ctau;
 pub mod ctau_dual;
 pub mod ctau_lazy;
 pub mod ctau_scale;
 pub mod ext_algebra;
+pub mod koszul_lift;
 pub mod lift;
+pub mod novikov_lift;
 pub mod resolution;
 pub mod resolution_homomorphism;
 pub mod save;
+pub mod tau_lift;
+pub mod untwisted_module;
 
 pub mod yoneda;
 
