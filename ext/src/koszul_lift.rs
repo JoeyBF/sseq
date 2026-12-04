@@ -1,6 +1,6 @@
 //! The first $\tau$-Bockstein differential on $\mathrm{Ext}_P(Q)$ in the Koszul gauge.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
@@ -79,12 +79,12 @@ fn splits(r: PackedXi) -> Vec<PackedXi> {
 }
 
 /// The motivic degree of a generator.
-fn gen_degree(g: &Gen) -> i32 {
+pub fn gen_degree(g: &Gen) -> i32 {
     2 * g.1.0 + 2 * qdeg(&g.2) + qmono_len(&g.2) as i32
 }
 
 /// The motivic weight of a generator.
-fn gen_weight(g: &Gen) -> i32 {
+pub fn gen_weight(g: &Gen) -> i32 {
     g.1.0 + qdeg(&g.2)
 }
 
@@ -118,6 +118,12 @@ pub struct KoszulLift {
 impl KoszulLift {
     /// The lift through homological degree `max_h` and motivic degree `max_t`.
     pub fn new<B: Backbone>(res: &B, max_h: i32, max_t: i32) -> Self {
+        Self::new_box(res, max_h, max_t, i32::MAX, true)
+    }
+
+    /// [`Self::new`] with only the generators of stem at most `max_n`; without `legacy`, the
+    /// first-order $D_2$ and $D_3$ that [`Self::pages`] reads are not built.
+    pub fn new_box<B: Backbone>(res: &B, max_h: i32, max_t: i32, max_n: i32, legacy: bool) -> Self {
         let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
         algebra.compute_basis(max_t);
         let engine = MotivicMilnorAlgebra::new();
@@ -185,6 +191,9 @@ impl KoszulLift {
                                 break;
                             }
                             for &k in q_by.get(&(j, dd)).into_iter().flatten() {
+                                if t - h > max_n {
+                                    continue;
+                                }
                                 by_t.entry(t).or_default().push((a, (t_z, z), k));
                             }
                         }
@@ -269,6 +278,9 @@ impl KoszulLift {
             pq_to_milnor,
             milnor_to_pq,
         };
+        if !legacy {
+            return lift;
+        }
 
         // W(g): the τ-part of the A_C products along D_1 D_1.
         let p_index = |algebra: &MilnorAlgebra, r: PackedXi| -> (i32, usize) {
@@ -380,7 +392,7 @@ impl KoszulLift {
         let mut out = Elem::default();
         for (g, v) in e {
             let vd = t - gen_degree(g);
-            for &(r1, g1) in &self.d1[g] {
+            for &(r1, g1) in self.d1.get(g).into_iter().flatten() {
                 let p: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
                 let mut pe = MilnorBasisElement {
                     q_part: 0,
@@ -602,6 +614,13 @@ impl KoszulLift {
     /// generators $g'$ with a constant $\tau^e g'$ in $D g$: the cochain differential
     /// $\delta = \sum_e \tau^e \delta_e$.
     pub fn all_orders(&self) -> FxHashMap<Gen, Vec<(Gen, u32)>> {
+        self.all_orders_capped(i32::MAX / 4, 0)
+    }
+
+    /// [`Self::all_orders`], holding each $D_m$ only in coefficient degrees at most `cap` and
+    /// forming the arguments of the contraction only in degrees at most `cap + margin`.
+    pub fn all_orders_capped(&self, cap: i32, margin: i32) -> FxHashMap<Gen, Vec<(Gen, u32)>> {
+        let arg_cap = cap + margin;
         let max_t = *self.gens[0].keys().max().unwrap();
         let engine = MotivicMilnorAlgebra::new();
         engine.compute_basis(max_t);
@@ -615,10 +634,13 @@ impl KoszulLift {
         };
         let dim = |d: i32| self.algebra.dimension(d);
         // c · e, for c a coefficient of degree dc and e of total degree t.
-        let left = |c: &TauCoef, dc: i32, e: &TElem, t: i32| -> TElem {
+        let left = |c: &TauCoef, dc: i32, e: &TElem, t: i32, arg_cap: i32| -> TElem {
             let mut out = TElem::default();
             for (g, v) in e {
                 let vd = t - gen_degree(g);
+                if dc + vd > arg_cap {
+                    continue;
+                }
                 for (&e1, cv) in c {
                     for (i1, _) in cv.iter_nonzero() {
                         for (&e2, w) in v {
@@ -664,8 +686,11 @@ impl KoszulLift {
             let mut out = TElem::default();
             for (g, v) in e {
                 let vd = t - gen_degree(g);
-                for &(r1, g1) in &self.d1[g] {
+                for &(r1, g1) in self.d1.get(g).into_iter().flatten() {
                     let (pd, pi) = p_of(r1);
+                    if vd + pd > arg_cap {
+                        continue;
+                    }
                     for (&e1, w) in v {
                         for (i, _) in w.iter_nonzero() {
                             for (idx, x) in mul(vd, i, pd, pi) {
@@ -703,6 +728,9 @@ impl KoszulLift {
             let mut e = TElem::default();
             for &(r1, g1) in &self.d1[&g] {
                 let (pd, pi) = p_of(r1);
+                if pd > cap {
+                    continue;
+                }
                 for (pow, v) in unit(pd, pi) {
                     add_tau(&mut e, g1, pow, &v);
                 }
@@ -722,7 +750,7 @@ impl KoszulLift {
                         for (g2, c) in inner {
                             let dc = t - gen_degree(g2);
                             if let Some(dg2) = d[i].get(g2) {
-                                for (g3, v) in left(c, dc, dg2, gen_degree(g2)) {
+                                for (g3, v) in left(c, dc, dg2, gen_degree(g2), arg_cap) {
                                     for (pow, w) in v {
                                         add_tau(&mut acc, g3, pow, &w);
                                     }
@@ -740,18 +768,42 @@ impl KoszulLift {
                 for (i, gi) in lower(&g) {
                     if let Some(dm) = d[m].get(&gi) {
                         let (qd, qi) = q_of(i);
-                        for (g3, v) in left(&unit(qd, qi), qd, dm, gen_degree(&gi)) {
+                        for (g3, v) in left(&unit(qd, qi), qd, dm, gen_degree(&gi), i32::MAX) {
                             for (pow, w) in v {
                                 add_tau(&mut arg, g3, pow, &w);
                             }
                         }
                     }
                 }
-                let dm = contract(&arg, t);
+                let mut dm = contract(&arg, t);
+                dm.retain(|g3, _| t - gen_degree(g3) <= cap);
                 d[m].insert(g, dm);
             }
         }
 
+        if std::env::var("KOSZUL_STATS").is_ok() {
+            for (m, dm) in d.iter().enumerate() {
+                let (mut gens, mut terms, mut nz, mut bits) = (0usize, 0usize, 0usize, 0usize);
+                let mut maxdeg = 0;
+                for (g, e) in dm {
+                    if e.is_empty() {
+                        continue;
+                    }
+                    gens += 1;
+                    for (g2, c) in e {
+                        maxdeg = maxdeg.max(gen_degree(g) - gen_degree(g2));
+                        for v in c.values() {
+                            terms += 1;
+                            nz += v.iter_nonzero().count();
+                            bits += v.len();
+                        }
+                    }
+                }
+                eprintln!(
+                    "D_{m}: {gens} gens, {terms} (g', tau) terms, {nz} nonzero, {bits} bits, max coefficient degree {maxdeg}"
+                );
+            }
+        }
         // The constant terms of every D_m.
         let mut delta: FxHashMap<Gen, Vec<(Gen, u32)>> = FxHashMap::default();
         for dm in &d {
@@ -958,4 +1010,296 @@ fn cohomology(
         .into_iter()
         .filter(|k| basis.insert(k.clone()))
         .collect()
+}
+
+/// A term $\tau^e\, b \cdot g$ of an element of the free $A_\mathbb{C}$-module on the generators:
+/// the generator's number in [`LeanLift::gens`], the index of the Milnor basis element $b$ in its
+/// degree (fixed by the generator and the element's degree), and $e$.
+pub type Term = (u32, u32, u8);
+
+/// Sorts `v` and cancels equal terms in pairs.
+fn normalize(v: &mut Vec<Term>) {
+    v.sort_unstable();
+    let mut out = 0;
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j < v.len() && v[j] == v[i] {
+            j += 1;
+        }
+        if (j - i) % 2 == 1 {
+            v[out] = v[i];
+            out += 1;
+        }
+        i = j;
+    }
+    v.truncate(out);
+}
+
+/// The lifted differential $D = D_0 + D_1 + D_2 + \cdots$ of the untwisted resolution over
+/// $A_\mathbb{C}$, on every generator of a box, with sparse terms.
+pub struct LeanLift {
+    /// The generators, by $(a, |K|)$ and then as tuples.
+    pub gens: Vec<Gen>,
+    /// The number of each generator.
+    pub id: FxHashMap<Gen, u32>,
+    /// The motivic degree of each generator.
+    pub deg: Vec<i32>,
+    /// $D_m(g)$ at `d[g][m - 1]`, each sorted.
+    pub d: Vec<Vec<Vec<Term>>>,
+}
+
+impl LeanLift {
+    /// The constant terms of $D$: $\delta = \sum_e \tau^e \delta_e$ on the cochains, as
+    /// `(g, g', e)` with $\tau^e g'$ in $D g$.
+    pub fn delta(&self) -> Vec<(u32, u32, u8)> {
+        let mut out = Vec::new();
+        for (g, dg) in self.d.iter().enumerate() {
+            for dm in dg {
+                for &(g2, idx, e) in dm {
+                    if self.deg[g2 as usize] == self.deg[g] {
+                        debug_assert_eq!(idx, 0);
+                        out.push((g as u32, g2, e));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The number of terms held.
+    pub fn num_terms(&self) -> usize {
+        self.d.iter().flatten().map(Vec::len).sum()
+    }
+}
+
+impl KoszulLift {
+    /// [`Self::all_orders`] with sparse terms, memoised products and the generators of one
+    /// $(a, |K|)$ in parallel, keeping every $D_m$; takes $D_1$ out of `self`.
+    pub fn lean(&mut self) -> LeanLift {
+        use dashmap::DashMap;
+        use maybe_rayon::prelude::*;
+
+        let mut gens: Vec<Gen> = self.d1.keys().copied().collect();
+        gens.sort_by_key(|g| (g.0, qmono_len(&g.2), *g));
+        let id: FxHashMap<Gen, u32> = gens
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (*g, i as u32))
+            .collect();
+        let deg: Vec<i32> = gens.iter().map(gen_degree).collect();
+        let max_t = *self.gens[0].keys().max().unwrap();
+        let engine = MotivicMilnorAlgebra::new();
+        engine.compute_basis(max_t);
+
+        let p_of = |r: PackedXi| -> (i32, u32) {
+            let p: Vec<_> = unpack(r).into_iter().map(|x| x as _).collect();
+            let mut e = MilnorBasisElement {
+                q_part: 0,
+                p_part: PPart::from_slice(&p),
+                degree: 0,
+            };
+            self.algebra.compute_degree(&mut e);
+            (e.degree, self.algebra.basis_element_to_index(&e) as u32)
+        };
+        let q_of: Vec<(i32, u32)> = (0..QDOWN_VARS)
+            .map(|i| {
+                let mut e = MilnorBasisElement {
+                    q_part: 1 << i,
+                    p_part: PPart::from_slice(&[]),
+                    degree: 0,
+                };
+                self.algebra.compute_degree(&mut e);
+                if e.degree > max_t {
+                    return (e.degree, u32::MAX);
+                }
+                (e.degree, self.algebra.basis_element_to_index(&e) as u32)
+            })
+            .collect();
+        // D_1 by number: (degree and index of P(R'), target), targets outside the box dropped.
+        let d1: Vec<Vec<(i32, u32, u32)>> = gens
+            .iter()
+            .map(|g| {
+                self.d1[g]
+                    .iter()
+                    .filter_map(|&(r, g1)| {
+                        let &t = id.get(&g1)?;
+                        let (pd, pi) = p_of(r);
+                        Some((pd, pi, t))
+                    })
+                    .collect()
+            })
+            .collect();
+        self.d1 = FxHashMap::default();
+        let this: &Self = self;
+
+        // a · b in A_C with the τ-exponent of each term; the engine's order is opposite.
+        let products: DashMap<u64, Arc<[(u32, u8)]>> = DashMap::default();
+        let mul = |d1: i32, i1: u32, d2: i32, i2: u32| -> Arc<[(u32, u8)]> {
+            let key = (d1 as u64) << 48 | (i1 as u64) << 32 | (d2 as u64) << 16 | i2 as u64;
+            if let Some(v) = products.get(&key) {
+                return Arc::clone(&v);
+            }
+            let (x, y) = (
+                *engine.basis_element(d2, i2 as usize),
+                *engine.basis_element(d1, i1 as usize),
+            );
+            let v: Arc<[(u32, u8)]> = algebra::motivic::milnor::multiply_closed(x, y)
+                .into_iter()
+                .map(|z| {
+                    let idx = engine
+                        .index_of(d1 + d2, &z)
+                        .expect("product landed outside the basis");
+                    let e = engine.tau_exponent(d2, i2 as usize, d1, i1 as usize, idx);
+                    (idx as u32, e as u8)
+                })
+                .collect();
+            products.insert(key, Arc::clone(&v));
+            v
+        };
+        // The Koszul contraction of b in degree d on a generator whose K first has index
+        // `min_k`: for each term, the index i moved into K and the Milnor indices of the rest.
+        let contractions: DashMap<(i32, u32, u8), Arc<[(u8, u32)]>> = DashMap::default();
+        let contract_basis = |d: i32, c: u32, min_k: u8| -> Arc<[(u8, u32)]> {
+            if let Some(v) = contractions.get(&(d, c, min_k)) {
+                return Arc::clone(&v);
+            }
+            let mut out = Vec::new();
+            for (l, _) in this.milnor_to_pq[d as usize][c as usize].iter_nonzero() {
+                let elt = this.algebra.basis_element_from_index(d, l);
+                let q = elt.q_part;
+                if q == 0 {
+                    continue;
+                }
+                let low_q = q.trailing_zeros() as u8;
+                if low_q > min_k {
+                    continue;
+                }
+                let i = low_q as u32;
+                let mut rest = MilnorBasisElement {
+                    q_part: q & !(1 << i),
+                    p_part: elt.p_part,
+                    degree: 0,
+                };
+                this.algebra.compute_degree(&mut rest);
+                let ri = this.algebra.basis_element_to_index(&rest);
+                for (j, _) in this.pq_to_milnor[rest.degree as usize][ri].iter_nonzero() {
+                    out.push((i as u8, j as u32));
+                }
+            }
+            let v: Arc<[(u8, u32)]> = out.into();
+            contractions.insert((d, c, min_k), Arc::clone(&v));
+            v
+        };
+        let min_k = |k: &QMono| -> u8 { (0..QDOWN_VARS).find(|&i| k[i] > 0).unwrap_or(99) as u8 };
+
+        let mut layers: Vec<Vec<u32>> = Vec::new();
+        let mut last = None;
+        for (i, g) in gens.iter().enumerate() {
+            let key = (g.0, qmono_len(&g.2));
+            if last != Some(key) {
+                layers.push(Vec::new());
+                last = Some(key);
+            }
+            layers.last_mut().unwrap().push(i as u32);
+        }
+        let d: Vec<std::sync::OnceLock<Vec<Vec<Term>>>> = (0..gens.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        let get = |g: u32, m: usize| -> &[Term] {
+            d[g as usize]
+                .get()
+                .and_then(|v| v.get(m - 1))
+                .map_or(&[], Vec::as_slice)
+        };
+        for layer in &layers {
+            layer.into_maybe_par_iter().for_each(|&gi| {
+                let g = gens[gi as usize];
+                let t = deg[gi as usize];
+                let mut dm: Vec<Vec<Term>> = Vec::new();
+                let mut first: Vec<Term> = d1[gi as usize]
+                    .iter()
+                    .map(|&(_, pi, g1)| (g1, pi, 0))
+                    .collect();
+                normalize(&mut first);
+                dm.push(first);
+                let lowered: Vec<(usize, u32)> = lower(&g)
+                    .into_iter()
+                    .filter_map(|(l, gl)| Some((l, *id.get(&gl)?)))
+                    .collect();
+                for m in 2..=g.0 as usize {
+                    let mut arg: Vec<Term> = Vec::new();
+                    for i in 1..m {
+                        let inner = &dm[m - i - 1];
+                        for &(g2, c, tc) in inner {
+                            let dc = t - deg[g2 as usize];
+                            if i == 1 {
+                                for &(pd, pi, g1) in &d1[g2 as usize] {
+                                    for &(idx, x) in mul(dc, c, pd, pi).iter() {
+                                        arg.push((g1, idx, tc + x));
+                                    }
+                                }
+                            } else {
+                                for &(g3, c2, t2) in get(g2, i) {
+                                    let vd = deg[g2 as usize] - deg[g3 as usize];
+                                    for &(idx, x) in mul(dc, c, vd, c2).iter() {
+                                        arg.push((g3, idx, tc + t2 + x));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for &(l, gl) in &lowered {
+                        let (qd, qi) = q_of[l];
+                        for &(g3, c2, t2) in get(gl, m) {
+                            let vd = deg[gl as usize] - deg[g3 as usize];
+                            for &(idx, x) in mul(qd, qi, vd, c2).iter() {
+                                arg.push((g3, idx, t2 + x));
+                            }
+                        }
+                    }
+                    normalize(&mut arg);
+                    let mut out: Vec<Term> = Vec::new();
+                    for &(g3, c, tc) in &arg {
+                        let gen3 = gens[g3 as usize];
+                        let dd = t - deg[g3 as usize];
+                        for &(i, j) in contract_basis(dd, c, min_k(&gen3.2)).iter() {
+                            let mut k2 = gen3.2;
+                            k2[i as usize] += 1;
+                            if let Some(&g4) = id.get(&(gen3.0, gen3.1, k2)) {
+                                out.push((g4, j, tc));
+                            }
+                        }
+                    }
+                    normalize(&mut out);
+                    out.shrink_to_fit();
+                    dm.push(out);
+                }
+                while dm.last().is_some_and(Vec::is_empty) && dm.len() > 1 {
+                    dm.pop();
+                }
+                dm.shrink_to_fit();
+                d[gi as usize].set(dm).unwrap();
+            });
+        }
+        if std::env::var("KOSZUL_STATS").is_ok() {
+            let prod_entries: usize = products.iter().map(|e| e.value().len()).sum();
+            let con_entries: usize = contractions.iter().map(|e| e.value().len()).sum();
+            let vecs: usize = d.iter().map(|x| x.get().map_or(0, Vec::len)).sum();
+            eprintln!(
+                "lean memo: {} products ({} entries), {} contractions ({} entries), {} D_m vectors",
+                products.len(),
+                prod_entries,
+                contractions.len(),
+                con_entries,
+                vecs
+            );
+        }
+        LeanLift {
+            gens,
+            id,
+            deg,
+            d: d.into_iter().map(|x| x.into_inner().unwrap()).collect(),
+        }
+    }
 }

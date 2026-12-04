@@ -1,0 +1,387 @@
+//! The C-motivic Adams $E_2$ page of the sphere, $\mathrm{Ext}_{A_\mathbb{C}}(M_2, M_2)$, from the
+//! saved classical resolution: the untwisted cochains $C^\vee \otimes Q$ of [`crate::ctau`] over
+//! $\mathbb{F}_2[\tau]$, with the coboundary $\delta = \sum_e \tau^e \delta_e$ of the Koszul-gauge
+//! lift ([`crate::koszul_lift`]).
+
+use std::{path::Path, sync::Arc};
+
+use algebra::MilnorAlgebra;
+use fp::prime::TWO;
+use rustc_hash::FxHashMap;
+
+use crate::{
+    ctau::{OpTable, PackedXi},
+    ctau_scale::BackboneSource,
+    koszul_lift::{LeanLift, gen_weight},
+    save::ZarrSaveStore,
+    tau_lift,
+    tau_lift::Gen,
+};
+
+/// The saved minimal resolution of the sphere read as a [`tau_lift::Backbone`]: the
+/// differentials of each generator as a list of terms, filed by the generator they belong to.
+///
+/// Stem 0 is synthesised, as in [`BackboneSource`]: $d x_a = Sq^1 x_{a-1}$.
+pub struct SavedBackbone {
+    /// `gens[a][t]`.
+    gens: Vec<Vec<u32>>,
+    /// The terms $P(R)\, x$ of $d z$, by `(a, t, z)`.
+    terms: FxHashMap<(i32, i32, u32), Vec<(PackedXi, (i32, u32))>>,
+    /// The number of terms held.
+    pub num_terms: usize,
+}
+
+impl SavedBackbone {
+    /// Reads $P_a$ for `a <= max_a` in degrees up to `max_t(a)` from the save at `dir`, which
+    /// must be a copy (the store is opened writable). Fails rather than resolve if a bidegree is
+    /// missing.
+    pub fn read(dir: &Path, max_a: i32, max_t: impl Fn(i32) -> i32 + Sync) -> anyhow::Result<Self> {
+        let store = ZarrSaveStore::create(dir)?;
+        let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
+        let ops = OpTable::new(Arc::clone(&algebra));
+        let source = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
+        let mut terms: FxHashMap<(i32, i32, u32), Vec<(PackedXi, (i32, u32))>> =
+            FxHashMap::default();
+        let mut num_terms = 0;
+        for a in 1..=max_a {
+            let slice = source.slice(a, &|_| true)?;
+            for (&(tx, ix), g) in &slice {
+                for (op, _, targets) in g.ops(i32::MAX) {
+                    for &(tz, l) in targets {
+                        terms
+                            .entry((a, tz as i32, l))
+                            .or_default()
+                            .push((op, (tx as i32, ix)));
+                        num_terms += 1;
+                    }
+                }
+            }
+        }
+        for v in terms.values_mut() {
+            v.sort_unstable();
+        }
+        let gens = (0..=max_a)
+            .map(|a| {
+                (0..=max_t(a + 1))
+                    .map(|t| source.gens(a, t) as u32)
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            gens,
+            terms,
+            num_terms,
+        })
+    }
+}
+
+impl tau_lift::Backbone for SavedBackbone {
+    fn num_gens(&self, a: i32, t: i32) -> usize {
+        if a < 0 || t < 0 {
+            return 0;
+        }
+        self.gens
+            .get(a as usize)
+            .and_then(|g| g.get(t as usize))
+            .map_or(0, |&n| n as usize)
+    }
+
+    fn terms(&self, a: i32, t: i32, z: u32) -> Vec<(PackedXi, (i32, u32))> {
+        self.terms.get(&(a, t, z)).cloned().unwrap_or_default()
+    }
+
+    fn top(&self) -> Option<i32> {
+        Some(self.gens.len() as i32 - 1)
+    }
+}
+
+/// The homological degree $a + |K|$ of a generator of the untwisted resolution.
+pub fn gen_h(g: &Gen) -> i32 {
+    g.0 + crate::algebraic_novikov::qmono_len(&g.2) as i32
+}
+
+/// A generator of $\mathrm{Ext}_{A_\mathbb{C}}$ as an $\mathbb{F}_2[\tau]$-module.
+#[derive(Clone, Debug)]
+pub struct TauClass {
+    /// Homological degree, motivic degree and weight.
+    pub h: i32,
+    pub t: i32,
+    pub w: i32,
+    /// The $\tau$-torsion order, `None` for $\tau$-free.
+    pub order: Option<u32>,
+    /// The cell (generator number) at which the class is born.
+    pub cell: u32,
+    /// A cocycle: the cells of weight at least `w`, each with $\tau^{w(c) - w}$.
+    pub rep: Vec<u32>,
+}
+
+impl TauClass {
+    /// Stem.
+    pub fn n(&self) -> i32 {
+        self.t - self.h
+    }
+}
+
+/// How a cell of $C^h$ ended the reduction of one $(h, t)$.
+#[derive(Clone, Copy, Debug)]
+enum Fate {
+    /// The pivot of a coboundary column: not a cocycle.
+    Negative,
+    /// Born a class: its number in [`TauExt::classes`].
+    Class(u32),
+}
+
+/// One bidegree $(h, t)$: the cells in filtration order, their fates, and for each pivot the
+/// cocycle that ends at it.
+#[derive(Default)]
+struct Bidegree {
+    /// The cells, by weight descending then number.
+    cells: Vec<u32>,
+    /// The position of each cell in `cells`.
+    pos: FxHashMap<u32, u32>,
+    /// For each cell, its fate once the bidegree is reduced.
+    fate: Vec<Option<Fate>>,
+    /// For each cell that is the last cell of a cocycle used in reduction: that cocycle, as
+    /// sorted positions.
+    pivot_cocycle: FxHashMap<u32, Vec<u32>>,
+}
+
+/// $\mathrm{Ext}_{A_\mathbb{C}}$ as an $\mathbb{F}_2[\tau]$-module from the cochains and
+/// $\delta$ of a [`LeanLift`], by persistent cohomology of the weight filtration.
+pub struct TauExt {
+    /// The generators, by $(h, t, w)$.
+    pub classes: Vec<TauClass>,
+    bidegrees: FxHashMap<(i32, i32), Bidegree>,
+    /// The weight of each cell.
+    weight: Vec<i32>,
+    /// The homological degree of each cell.
+    hdeg: Vec<i32>,
+    /// The motivic degree of each cell.
+    deg: Vec<i32>,
+}
+
+/// Reduces a sparse column (sorted positions, pivot its largest) against `pivots`; returns
+/// the reduced column and the columns added.
+fn reduce(
+    mut col: Vec<u32>,
+    pivots: &FxHashMap<u32, (Vec<u32>, u32)>,
+    track: bool,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut added = Vec::new();
+    while let Some(&low) = col.last() {
+        let Some((other, src)) = pivots.get(&low) else {
+            break;
+        };
+        col = xor_sorted(&col, other);
+        if track {
+            added.push(*src);
+        }
+    }
+    (col, added)
+}
+
+/// The symmetric difference of two sorted lists.
+pub fn xor_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+impl TauExt {
+    /// Reduces every $(h, t)$ with $h \leq$ `max_h` of the cochains of `lift`.
+    ///
+    /// # Panics
+    ///
+    /// If a term of $\delta$ is not homogeneous in weight.
+    pub fn new(lift: &LeanLift, max_h: i32) -> Self {
+        use maybe_rayon::prelude::*;
+        let n = lift.gens.len();
+        let weight: Vec<i32> = lift.gens.iter().map(gen_weight).collect();
+        let hdeg: Vec<i32> = lift.gens.iter().map(gen_h).collect();
+        // δ on cochains: the column of cell g' lists the cells g with τ^e g' in D g.
+        let mut cols: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (g, g2, e) in lift.delta() {
+            assert_eq!(
+                weight[g as usize] - weight[g2 as usize],
+                e as i32,
+                "δ is not homogeneous at {:?} -> {:?}",
+                lift.gens[g2 as usize],
+                lift.gens[g as usize]
+            );
+            cols[g2 as usize].push(g);
+        }
+        let mut by_ht: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+        for g in 0..n {
+            if hdeg[g] <= max_h + 1 {
+                by_ht
+                    .entry((hdeg[g], lift.deg[g]))
+                    .or_default()
+                    .push(g as u32);
+            }
+        }
+        let mut bidegrees: FxHashMap<(i32, i32), Bidegree> = by_ht
+            .into_iter()
+            .map(|(k, mut cells)| {
+                cells.sort_by_key(|&c| (-weight[c as usize], c));
+                let pos = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i as u32))
+                    .collect();
+                let fate = vec![None; cells.len()];
+                (
+                    k,
+                    Bidegree {
+                        cells,
+                        pos,
+                        fate,
+                        pivot_cocycle: FxHashMap::default(),
+                    },
+                )
+            })
+            .collect();
+        // The coboundary out of each (h, t), as columns of positions in (h + 1, t), sources in
+        // filtration order; pairs (low, source) and the cocycles of the zero columns.
+        struct Reduced {
+            /// (low position in (h+1, t), source position in (h, t), reduced column).
+            pairs: Vec<(u32, u32, Vec<u32>)>,
+            /// Zero columns: (source position, cocycle as positions in (h, t)).
+            zeros: Vec<(u32, Vec<u32>)>,
+        }
+        let keys: Vec<(i32, i32)> = bidegrees.keys().copied().collect();
+        let reduced: FxHashMap<(i32, i32), Reduced> = keys
+            .into_maybe_par_iter()
+            .filter(|&(h, _)| h <= max_h)
+            .map(|(h, t)| {
+                let here = &bidegrees[&(h, t)];
+                let next = bidegrees.get(&(h + 1, t));
+                let mut pivots: FxHashMap<u32, (Vec<u32>, u32)> = FxHashMap::default();
+                // For zero columns, the additions made, to recover the cocycle.
+                let mut sources_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                let mut out = Reduced {
+                    pairs: Vec::new(),
+                    zeros: Vec::new(),
+                };
+                for (i, &c) in here.cells.iter().enumerate() {
+                    let mut col: Vec<u32> = match next {
+                        Some(nb) => cols[c as usize]
+                            .iter()
+                            .filter_map(|g| nb.pos.get(g).copied())
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    col.sort_unstable();
+                    let (col, added) = reduce(col, &pivots, true);
+                    // The cocycle V_i = i + Σ V of the columns added.
+                    let mut v = vec![i as u32];
+                    for s in added {
+                        v = xor_sorted(&v, &sources_of[&s]);
+                    }
+                    match col.last() {
+                        Some(&low) => {
+                            out.pairs.push((low, i as u32, col.clone()));
+                            pivots.insert(low, (col, i as u32));
+                            sources_of.insert(i as u32, v);
+                        }
+                        None => out.zeros.push((i as u32, v)),
+                    }
+                }
+                ((h, t), out)
+            })
+            .collect();
+        let mut classes = Vec::new();
+        let mut keys: Vec<(i32, i32)> = reduced.keys().copied().collect();
+        keys.sort();
+        for &(h, t) in &keys {
+            let r = &reduced[&(h, t)];
+            // The cells of (h, t) hit as lows from (h - 1, t): torsion or cancelled.
+            let incoming: FxHashMap<u32, (u32, &Vec<u32>)> = reduced
+                .get(&(h - 1, t))
+                .map(|p| p.pairs.iter().map(|(l, s, c)| (*l, (*s, c))).collect())
+                .unwrap_or_default();
+            let prev_cells: Option<Vec<u32>> = bidegrees.get(&(h - 1, t)).map(|b| b.cells.clone());
+            let b = bidegrees.get_mut(&(h, t)).unwrap();
+            for &(_, src, _) in &r.pairs {
+                b.fate[src as usize] = Some(Fate::Negative);
+            }
+            for (pos, v) in &r.zeros {
+                let c = b.cells[*pos as usize];
+                let w = weight[c as usize];
+                let (order, rep_pos) = match incoming.get(pos) {
+                    Some(&(src, col)) => {
+                        let wsrc = weight[prev_cells.as_ref().unwrap()[src as usize] as usize];
+                        ((w - wsrc) as u32, col.clone())
+                    }
+                    None => (u32::MAX, v.clone()),
+                };
+                b.pivot_cocycle.insert(*pos, rep_pos.clone());
+                if order == 0 {
+                    continue;
+                }
+                let rep: Vec<u32> = rep_pos.iter().map(|&p| b.cells[p as usize]).collect();
+                b.fate[*pos as usize] = Some(Fate::Class(classes.len() as u32));
+                classes.push(TauClass {
+                    h,
+                    t,
+                    w,
+                    order: (order != u32::MAX).then_some(order),
+                    cell: c,
+                    rep,
+                });
+            }
+        }
+        Self {
+            classes,
+            bidegrees,
+            weight,
+            hdeg,
+            deg: lift.deg.clone(),
+        }
+    }
+
+    /// The class of a cocycle of $C^h$ at weight `w`, given by its cells (each with
+    /// $\tau^{w(c) - w}$), as `(class, τ-power)` over the generators; `None` if it is not a
+    /// cocycle as far as the reduction can tell.
+    pub fn classify(&self, cells: &[u32], w: i32) -> Option<Vec<(u32, u32)>> {
+        let Some(&c0) = cells.first() else {
+            return Some(Vec::new());
+        };
+        let h = self.hdeg[c0 as usize];
+        let t = self.deg[c0 as usize];
+        let b = self.bidegrees.get(&(h, t))?;
+        let mut col: Vec<u32> = cells.iter().map(|c| b.pos[c]).collect();
+        col.sort_unstable();
+        let mut out = Vec::new();
+        while let Some(&low) = col.last() {
+            let cocycle = b.pivot_cocycle.get(&low)?;
+            let c = b.cells[low as usize];
+            if let Some(Fate::Class(k)) = b.fate[low as usize] {
+                let power = (self.weight[c as usize] - w) as u32;
+                let cls = &self.classes[k as usize];
+                if cls.order.is_none_or(|o| power < o) {
+                    out.push((k, power));
+                }
+            }
+            col = xor_sorted(&col, cocycle);
+        }
+        Some(out)
+    }
+}

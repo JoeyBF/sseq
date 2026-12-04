@@ -179,6 +179,7 @@ pub mod ctau_scale;
 pub mod ext_algebra;
 pub mod koszul_lift;
 pub mod lift;
+pub mod motivic_sphere;
 pub mod novikov_lift;
 pub mod resolution;
 pub mod resolution_homomorphism;
