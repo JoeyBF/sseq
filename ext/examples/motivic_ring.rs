@@ -69,10 +69,10 @@ fn main() -> anyhow::Result<()> {
     );
     let k = Ktilde::new(&lean, max_t, box_n - 2);
     let ring_start = Instant::now();
-    let ring = Ring::new(&k, &ext, max_n, max_n + 1, |t, i, p| {
+    let ring = Ring::new(&k, &ext, max_n, max_n + 1, |t, i, l| {
         if t % 10 == 0 {
             eprintln!(
-                "  t {t}: {i} indecomposables, {p} products, {:.1?}, rss {:.2} GB",
+                "  t {t}: {i} indecomposables, {l} chain maps, {:.1?}, rss {:.2} GB",
                 ring_start.elapsed(),
                 rss()
             );
