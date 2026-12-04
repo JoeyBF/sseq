@@ -104,8 +104,10 @@ pub struct KoszulLift {
     algebra: MilnorAlgebra,
     /// The generators by homological degree $a + |K|$ and motivic degree.
     pub gens: Vec<BTreeMap<i32, Vec<Gen>>>,
-    /// The terms $P(R') \cdot g'$ of $D_1$ on each generator.
+    /// The terms $P(R') \cdot g'$ of $D_1$ on each generator, for the legacy pages.
     d1: FxHashMap<Gen, Vec<(PackedXi, Gen)>>,
+    /// $D_1$ by number, for [`Self::lean`].
+    compact: Option<CompactD1>,
     /// $D_2$ and $D_3$ on each generator.
     d2: FxHashMap<Gen, Elem>,
     d3: FxHashMap<Gen, Elem>,
@@ -115,15 +117,30 @@ pub struct KoszulLift {
     milnor_to_pq: Vec<Vec<FpVector>>,
 }
 
+/// $D_1$ on the generators of a box by number: the generators in the order of
+/// [`LeanLift::gens`], and on each the terms $P(R') g'$ as the Milnor index of $P(R')$ and the
+/// number of $g'$.
+struct CompactD1 {
+    order: Vec<Gen>,
+    id: FxHashMap<Gen, u32>,
+    terms: Vec<Vec<(u16, u32)>>,
+}
+
 impl KoszulLift {
     /// The lift through homological degree `max_h` and motivic degree `max_t`.
-    pub fn new<B: Backbone>(res: &B, max_h: i32, max_t: i32) -> Self {
+    pub fn new<B: Backbone + Sync>(res: &B, max_h: i32, max_t: i32) -> Self {
         Self::new_box(res, max_h, max_t, i32::MAX, true)
     }
 
     /// [`Self::new`] with only the generators of stem at most `max_n`; without `legacy`, the
     /// first-order $D_2$ and $D_3$ that [`Self::pages`] reads are not built.
-    pub fn new_box<B: Backbone>(res: &B, max_h: i32, max_t: i32, max_n: i32, legacy: bool) -> Self {
+    pub fn new_box<B: Backbone + Sync>(
+        res: &B,
+        max_h: i32,
+        max_t: i32,
+        max_n: i32,
+        legacy: bool,
+    ) -> Self {
         let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
         algebra.compute_basis(max_t);
         let engine = MotivicMilnorAlgebra::new();
@@ -150,30 +167,37 @@ impl KoszulLift {
         }
         let q_down = QDown::new(max_h as u32 + 2, |_| max_d, Convention::Xi);
         let memo = ActMemo::default();
-        let mut up_cache: FxHashMap<(PackedXi, QMono), Vec<QMono>> = FxHashMap::default();
-        let mut up = |s: PackedXi, k: QMono| -> Vec<QMono> {
+        // The K' whose image under the up-action of s holds k, shared by the threads and emptied
+        // when it passes `UP_CACHE_LIMIT` entries.
+        const UP_CACHE_LIMIT: usize = 1 << 24;
+        let up_cache: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>> = Default::default();
+        let up = |s: PackedXi, k: QMono| -> Arc<[QMono]> {
             if s == 0 {
-                return vec![k];
+                return Arc::from([k]);
             }
-            up_cache
-                .entry((s, k))
-                .or_insert_with(|| {
-                    let d2 = qdeg(&k) + rdeg(s);
-                    let len = qmono_len(&k);
-                    q_by.get(&(len, d2))
-                        .into_iter()
-                        .flatten()
-                        .filter(|k2| {
-                            q_down.act_memo(s, k2, &memo, 1 << 22).iter().any(|out| {
-                                let mut out = *out;
-                                out[0] += (len - qmono_len(&out)) as u16;
-                                out == k
-                            })
-                        })
-                        .copied()
-                        .collect()
+            if let Some(hit) = up_cache.get(&(s, k)) {
+                return Arc::clone(&hit);
+            }
+            let d2 = qdeg(&k) + rdeg(s);
+            let len = qmono_len(&k);
+            let v: Arc<[QMono]> = q_by
+                .get(&(len, d2))
+                .into_iter()
+                .flatten()
+                .filter(|k2| {
+                    q_down.act_memo(s, k2, &memo, 1 << 22).iter().any(|out| {
+                        let mut out = *out;
+                        out[0] += (len - qmono_len(&out)) as u16;
+                        out == k
+                    })
                 })
-                .clone()
+                .copied()
+                .collect();
+            if up_cache.len() > UP_CACHE_LIMIT {
+                up_cache.clear();
+            }
+            up_cache.insert((s, k), Arc::clone(&v));
+            v
         };
         let chi = chi_table(max_d);
 
@@ -206,40 +230,85 @@ impl KoszulLift {
             gens.push(by_t);
         }
 
-        // D_1 on each generator.
-        let mut d1: FxHashMap<Gen, Vec<(PackedXi, Gen)>> = FxHashMap::default();
-        for by_t in &gens {
-            for list in by_t.values() {
-                for &g in list {
-                    let (a, (t_z, z), k) = g;
-                    let mut terms = Vec::new();
-                    if a > 0 {
-                        for (r, x) in res.terms(a, t_z, z) {
-                            for r1 in splits(r) {
-                                for &s in chi.get(&(r - r1)).into_iter().flatten() {
-                                    for k2 in up(s, k) {
-                                        terms.push((r1, (a - 1, x, k2)));
-                                    }
-                                }
+        // D_1 on each generator: for the legacy pages by tuple, otherwise by number, with the
+        // targets outside the box dropped.
+        let terms_of = |g: Gen, out: &mut dyn FnMut(PackedXi, Gen)| {
+            let (a, (t_z, z), k) = g;
+            if a > 0 {
+                for (r, x) in res.terms(a, t_z, z) {
+                    for r1 in splits(r) {
+                        for &s in chi.get(&(r - r1)).into_iter().flatten() {
+                            for &k2 in up(s, k).iter() {
+                                out(r1, (a - 1, x, k2));
                             }
                         }
                     }
-                    d1.insert(g, terms);
                 }
             }
+        };
+        let mut d1: FxHashMap<Gen, Vec<(PackedXi, Gen)>> = FxHashMap::default();
+        let mut compact = None;
+        if legacy {
+            for by_t in &gens {
+                for list in by_t.values() {
+                    for &g in list {
+                        let mut terms = Vec::new();
+                        terms_of(g, &mut |r1, g1| terms.push((r1, g1)));
+                        d1.insert(g, terms);
+                    }
+                }
+            }
+        } else {
+            use maybe_rayon::prelude::*;
+            let mut order: Vec<Gen> = gens
+                .iter()
+                .flat_map(|by_t| by_t.values().flatten().copied())
+                .collect();
+            order.sort_by_key(|g| (g.0, qmono_len(&g.2), *g));
+            let id: FxHashMap<Gen, u32> = order
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (*g, i as u32))
+                .collect();
+            let p_index: dashmap::DashMap<PackedXi, u16> = Default::default();
+            let terms: Vec<Vec<(u16, u32)>> = order
+                .as_slice()
+                .into_maybe_par_iter()
+                .map(|&g| {
+                    let mut v: Vec<(u16, u32)> = Vec::new();
+                    terms_of(g, &mut |r1, g1| {
+                        let Some(&target) = id.get(&g1) else { return };
+                        let pi = *p_index.entry(r1).or_insert_with(|| {
+                            let p: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
+                            let mut e = MilnorBasisElement {
+                                q_part: 0,
+                                p_part: PPart::from_slice(&p),
+                                degree: 0,
+                            };
+                            algebra.compute_degree(&mut e);
+                            u16::try_from(algebra.basis_element_to_index(&e))
+                                .expect("Milnor index past u16")
+                        });
+                        v.push((pi, target));
+                    });
+                    v.shrink_to_fit();
+                    v
+                })
+                .collect();
+            compact = Some(CompactD1 { order, id, terms });
         }
-
         if std::env::var("KOSZUL_STATS").is_ok() {
-            let terms: usize = d1.values().map(Vec::len).sum();
+            let n: usize = d1.values().map(Vec::len).sum::<usize>()
+                + compact
+                    .as_ref()
+                    .map_or(0, |c: &CompactD1| c.terms.iter().map(Vec::len).sum());
             eprintln!(
-                "new_box: d1 {} gens {} terms; act memo {} entries; up cache {} entries, {} monomials",
-                d1.len(),
-                terms,
+                "new_box: {n} D_1 terms; act memo {} entries; up cache {} entries",
                 memo.len(),
-                up_cache.len(),
-                up_cache.values().map(Vec::len).sum::<usize>()
+                up_cache.len()
             );
         }
+
         // The change of basis between Q^E P(R) (Milnor) and P(R) Q^E.
         let label = |d: i32, i: usize| {
             let e = algebra.basis_element_from_index(d, i);
@@ -284,6 +353,7 @@ impl KoszulLift {
             algebra,
             gens,
             d1,
+            compact,
             d2: FxHashMap::default(),
             d3: FxHashMap::default(),
             pq_to_milnor,
@@ -1094,13 +1164,20 @@ impl KoszulLift {
         use dashmap::DashMap;
         use maybe_rayon::prelude::*;
 
-        let mut gens: Vec<Gen> = self.d1.keys().copied().collect();
-        gens.sort_by_key(|g| (g.0, qmono_len(&g.2), *g));
-        let id: FxHashMap<Gen, u32> = gens
-            .iter()
-            .enumerate()
-            .map(|(i, g)| (*g, i as u32))
-            .collect();
+        let compact = self.compact.take();
+        let (gens, id) = match &compact {
+            Some(c) => (c.order.clone(), c.id.clone()),
+            None => {
+                let mut gens: Vec<Gen> = self.d1.keys().copied().collect();
+                gens.sort_by_key(|g| (g.0, qmono_len(&g.2), *g));
+                let id: FxHashMap<Gen, u32> = gens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| (*g, i as u32))
+                    .collect();
+                (gens, id)
+            }
+        };
         let deg: Vec<i32> = gens.iter().map(gen_degree).collect();
         let max_t = *self.gens[0].keys().max().unwrap();
         let engine = MotivicMilnorAlgebra::new();
@@ -1131,19 +1208,31 @@ impl KoszulLift {
             })
             .collect();
         // D_1 by number: (degree and index of P(R'), target), targets outside the box dropped.
-        let d1: Vec<Vec<(i32, u16, u32)>> = gens
-            .iter()
-            .map(|g| {
-                self.d1[g]
-                    .iter()
-                    .filter_map(|&(r, g1)| {
-                        let &t = id.get(&g1)?;
-                        let (pd, pi) = p_of(r);
-                        Some((pd, pi, t))
-                    })
-                    .collect()
-            })
-            .collect();
+        let d1: Vec<Vec<(i32, u16, u32)>> = match compact {
+            Some(c) => c
+                .terms
+                .into_iter()
+                .enumerate()
+                .map(|(g, v)| {
+                    v.into_iter()
+                        .map(|(pi, t)| (deg[g] - deg[t as usize], pi, t))
+                        .collect()
+                })
+                .collect(),
+            None => gens
+                .iter()
+                .map(|g| {
+                    self.d1[g]
+                        .iter()
+                        .filter_map(|&(r, g1)| {
+                            let &t = id.get(&g1)?;
+                            let (pd, pi) = p_of(r);
+                            Some((pd, pi, t))
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
         self.d1 = FxHashMap::default();
         let this: &Self = self;
 

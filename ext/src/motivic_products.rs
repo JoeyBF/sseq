@@ -514,3 +514,169 @@ pub struct ChainMap {
     /// $G_i$ on each generator where it is nonzero.
     pub levels: Vec<FxHashMap<u32, Vec<Cell>>>,
 }
+
+/// One product of generators of $\mathrm{Ext}_{A_\mathbb{C}}$ as an $\mathbb{F}_2[\tau]$-module:
+/// the two factors and the product as `(generator, power of τ)`.
+pub type Product = (u32, u32, Vec<(u32, u32)>);
+
+/// The algebra generators and the products of each with every module generator, in stems up
+/// to `max_n` and filtrations up to `max_s`.
+pub struct Ring {
+    /// The module generators that are algebra generators, in order of $(t, s, w)$.
+    pub indecomposables: Vec<u32>,
+    /// Every product $a \cdot m$ with $a$ or $m$ indecomposable, each unordered pair once.
+    pub products: Vec<Product>,
+    /// The chain maps lifted and the generators they were lifted over.
+    pub lifts: usize,
+    pub lifted_cells: usize,
+}
+
+impl Ring {
+    /// Computes the ring, by $t$: the generators of one $t$ are classified against the products
+    /// landing there, then each is lifted once and multiplied by the generators of no larger
+    /// $t$, so that one factor of each product is indecomposable.
+    pub fn new(
+        k: &Ktilde,
+        ext: &crate::motivic_sphere::TauExt,
+        max_n: i32,
+        max_s: i32,
+        mut progress: impl FnMut(i32, usize, usize),
+    ) -> Self {
+        let classes = &ext.classes;
+        let mut order: Vec<u32> = (0..classes.len() as u32)
+            .filter(|&i| {
+                let c = &classes[i as usize];
+                c.h >= 1 && c.n() <= max_n && c.h <= max_s
+            })
+            .collect();
+        order.sort_by_key(|&i| {
+            let c = &classes[i as usize];
+            (c.t, c.h, c.w, i)
+        });
+        let rank: FxHashMap<u32, usize> = order.iter().enumerate().map(|(r, &i)| (i, r)).collect();
+        let mut indecomposable: FxHashSet<u32> = FxHashSet::default();
+        let mut indecomposables = Vec::new();
+        // The τ^0 parts of the products landing in each tridegree.
+        let mut landing: FxHashMap<(i32, i32, i32), Vec<Vec<u32>>> = FxHashMap::default();
+        let mut products: Vec<Product> = Vec::new();
+        let (mut lifts, mut lifted_cells) = (0, 0);
+        let mut start = 0;
+        while start < order.len() {
+            let t = classes[order[start] as usize].t;
+            let end = start
+                + order[start..]
+                    .iter()
+                    .take_while(|&&i| classes[i as usize].t == t)
+                    .count();
+            // Classify the generators of degree t.
+            let mut by_tri: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+            for &i in &order[start..end] {
+                let c = &classes[i as usize];
+                by_tri.entry((c.h, c.w)).or_default().push(i);
+            }
+            let mut tris: Vec<_> = by_tri.into_iter().collect();
+            tris.sort();
+            for ((s, w), gens) in tris {
+                let mut pivots: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                for row in landing.remove(&(s, t, w)).unwrap_or_default() {
+                    let mut row = row;
+                    row.sort_unstable_by_key(|&g| rank[&g]);
+                    loop {
+                        let Some(&top) = row.last() else { break };
+                        match pivots.get(&top) {
+                            Some(p) => {
+                                let mut merged: Vec<u32> = row.iter().chain(p).copied().collect();
+                                merged.sort_unstable_by_key(|&g| rank[&g]);
+                                let mut out: Vec<u32> = Vec::new();
+                                for g in merged {
+                                    if out.last() == Some(&g) {
+                                        out.pop();
+                                    } else {
+                                        out.push(g);
+                                    }
+                                }
+                                row = out;
+                            }
+                            None => {
+                                pivots.insert(top, row);
+                                break;
+                            }
+                        }
+                    }
+                }
+                for g in gens {
+                    if !pivots.contains_key(&g) {
+                        indecomposable.insert(g);
+                        indecomposables.push(g);
+                    }
+                }
+            }
+            // Lift each generator of degree t and multiply.
+            for &x in &order[start..end] {
+                let cx = &classes[x as usize];
+                let partners: Vec<u32> = order[..end]
+                    .iter()
+                    .copied()
+                    .filter(|&y| {
+                        let cy = &classes[y as usize];
+                        rank[&y] <= rank[&x]
+                            && cx.n() + cy.n() <= max_n
+                            && cx.h + cy.h <= max_s
+                            && (indecomposable.contains(&x) || indecomposable.contains(&y))
+                    })
+                    .collect();
+                if partners.is_empty() {
+                    continue;
+                }
+                let depth = partners
+                    .iter()
+                    .map(|&y| classes[y as usize].h)
+                    .max()
+                    .unwrap();
+                let extra = partners
+                    .iter()
+                    .map(|&y| classes[y as usize].t)
+                    .max()
+                    .unwrap();
+                let g = k.lift_cocycle(&cx.rep, (cx.h, cx.t, cx.w), depth, extra);
+                lifts += 1;
+                lifted_cells += g.levels.iter().map(FxHashMap::len).sum::<usize>();
+                let results: Vec<(u32, Vec<(u32, u32)>)> = partners
+                    .as_slice()
+                    .into_maybe_par_iter()
+                    .map(|&y| {
+                        let cy = &classes[y as usize];
+                        let cells = k.product(&g, &cy.rep, cy.h, cy.t);
+                        let v = ext
+                            .classify(&cells, cx.w + cy.w)
+                            .unwrap_or_else(|| panic!("{x} * {y}: the product is not a cocycle"));
+                        (y, v)
+                    })
+                    .collect();
+                for (y, v) in results {
+                    let cy = &classes[y as usize];
+                    let row: Vec<u32> = v
+                        .iter()
+                        .filter(|&&(_, p)| p == 0)
+                        .map(|&(g, _)| g)
+                        .collect();
+                    if !row.is_empty() {
+                        landing
+                            .entry((cx.h + cy.h, cx.t + cy.t, cx.w + cy.w))
+                            .or_default()
+                            .push(row);
+                    }
+                    products.push((x, y, v));
+                }
+            }
+            progress(t, indecomposables.len(), products.len());
+            start = end;
+        }
+        Self {
+            indecomposables,
+            products,
+            lifts,
+            lifted_cells,
+        }
+    }
+}

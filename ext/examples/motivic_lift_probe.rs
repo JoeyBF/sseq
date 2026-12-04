@@ -47,7 +47,8 @@ fn main() -> anyhow::Result<()> {
     eprintln!("backbone: {} terms, {:?}", bb.num_terms, start.elapsed());
     let mut lift = KoszulLift::new_box(&bb, max_h, max_t, max_n, !lean);
     eprintln!("lift: {:?}, rss {:.2} GB", start.elapsed(), rss());
-    let compare = (lean && std::env::var("COMPARE").is_ok()).then(|| lift.all_orders());
+    let compare = (lean && std::env::var("COMPARE").is_ok())
+        .then(|| KoszulLift::new_box(&bb, max_h, max_t, max_n, true).all_orders());
     let delta = if lean {
         let l = lift.lean();
         eprintln!(
