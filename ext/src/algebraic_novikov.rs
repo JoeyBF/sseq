@@ -769,7 +769,7 @@ pub(crate) fn differential_slice<CC: FreeChainComplex>(
 }
 
 /// The highest $v_i$ a [`QDown`] monomial can hold; its degree bounds the weights it supports.
-pub(crate) const QDOWN_VARS: usize = 11;
+pub const QDOWN_VARS: usize = 11;
 
 /// A monomial in $v_0, \dots, v_{10}$, as exponents.
 pub(crate) type QMono = [u16; QDOWN_VARS];

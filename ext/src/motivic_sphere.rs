@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     ctau::{OpTable, PackedXi},
     ctau_scale::BackboneSource,
-    koszul_lift::{LeanLift, gen_weight},
+    koszul_lift::{self, LeanLift, gen_weight},
     save::ZarrSaveStore,
     tau_lift,
     tau_lift::Gen,
@@ -384,4 +384,105 @@ impl TauExt {
         }
         Some(out)
     }
+}
+
+/// Writes `lift` to `path`: the generators, then $D_0$ and each $D_m$ of each, as little-endian
+/// words.
+pub fn save_lift(lift: &LeanLift, path: &Path) -> anyhow::Result<()> {
+    use std::io::Write;
+    type W = std::io::BufWriter<std::fs::File>;
+    let mut f: W = std::io::BufWriter::with_capacity(1 << 24, std::fs::File::create(path)?);
+    let put = |f: &mut W, x: u32| f.write_all(&x.to_le_bytes());
+    put(&mut f, lift.gens.len() as u32)?;
+    for g in &lift.gens {
+        put(&mut f, g.0 as u32)?;
+        put(&mut f, g.1.0 as u32)?;
+        put(&mut f, g.1.1)?;
+        for &e in &g.2 {
+            f.write_all(&e.to_le_bytes())?;
+        }
+    }
+    let terms = |f: &mut W, v: &[koszul_lift::Term]| -> anyhow::Result<()> {
+        put(f, v.len() as u32)?;
+        for &(g, i, e) in v {
+            f.write_all(&g.to_le_bytes())?;
+            f.write_all(&i.to_le_bytes())?;
+            f.write_all(&[e])?;
+        }
+        Ok(())
+    };
+    for (g, dg) in lift.d.iter().enumerate() {
+        terms(&mut f, &lift.d0[g])?;
+        put(&mut f, dg.len() as u32)?;
+        for dm in dg {
+            terms(&mut f, dm)?;
+        }
+    }
+    f.flush()?;
+    Ok(())
+}
+
+/// Reads what [`save_lift`] wrote.
+pub fn load_lift(path: &Path) -> anyhow::Result<LeanLift> {
+    use std::io::Read;
+    type R = std::io::BufReader<std::fs::File>;
+    let mut f: R = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(path)?);
+    let word = |f: &mut R| -> anyhow::Result<u32> {
+        let mut b = [0u8; 4];
+        f.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let n = word(&mut f)? as usize;
+    let mut gens = Vec::with_capacity(n);
+    for _ in 0..n {
+        let a = word(&mut f)? as i32;
+        let t = word(&mut f)? as i32;
+        let i = word(&mut f)?;
+        let mut k = [0u16; crate::algebraic_novikov::QDOWN_VARS];
+        for e in &mut k {
+            let mut b = [0u8; 2];
+            f.read_exact(&mut b)?;
+            *e = u16::from_le_bytes(b);
+        }
+        gens.push((a, (t, i), k));
+    }
+    let terms = |f: &mut R| -> anyhow::Result<Vec<koszul_lift::Term>> {
+        let len = word(f)? as usize;
+        let mut raw = vec![0u8; len * 7];
+        f.read_exact(&mut raw)?;
+        Ok(raw
+            .chunks_exact(7)
+            .map(|c| {
+                (
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    u16::from_le_bytes([c[4], c[5]]),
+                    c[6],
+                )
+            })
+            .collect())
+    };
+    let mut d = Vec::with_capacity(n);
+    let mut d0 = Vec::with_capacity(n);
+    for _ in 0..n {
+        d0.push(terms(&mut f)?);
+        let m = word(&mut f)? as usize;
+        let mut dg = Vec::with_capacity(m);
+        for _ in 0..m {
+            dg.push(terms(&mut f)?);
+        }
+        d.push(dg);
+    }
+    let id = gens
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (*g, i as u32))
+        .collect();
+    let deg = gens.iter().map(koszul_lift::gen_degree).collect();
+    Ok(LeanLift {
+        gens,
+        id,
+        deg,
+        d,
+        d0,
+    })
 }

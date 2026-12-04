@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
     let max_h = max_n + 2;
     let max_t = box_n + max_h + 1;
     let start = Instant::now();
-    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min(max_n + a + 4))?;
+    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
     let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, false);
     let lean = lift.lean();
     let ext = TauExt::new(&lean, max_h);

@@ -159,7 +159,7 @@ impl<'a> Ktilde<'a> {
                 if cd > max_t {
                     continue;
                 }
-                let wc = ac.weight(cd, c);
+                let wc = ac.weight(cd, u32::from(c));
                 let lhs = weight[g] - weight[g2 as usize] - e as i32;
                 total += 1;
                 fits[0] += usize::from(lhs == wc);
@@ -199,7 +199,7 @@ impl<'a> Ktilde<'a> {
             .iter()
             .flatten()
             .chain(&self.lift.d0[g as usize])
-            .map(move |&(g2, c, _)| (g2, t - deg[g2 as usize], c))
+            .map(move |&(g2, c, _)| (g2, t - deg[g2 as usize], u32::from(c)))
     }
 
     /// $D x$ for `x` of degree `d`.

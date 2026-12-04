@@ -229,6 +229,17 @@ impl KoszulLift {
             }
         }
 
+        if std::env::var("KOSZUL_STATS").is_ok() {
+            let terms: usize = d1.values().map(Vec::len).sum();
+            eprintln!(
+                "new_box: d1 {} gens {} terms; act memo {} entries; up cache {} entries, {} monomials",
+                d1.len(),
+                terms,
+                memo.len(),
+                up_cache.len(),
+                up_cache.values().map(Vec::len).sum::<usize>()
+            );
+        }
         // The change of basis between Q^E P(R) (Milnor) and P(R) Q^E.
         let label = |d: i32, i: usize| {
             let e = algebra.basis_element_from_index(d, i);
@@ -1015,7 +1026,7 @@ fn cohomology(
 /// A term $\tau^e\, b \cdot g$ of an element of the free $A_\mathbb{C}$-module on the generators:
 /// the generator's number in [`LeanLift::gens`], the index of the Milnor basis element $b$ in its
 /// degree (fixed by the generator and the element's degree), and $e$.
-pub type Term = (u32, u32, u8);
+pub type Term = (u32, u16, u8);
 
 /// Sorts `v` and cancels equal terms in pairs.
 fn normalize(v: &mut Vec<Term>) {
@@ -1095,7 +1106,7 @@ impl KoszulLift {
         let engine = MotivicMilnorAlgebra::new();
         engine.compute_basis(max_t);
 
-        let p_of = |r: PackedXi| -> (i32, u32) {
+        let p_of = |r: PackedXi| -> (i32, u16) {
             let p: Vec<_> = unpack(r).into_iter().map(|x| x as _).collect();
             let mut e = MilnorBasisElement {
                 q_part: 0,
@@ -1103,9 +1114,9 @@ impl KoszulLift {
                 degree: 0,
             };
             self.algebra.compute_degree(&mut e);
-            (e.degree, self.algebra.basis_element_to_index(&e) as u32)
+            (e.degree, self.algebra.basis_element_to_index(&e) as u16)
         };
-        let q_of: Vec<(i32, u32)> = (0..QDOWN_VARS)
+        let q_of: Vec<(i32, u16)> = (0..QDOWN_VARS)
             .map(|i| {
                 let mut e = MilnorBasisElement {
                     q_part: 1 << i,
@@ -1114,13 +1125,13 @@ impl KoszulLift {
                 };
                 self.algebra.compute_degree(&mut e);
                 if e.degree > max_t {
-                    return (e.degree, u32::MAX);
+                    return (e.degree, u16::MAX);
                 }
-                (e.degree, self.algebra.basis_element_to_index(&e) as u32)
+                (e.degree, self.algebra.basis_element_to_index(&e) as u16)
             })
             .collect();
         // D_1 by number: (degree and index of P(R'), target), targets outside the box dropped.
-        let d1: Vec<Vec<(i32, u32, u32)>> = gens
+        let d1: Vec<Vec<(i32, u16, u32)>> = gens
             .iter()
             .map(|g| {
                 self.d1[g]
@@ -1137,8 +1148,8 @@ impl KoszulLift {
         let this: &Self = self;
 
         // a · b in A_C with the τ-exponent of each term; the engine's order is opposite.
-        let products: DashMap<u64, Arc<[(u32, u8)]>> = DashMap::default();
-        let mul = |d1: i32, i1: u32, d2: i32, i2: u32| -> Arc<[(u32, u8)]> {
+        let products: DashMap<u64, Arc<[(u16, u8)]>> = DashMap::default();
+        let mul = |d1: i32, i1: u16, d2: i32, i2: u16| -> Arc<[(u16, u8)]> {
             let key = (d1 as u64) << 48 | (i1 as u64) << 32 | (d2 as u64) << 16 | i2 as u64;
             if let Some(v) = products.get(&key) {
                 return Arc::clone(&v);
@@ -1147,14 +1158,14 @@ impl KoszulLift {
                 *engine.basis_element(d2, i2 as usize),
                 *engine.basis_element(d1, i1 as usize),
             );
-            let v: Arc<[(u32, u8)]> = algebra::motivic::milnor::multiply_closed(x, y)
+            let v: Arc<[(u16, u8)]> = algebra::motivic::milnor::multiply_closed(x, y)
                 .into_iter()
                 .map(|z| {
                     let idx = engine
                         .index_of(d1 + d2, &z)
                         .expect("product landed outside the basis");
                     let e = engine.tau_exponent(d2, i2 as usize, d1, i1 as usize, idx);
-                    (idx as u32, e as u8)
+                    (u16::try_from(idx).expect("Milnor index past u16"), e as u8)
                 })
                 .collect();
             products.insert(key, Arc::clone(&v));
@@ -1162,8 +1173,8 @@ impl KoszulLift {
         };
         // The Koszul contraction of b in degree d on a generator whose K first has index
         // `min_k`: for each term, the index i moved into K and the Milnor indices of the rest.
-        let contractions: DashMap<(i32, u32, u8), Arc<[(u8, u32)]>> = DashMap::default();
-        let contract_basis = |d: i32, c: u32, min_k: u8| -> Arc<[(u8, u32)]> {
+        let contractions: DashMap<(i32, u16, u8), Arc<[(u8, u16)]>> = DashMap::default();
+        let contract_basis = |d: i32, c: u16, min_k: u8| -> Arc<[(u8, u16)]> {
             if let Some(v) = contractions.get(&(d, c, min_k)) {
                 return Arc::clone(&v);
             }
@@ -1187,10 +1198,10 @@ impl KoszulLift {
                 this.algebra.compute_degree(&mut rest);
                 let ri = this.algebra.basis_element_to_index(&rest);
                 for (j, _) in this.pq_to_milnor[rest.degree as usize][ri].iter_nonzero() {
-                    out.push((i as u8, j as u32));
+                    out.push((i as u8, j as u16));
                 }
             }
-            let v: Arc<[(u8, u32)]> = out.into();
+            let v: Arc<[(u8, u16)]> = out.into();
             contractions.insert((d, c, min_k), Arc::clone(&v));
             v
         };
@@ -1303,7 +1314,7 @@ impl KoszulLift {
             .map(|g| {
                 let mut v: Vec<Term> = lower(g)
                     .into_iter()
-                    .filter(|&(l, _)| q_of[l].1 != u32::MAX)
+                    .filter(|&(l, _)| q_of[l].1 != u16::MAX)
                     .filter_map(|(l, gl)| Some((*id.get(&gl)?, q_of[l].1, 0)))
                     .collect();
                 v.sort_unstable();

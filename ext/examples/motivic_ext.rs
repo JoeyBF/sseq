@@ -6,7 +6,6 @@ use std::{collections::BTreeMap, io::Write, time::Instant};
 use ext::{
     koszul_lift::KoszulLift,
     motivic_sphere::{SavedBackbone, TauExt},
-    tau_lift::Backbone,
 };
 
 /// Usage: `motivic_ext <save copy> <max stem> <margin> <out dir>`.
@@ -37,24 +36,43 @@ fn main() -> anyhow::Result<()> {
     let max_h = max_n + 2;
     let max_t = box_n + max_h + 1;
     let start = Instant::now();
-    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min(max_n + a + 4))?;
+    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
     eprintln!("backbone: {} terms, {:.1?}", bb.num_terms, start.elapsed());
-    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, false);
-    eprintln!(
-        "generators and D_1: {:.1?}, rss {:.2} GB",
-        start.elapsed(),
-        rss()
-    );
-    let lean = lift.lean();
-    eprintln!(
-        "D: {} generators, {} terms, {:.1?}, rss {:.2} GB",
-        lean.gens.len(),
-        lean.num_terms(),
-        start.elapsed(),
-        rss()
-    );
-    drop(lift);
-    eprintln!("dropped the lift: rss {:.2} GB", rss());
+    let lean = if let Ok(path) = std::env::var("LOAD_LIFT") {
+        let lean = ext::motivic_sphere::load_lift(std::path::Path::new(&path))?;
+        eprintln!(
+            "loaded {path}: {} generators, {} terms, {:.1?}, rss {:.2} GB",
+            lean.gens.len(),
+            lean.num_terms(),
+            start.elapsed(),
+            rss()
+        );
+        lean
+    } else {
+        let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, false);
+        eprintln!(
+            "generators and D_1: {:.1?}, rss {:.2} GB",
+            start.elapsed(),
+            rss()
+        );
+        let lean = lift.lean();
+        eprintln!(
+            "D: {} generators, {} terms, {:.1?}, rss {:.2} GB",
+            lean.gens.len(),
+            lean.num_terms(),
+            start.elapsed(),
+            rss()
+        );
+        if let Ok(path) = std::env::var("SAVE_LIFT") {
+            ext::motivic_sphere::save_lift(&lean, std::path::Path::new(&path))?;
+            eprintln!("saved {path}: {:.1?}", start.elapsed());
+        }
+        lean
+    };
+    let d1: usize = lean.d.iter().map(|v| v.first().map_or(0, Vec::len)).sum();
+    let d0: usize = lean.d0.iter().map(Vec::len).sum();
+    let vecs: usize = lean.d.iter().map(Vec::len).sum();
+    eprintln!("D_1 terms {d1}, D_0 terms {d0}, D_m vectors {vecs}");
     let ext = TauExt::new(&lean, max_h);
     eprintln!(
         "Ext: {} generators, {:.1?}",
@@ -81,12 +99,23 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
-    // The τ-free rank is classical Ext: the generators of the saved resolution.
+    // The τ-free rank is classical Ext: the ranks of the saved resolution, from its rank.csv.
+    let ranks: BTreeMap<(i32, i32), usize> = match std::env::var("RANKS") {
+        Ok(path) => std::fs::read_to_string(path)?
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let v: Vec<i64> = l.split(',').map(|x| x.parse().unwrap()).collect();
+                ((v[0] as i32, v[1] as i32), v[2] as usize)
+            })
+            .collect(),
+        Err(_) => BTreeMap::new(),
+    };
     let mut bad = 0;
     let mut classical = 0;
     for n in 0..=max_n {
         for s in 0..=max_n + 1 {
-            let want = bb.num_gens(s, n + s);
+            let want = ranks.get(&(n, s)).copied().unwrap_or(0);
             let got = free.get(&(n, s)).copied().unwrap_or(0);
             classical += want;
             if got != want {
