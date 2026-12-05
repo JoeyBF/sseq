@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use ext::{
-    koszul_lift::KoszulLift,
+    koszul_lift::{Build, KoszulLift},
     motivic_products::Ktilde,
     motivic_sphere::{SavedBackbone, TauExt},
 };
@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     let max_t = box_n + max_h + 1;
     let start = Instant::now();
     let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
-    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, false);
+    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean);
     let lean = lift.lean();
     let ext = TauExt::new(&lean, max_h);
     eprintln!(

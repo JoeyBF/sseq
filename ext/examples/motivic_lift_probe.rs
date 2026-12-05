@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, time::Instant};
 
 use ext::{
-    koszul_lift::KoszulLift,
+    koszul_lift::{Build, KoszulLift},
     motivic_sphere::SavedBackbone,
     tau_lift::{Backbone, Gen},
 };
@@ -45,10 +45,11 @@ fn main() -> anyhow::Result<()> {
     let start = Instant::now();
     let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min(max_n.min(1 << 20) + a + 4))?;
     eprintln!("backbone: {} terms, {:?}", bb.num_terms, start.elapsed());
-    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, max_n, !lean);
+    let build = if lean { Build::Lean } else { Build::Full };
+    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, max_n, build);
     eprintln!("lift: {:?}, rss {:.2} GB", start.elapsed(), rss());
     let compare = (lean && std::env::var("COMPARE").is_ok())
-        .then(|| KoszulLift::new_box(&bb, max_h, max_t, max_n, true).all_orders());
+        .then(|| KoszulLift::new_box(&bb, max_h, max_t, max_n, Build::Full).all_orders());
     let delta = if lean {
         let l = lift.lean();
         eprintln!(

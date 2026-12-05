@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, io::Write, time::Instant};
 
 use ext::{
-    koszul_lift::KoszulLift,
+    koszul_lift::{Build, KoszulLift},
     motivic_sphere::{SavedBackbone, TauExt},
 };
 
@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
         );
         lean
     } else {
-        let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, false);
+        let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean);
         eprintln!(
             "generators and D_1: {:.1?}, rss {:.2} GB",
             start.elapsed(),

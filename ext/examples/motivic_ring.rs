@@ -8,7 +8,7 @@ use std::{
 };
 
 use ext::{
-    koszul_lift::KoszulLift,
+    koszul_lift::{Build, KoszulLift},
     motivic_products::{Ktilde, Ring},
     motivic_sphere::{SavedBackbone, TauExt, load_lift},
 };
@@ -51,7 +51,7 @@ fn main() -> anyhow::Result<()> {
         Ok(path) => load_lift(Path::new(&path))?,
         Err(_) => {
             let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
-            KoszulLift::new_box(&bb, max_h, max_t, box_n, false).lean()
+            KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean()
         }
     };
     eprintln!(

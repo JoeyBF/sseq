@@ -129,17 +129,17 @@ struct CompactD1 {
 impl KoszulLift {
     /// The lift through homological degree `max_h` and motivic degree `max_t`.
     pub fn new<B: Backbone + Sync>(res: &B, max_h: i32, max_t: i32) -> Self {
-        Self::new_box(res, max_h, max_t, i32::MAX, true)
+        Self::new_box(res, max_h, max_t, i32::MAX, Build::Full)
     }
 
-    /// [`Self::new`] with only the generators of stem at most `max_n`; without `legacy`, the
-    /// first-order $D_2$ and $D_3$ that [`Self::pages`] reads are not built.
+    /// [`Self::new`] with only the generators of stem at most `max_n`, building what `build`
+    /// asks for.
     pub fn new_box<B: Backbone + Sync>(
         res: &B,
         max_h: i32,
         max_t: i32,
         max_n: i32,
-        legacy: bool,
+        build: Build,
     ) -> Self {
         let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
         algebra.compute_basis(max_t);
@@ -245,7 +245,7 @@ impl KoszulLift {
         };
         let mut d1: FxHashMap<Gen, Vec<(PackedXi, Gen)>> = FxHashMap::default();
         let mut compact = None;
-        if legacy {
+        if build != Build::Lean {
             for by_t in &gens {
                 for list in by_t.values() {
                     for &g in list {
@@ -356,7 +356,7 @@ impl KoszulLift {
             pq_to_milnor,
             milnor_to_pq,
         };
-        if !legacy {
+        if build != Build::Full {
             return lift;
         }
 
@@ -1414,5 +1414,32 @@ impl KoszulLift {
             d: d.into_iter().map(|x| x.into_inner().unwrap()).collect(),
             d0,
         }
+    }
+}
+
+/// What [`KoszulLift::new_box`] builds beyond the generators.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Build {
+    /// $D_1$ by number only, for [`KoszulLift::lean`].
+    Lean,
+    /// $D_1$ by generator, $W$, $D_2$ and $D_3$, for [`KoszulLift::pages`].
+    Full,
+}
+
+impl KoszulLift {
+    /// The constant terms of $D_3$ by generator: the generators $g'$ with $g'^* \in \delta_1 g^*$.
+    pub fn full_delta1(&self) -> FxHashMap<Gen, Vec<Gen>> {
+        self.d3
+            .iter()
+            .map(|(g, e)| {
+                let mut v: Vec<Gen> = e
+                    .iter()
+                    .filter(|(g2, v)| gen_degree(g2) == gen_degree(g) && v.entry(0) == 1)
+                    .map(|(g2, _)| *g2)
+                    .collect();
+                v.sort_unstable();
+                (*g, v)
+            })
+            .collect()
     }
 }
