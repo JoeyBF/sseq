@@ -29,6 +29,18 @@ fn peak_gb() -> f64 {
         .map_or(0.0, |kb| kb / 1e6)
 }
 
+/// The resident memory now, in GB.
+fn rss_gb() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+        })
+        .map_or(0.0, |kb| kb / 1e6)
+}
+
 /// The shifts of `h_1, ..., h_4` and the Hopf cell actions, as `ctau_scale` builds its tables.
 const SHIFTS: [u128; 10] = [1, 2, 3, 4, 5, 6, 8, 9, 10, 12];
 
@@ -137,6 +149,7 @@ fn main() -> anyhow::Result<()> {
         constants: &no_constants,
         classical_up: &classical_up,
     };
+    let per_key_cache = std::env::var("D1_CACHE").is_ok_and(|v| v == "key");
     let engine = MotivicMilnorAlgebra::new();
     engine.compute_basis(top_t);
     eprintln!(
@@ -152,13 +165,31 @@ fn main() -> anyhow::Result<()> {
     let start = Instant::now();
     use maybe_rayon::prelude::*;
     use std::io::Write;
-    let keys: Vec<(i32, i32)> = ext.keys().to_vec();
+    // ONLY=a,u restricts to one filtration and weight, for profiling.
+    let only: Option<(i32, i32)> = std::env::var("ONLY").ok().and_then(|v| {
+        let (a, u) = v.split_once(',')?;
+        Some((a.parse().ok()?, u.parse().ok()?))
+    });
+    let keys: Vec<(i32, i32)> = ext
+        .keys()
+        .iter()
+        .copied()
+        .filter(|k| only.is_none_or(|o| o == *k))
+        .collect();
+    let reported = std::sync::atomic::AtomicI32::new(0);
     let per_key: Vec<(String, [usize; 6])> = keys
         .into_maybe_par_iter()
         .map(|(a, u)| {
             let mut out = String::new();
             let mut stats = [0usize; 6];
             let n = 2 * u - a;
+            if n % 10 == 0 && reported.fetch_max(n, std::sync::atomic::Ordering::Relaxed) < n {
+                eprintln!(
+                    "d_3: stem {n} after {:.1?}, rss {:.1} GB",
+                    start.elapsed(),
+                    rss_gb()
+                );
+            }
             let Some(red) = ext.reduced(a, u) else {
                 return (out, stats);
             };
@@ -166,6 +197,25 @@ fn main() -> anyhow::Result<()> {
             if n < 1 || red.towers.is_empty() || targets.is_empty() {
                 return (out, stats);
             }
+            // With D1_CACHE=key, D_1 is cached for this (a, u) only, which bounds the memory by
+            // the largest of them at the price of recomputing what neighbours share.
+            let local: dashmap::DashMap<Gen, D1Terms> = Default::default();
+            let d1_local = |g: Gen| {
+                if let Some(v) = local.get(&g) {
+                    return D1Terms::clone(&v);
+                }
+                let mut v = Vec::new();
+                d1_source.terms(g, false, &mut |r, g2| v.push((r, g2)));
+                let v: D1Terms = v.into();
+                local.insert(g, D1Terms::clone(&v));
+                v
+            };
+            let input_local = CocycleInputs {
+                d1: &d1_local,
+                constants: &no_constants,
+                classical_up: &classical_up,
+            };
+            let input = if per_key_cache { &input_local } else { &input };
             let space = ext.space(&q, &bb, a, u);
             let tspace = ext.space(&q, &bb, a + 3, u + 1);
             // The levels each lives at, capped where a box of stem max_n would stop.
@@ -228,7 +278,7 @@ fn main() -> anyhow::Result<()> {
                 let mut sources: Vec<Gen> = z_cells.iter().flatten().copied().collect();
                 sources.sort_unstable();
                 sources.dedup();
-                let (d, counts) = lift.delta1_on(&engine, &input, &support, &sources);
+                let (d, counts) = lift.delta1_on(&engine, input, &support, &sources);
                 for (xi, x) in xs.iter().zip(&x_cells) {
                     for (zj, z) in zs.iter().zip(&z_cells) {
                         let mut c = 0;

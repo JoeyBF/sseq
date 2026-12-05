@@ -1544,9 +1544,53 @@ struct Pruned<'a> {
     products: usize,
     /// The cells whose $D_1$ was read.
     touched: rustc_hash::FxHashSet<Gen>,
+    /// The terms of $D_1$ on each cell that [`Self::keep2`] keeps.
+    kept: FxHashMap<Gen, D1Terms>,
+    /// The $\tau^1$ part of $P(R_1) P(R_2)$ in $A_\mathbb{C}$, by Milnor index.
+    tau_part: FxHashMap<(PackedXi, PackedXi), Arc<[usize]>>,
+    /// The degree and index of each $P(R)$.
+    p_index: FxHashMap<PackedXi, (i32, usize)>,
 }
 
 impl Pruned<'_> {
+    /// The degree and index of $P(R)$, remembered.
+    fn p_index(&mut self, r: PackedXi) -> (i32, usize) {
+        let lift = self.lift;
+        *self.p_index.entry(r).or_insert_with(|| lift.p_index(r))
+    }
+
+    /// The terms of $D_1$ on `g` that can reach $R_3$ through one more step of $D_2$.
+    fn kept(&mut self, g: Gen) -> D1Terms {
+        if let Some(v) = self.kept.get(&g) {
+            return D1Terms::clone(v);
+        }
+        let v: D1Terms = (self.d1)(g)
+            .iter()
+            .filter(|(_, g2)| self.keep2(g2))
+            .copied()
+            .collect();
+        self.kept.insert(g, D1Terms::clone(&v));
+        v
+    }
+
+    /// The Milnor indices of the $\tau^1$ part of $P(R_1) P(R_2)$.
+    fn tau_part(&mut self, r1: PackedXi, r2: PackedXi) -> Arc<[usize]> {
+        if let Some(v) = self.tau_part.get(&(r1, r2)) {
+            return Arc::clone(v);
+        }
+        let (o1, i1) = self.p_index(r1);
+        let (o2, i2) = self.p_index(r2);
+        // The engine orders its factors oppositely to the Milnor algebra.
+        let v: Arc<[usize]> = self
+            .engine
+            .product_indexed(o2, i2, o1, i1)
+            .into_iter()
+            .filter(|&idx| self.engine.tau_exponent(o2, i2, o1, i1, idx) == 1)
+            .collect();
+        self.tau_part.insert((r1, r2), Arc::clone(&v));
+        v
+    }
+
     /// Whether a term of $D_2$ on `g` can reach $R_3$.
     fn keep2(&self, g: &Gen) -> bool {
         self.r3.contains(g) || self.above.contains(&(g.0, g.1))
@@ -1583,22 +1627,19 @@ impl Pruned<'_> {
         let mut w = Elem::default();
         self.touched.insert(g);
         for &(r1, g1) in (self.d1)(g).iter() {
-            let (o1, i1) = lift.p_index(r1);
+            let o1 = self.p_index(r1).0;
             self.touched.insert(g1);
-            for &(r2, g2) in (self.d1)(g1).iter() {
-                if !self.keep2(&g2) {
+            for &(r2, g2) in self.kept(g1).iter() {
+                let o2 = self.p_index(r2).0;
+                self.products += 1;
+                let part = self.tau_part(r1, r2);
+                if part.is_empty() {
                     continue;
                 }
-                let (o2, i2) = lift.p_index(r2);
-                self.products += 1;
-                // The engine orders its factors oppositely to the Milnor algebra.
-                for idx in self.engine.product_indexed(o2, i2, o1, i1) {
-                    if self.engine.tau_exponent(o2, i2, o1, i1, idx) == 1 {
-                        let dim = lift.algebra.dimension(o1 + o2);
-                        w.entry(g2)
-                            .or_insert_with(|| FpVector::new(TWO, dim))
-                            .add_basis_element(idx, 1);
-                    }
+                let dim = lift.algebra.dimension(o1 + o2);
+                let v = w.entry(g2).or_insert_with(|| FpVector::new(TWO, dim));
+                for &idx in part.iter() {
+                    v.add_basis_element(idx, 1);
                 }
             }
         }
@@ -1834,6 +1875,9 @@ impl KoszulLift {
             d3: FxHashMap::default(),
             products: 0,
             touched: Default::default(),
+            kept: FxHashMap::default(),
+            tau_part: FxHashMap::default(),
+            p_index: FxHashMap::default(),
         };
         let support: rustc_hash::FxHashSet<Gen> = support.iter().copied().collect();
         let out = sources
