@@ -477,6 +477,30 @@ impl KoszulLift {
         out
     }
 
+    /// The map `targets` from the generators of $M_h$ in degree `t` to those of $M_{h-1}$, by
+    /// number, keyed by the target as [`Self::constants`] is.
+    fn constants_of(
+        &self,
+        h: usize,
+        t: i32,
+        targets: impl Fn(&Gen) -> Vec<Gen>,
+    ) -> FxHashMap<usize, Vec<usize>> {
+        let index: FxHashMap<Gen, usize> = self.gens[h - 1][&t]
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (*g, i))
+            .collect();
+        let mut m: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for (i, g) in self.gens[h][&t].iter().enumerate() {
+            for g2 in targets(g) {
+                if let Some(&j) = index.get(&g2) {
+                    m.entry(j).or_default().push(i);
+                }
+            }
+        }
+        m
+    }
+
     /// The generators $g'$ of $M_{h-1}$ in degree `t` with $\delta_0 g'^* \ni g^*$ ($D_1$ has a
     /// constant $g'$ on $g$), and likewise for $\delta_1$ from $D_3$.
     fn constants(&self, h: usize, t: i32, which: u8) -> Vec<FxHashMap<usize, Vec<usize>>> {
@@ -518,6 +542,15 @@ impl KoszulLift {
 
     /// $\dim E_1$ and the rank of $d_1$ out of it by (stem, $s$, weight), for $s$ below the top.
     pub fn pages(&self) -> BTreeMap<(i32, i32, i32), (usize, usize)> {
+        self.pages_with(None)
+    }
+
+    /// [`Self::pages`] with $\delta_1$ given by generator, as from [`Self::full_delta1`], in
+    /// place of the lift's own.
+    pub fn pages_with(
+        &self,
+        delta1: Option<&FxHashMap<Gen, Vec<Gen>>>,
+    ) -> BTreeMap<(i32, i32, i32), (usize, usize)> {
         let top = self.gens.len() - 2;
         let mut out = BTreeMap::new();
         let max_t = *self.gens[0].keys().max().unwrap();
@@ -536,6 +569,8 @@ impl KoszulLift {
                 .map(|h| {
                     if h == 0 {
                         FxHashMap::default()
+                    } else if let Some(delta1) = delta1 {
+                        self.constants_of(h, t, |g| delta1.get(g).cloned().unwrap_or_default())
                     } else {
                         self.constants(h, t, 1).remove(0)
                     }
@@ -1457,6 +1492,21 @@ impl<'r, B: Backbone> D1Source<'r, B> {
         block.get(&k).cloned().unwrap_or_default()
     }
 
+    /// $\chi(P(R))$ acting on $\gamma_K$, as $D_1$ untwists $P(R) (x' \otimes \gamma_K)$: the
+    /// $\gamma_{K'}$ with odd coefficient.
+    pub fn act(&self, r: PackedXi, k: QMono) -> Vec<QMono> {
+        let mut c: FxHashMap<QMono, u8> = FxHashMap::default();
+        for &s in self.chi.get(&r).into_iter().flatten() {
+            for k2 in self.up(s, k) {
+                *c.entry(k2).or_default() ^= 1;
+            }
+        }
+        c.into_iter()
+            .filter(|&(_, x)| x == 1)
+            .map(|(k2, _)| k2)
+            .collect()
+    }
+
     /// The terms of $D_1$ on `g`, passed to `out`; only those with $R_1 = 0$, which give
     /// $\delta_0$, when `constants`.
     pub fn terms(&self, g: Gen, constants: bool, out: &mut dyn FnMut(PackedXi, Gen)) {
@@ -1550,6 +1600,8 @@ struct Pruned<'a> {
     tau_part: FxHashMap<(PackedXi, PackedXi), Arc<[usize]>>,
     /// The degree and index of each $P(R)$.
     p_index: FxHashMap<PackedXi, (i32, usize)>,
+    /// Whether every target is kept, for [`KoszulLift::d3_bases`].
+    all: bool,
 }
 
 impl Pruned<'_> {
@@ -1593,7 +1645,12 @@ impl Pruned<'_> {
 
     /// Whether a term of $D_2$ on `g` can reach $R_3$.
     fn keep2(&self, g: &Gen) -> bool {
-        self.r3.contains(g) || self.above.contains(&(g.0, g.1))
+        self.all || self.r3.contains(g) || self.above.contains(&(g.0, g.1))
+    }
+
+    /// Whether `g` is in $R_3$, or everything is kept.
+    fn in_r3(&self, g: &Gen) -> bool {
+        self.all || self.r3.contains(g)
     }
 
     /// $D_1$ on an element of total degree `t`, read from `d1`.
@@ -1663,10 +1720,10 @@ impl Pruned<'_> {
         let t = gen_degree(&g);
         let d2 = self.d2(g);
         let mut arg = self.apply_d1(&d2, t);
-        arg.retain(|g2, _| self.r3.contains(g2));
+        arg.retain(|g2, _| self.in_r3(g2));
         for &(r1, g1) in (self.d1)(g).iter() {
             let mut e = self.d2(g1);
-            e.retain(|g2, _| self.r3.contains(g2));
+            e.retain(|g2, _| self.in_r3(g2));
             if !e.is_empty() {
                 add_elem(&mut arg, &lift.p_mul(r1, &e, gen_degree(&g1)));
             }
@@ -1676,7 +1733,7 @@ impl Pruned<'_> {
             add_elem(&mut arg, &lift.q_mul(i, &e, gen_degree(&gi)));
         }
         let mut d3 = lift.contract(&arg, t);
-        d3.retain(|g2, _| self.r3.contains(g2));
+        d3.retain(|g2, _| self.in_r3(g2));
         self.d3.insert(g, d3.clone());
         d3
     }
@@ -1707,6 +1764,22 @@ impl KoszulLift {
                 (*g, v)
             })
             .collect()
+    }
+
+    /// The number of terms $P(R) g'$ of $D_3(g)$.
+    pub fn d3_size(&self, g: &Gen) -> usize {
+        self.d3
+            .get(g)
+            .into_iter()
+            .flatten()
+            .map(|(_, v)| v.iter_nonzero().count())
+            .sum()
+    }
+
+    /// [`Self::delta1_twisted`] from this lift's own $D_3(x \otimes 1)$.
+    pub fn predicted_delta1<B: Backbone>(&self, source: &D1Source<B>, g: Gen) -> Vec<Gen> {
+        let base: Gen = (g.0, g.1, Default::default());
+        self.delta1_twisted(source, self.d3.get(&base).unwrap_or(&Elem::default()), g)
     }
 
     /// The degree and index of $P(R)$.
@@ -1878,6 +1951,7 @@ impl KoszulLift {
             kept: FxHashMap::default(),
             tau_part: FxHashMap::default(),
             p_index: FxHashMap::default(),
+            all: false,
         };
         let support: rustc_hash::FxHashSet<Gen> = support.iter().copied().collect();
         let out = sources
@@ -1897,6 +1971,77 @@ impl KoszulLift {
             .collect();
         let held = |m: &FxHashMap<Gen, Elem>| m.values().map(|e| e.len()).sum::<usize>();
         (out, [held(&p.d2), held(&p.d3), p.products, p.touched.len()])
+    }
+}
+
+impl KoszulLift {
+    /// $D_3$ in full on cells with $K = 0$, the input of [`Self::delta1_twisted`], with the
+    /// number of products of $D_1$ coefficients formed for $W$.
+    pub fn d3_bases(
+        &self,
+        engine: &MotivicMilnorAlgebra,
+        input: &CocycleInputs,
+        gens: &[Gen],
+    ) -> (FxHashMap<Gen, FxHashMap<Gen, FpVector>>, usize) {
+        let mut p = Pruned {
+            lift: self,
+            engine,
+            d1: input.d1,
+            r3: Default::default(),
+            above: Default::default(),
+            d2: FxHashMap::default(),
+            d3: FxHashMap::default(),
+            products: 0,
+            touched: Default::default(),
+            kept: FxHashMap::default(),
+            tau_part: FxHashMap::default(),
+            p_index: FxHashMap::default(),
+            all: true,
+        };
+        let out = gens.iter().map(|&g| (g, p.d3(g))).collect();
+        (out, p.products)
+    }
+
+    /// $\delta_1(x \otimes \gamma_K)$ from `base` $= D_3(x \otimes 1)$: each term
+    /// $P(R) (x' \otimes \gamma_L)$ of it gives $x' \otimes \gamma_L \gamma_{K'}$ for the
+    /// $\gamma_{K'}$ in $\chi(P(R)) \gamma_K$, the constant part of $P(R)(x' \otimes \gamma_L)
+    /// \otimes \gamma_K$ in the diagonal module. Terms with a $Q$ give no constants.
+    pub fn delta1_twisted<B: Backbone>(
+        &self,
+        source: &D1Source<B>,
+        base: &FxHashMap<Gen, FpVector>,
+        g: Gen,
+    ) -> Vec<Gen> {
+        let t = 2 * g.1.0;
+        let mut c: FxHashMap<Gen, u8> = FxHashMap::default();
+        for (g2, v) in base {
+            let deg = t - gen_degree(g2);
+            for (i, _) in v.iter_nonzero() {
+                let e = self.algebra.basis_element_from_index(deg, i);
+                if e.q_part != 0 {
+                    continue;
+                }
+                let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
+                for k2 in source.act(pack(&p), g.2) {
+                    let mut k = g2.2;
+                    let mut odd = true;
+                    for j in 0..k.len() {
+                        odd &= k[j] & k2[j] == 0;
+                        k[j] += k2[j];
+                    }
+                    if odd {
+                        *c.entry((g2.0, g2.1, k)).or_default() ^= 1;
+                    }
+                }
+            }
+        }
+        let mut v: Vec<Gen> = c
+            .into_iter()
+            .filter(|&(_, x)| x == 1)
+            .map(|(g2, _)| g2)
+            .collect();
+        v.sort_unstable();
+        v
     }
 }
 

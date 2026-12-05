@@ -150,6 +150,11 @@ fn main() -> anyhow::Result<()> {
         classical_up: &classical_up,
     };
     let per_key_cache = std::env::var("D1_CACHE").is_ok_and(|v| v == "key");
+    // With D3_TWISTED=1, delta_1 on every cell comes from D_3 on the cells with K = 0
+    // (KoszulLift::delta1_twisted), computed once per classical generator.
+    let twisted = std::env::var("D3_TWISTED").is_ok_and(|v| v == "1");
+    let bases: dashmap::DashMap<Gen, Arc<rustc_hash::FxHashMap<Gen, FpVector>>> =
+        Default::default();
     let engine = MotivicMilnorAlgebra::new();
     engine.compute_basis(top_t);
     eprintln!(
@@ -278,7 +283,42 @@ fn main() -> anyhow::Result<()> {
                 let mut sources: Vec<Gen> = z_cells.iter().flatten().copied().collect();
                 sources.sort_unstable();
                 sources.dedup();
-                let (d, counts) = lift.delta1_on(&engine, input, &support, &sources);
+                let (d, counts) = if twisted {
+                    let zero = |g: &Gen| -> Gen { (g.0, g.1, Default::default()) };
+                    let mut missing: Vec<Gen> = sources
+                        .iter()
+                        .map(zero)
+                        .filter(|b| !bases.contains_key(b))
+                        .collect();
+                    missing.sort_unstable();
+                    missing.dedup();
+                    let mut products = 0;
+                    if !missing.is_empty() {
+                        let (made, p) = lift.d3_bases(&engine, input, &missing);
+                        products = p;
+                        for (b, e) in made {
+                            bases.insert(b, Arc::new(e));
+                        }
+                    }
+                    let support: rustc_hash::FxHashSet<Gen> = support.iter().copied().collect();
+                    let mut terms = 0;
+                    let d: rustc_hash::FxHashMap<Gen, Vec<Gen>> = sources
+                        .iter()
+                        .map(|&g| {
+                            let base = Arc::clone(&bases.get(&zero(&g)).unwrap());
+                            terms += base.len();
+                            let v: Vec<Gen> = lift
+                                .delta1_twisted(&d1_source, &base, g)
+                                .into_iter()
+                                .filter(|g2| support.contains(g2))
+                                .collect();
+                            (g, v)
+                        })
+                        .collect();
+                    (d, [0, terms, products, missing.len()])
+                } else {
+                    lift.delta1_on(&engine, input, &support, &sources)
+                };
                 for (xi, x) in xs.iter().zip(&x_cells) {
                     for (zj, z) in zs.iter().zip(&z_cells) {
                         let mut c = 0;
