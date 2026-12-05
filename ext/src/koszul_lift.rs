@@ -1534,7 +1534,7 @@ fn down_closure(cells: impl IntoIterator<Item = Gen>) -> rustc_hash::FxHashSet<G
 struct Pruned<'a> {
     lift: &'a KoszulLift,
     engine: &'a MotivicMilnorAlgebra,
-    d1: &'a dyn Fn(Gen) -> D1Terms,
+    d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     r3: rustc_hash::FxHashSet<Gen>,
     /// The generators $x'$ whose $dx'$ meets those of $R_3$.
     above: rustc_hash::FxHashSet<Classical>,
@@ -1644,9 +1644,9 @@ impl Pruned<'_> {
 /// $D_1$, $\delta_0$ and the backbone's up-index, as [`KoszulLift::d3_by_cocycles`] reads them.
 pub struct CocycleInputs<'a> {
     /// $D_1$ on a cell.
-    pub d1: &'a dyn Fn(Gen) -> D1Terms,
+    pub d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     /// The cells $g'$ with $g'^* \in \delta_0 g^*$.
-    pub constants: &'a dyn Fn(Gen) -> Vec<Gen>,
+    pub constants: &'a (dyn Fn(Gen) -> Vec<Gen> + Sync),
     /// See [`D1Source::classical_up`].
     pub classical_up: &'a FxHashMap<Classical, Vec<Classical>>,
 }
