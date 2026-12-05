@@ -146,57 +146,8 @@ impl KoszulLift {
         let engine = MotivicMilnorAlgebra::new();
         engine.compute_basis(max_t);
 
-        // Q monomials by (length, halved degree), with v_0 explicit.
-        let max_d = max_t / 2;
-        let mut q_by: FxHashMap<(u32, i32), Vec<QMono>> = FxHashMap::default();
-        for (d, bucket) in monomials(max_h as u32 + 2, |_| max_d).iter().enumerate() {
-            for m in bucket {
-                let len: u32 = m.iter().sum();
-                for j in len..=max_h as u32 + 2 {
-                    if 2 * d as i32 + j as i32 > max_t {
-                        break;
-                    }
-                    let mut q = [0u16; QDOWN_VARS];
-                    for (i, &e) in m.iter().enumerate() {
-                        q[i] = e as u16;
-                    }
-                    q[0] += (j - len) as u16;
-                    q_by.entry((j, d as i32)).or_default().push(q);
-                }
-            }
-        }
-        let q_down = QDown::new(max_h as u32 + 2, |_| max_d, Convention::Xi);
-        let memo = ActMemo::default();
-        // The up-action of s as the transpose of the down-action: for the monomials K' of one
-        // length and degree, each K the down-action of s takes some K' to, with those K'. Built
-        // once per block and shared by the threads.
-        type Block = FxHashMap<QMono, Vec<QMono>>;
-        let blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<Block>> = Default::default();
-        let up = |s: PackedXi, k: QMono| -> Vec<QMono> {
-            if s == 0 {
-                return vec![k];
-            }
-            let key = (s, qmono_len(&k), qdeg(&k) + rdeg(s));
-            let block = match blocks.get(&key) {
-                Some(b) => Arc::clone(&b),
-                None => {
-                    let (s, len, d2) = key;
-                    let mut block = Block::default();
-                    for k2 in q_by.get(&(len, d2)).into_iter().flatten() {
-                        for out in q_down.act_memo(s, k2, &memo, 1 << 22).iter() {
-                            let mut out = *out;
-                            out[0] += (len - qmono_len(&out)) as u16;
-                            block.entry(out).or_default().push(*k2);
-                        }
-                    }
-                    let block = Arc::new(block);
-                    blocks.insert(key, Arc::clone(&block));
-                    block
-                }
-            };
-            block.get(&k).cloned().unwrap_or_default()
-        };
-        let chi = chi_table(max_d);
+        let source = D1Source::new(res, max_h, max_t);
+        let (q_by, max_d) = (&source.q_by, max_t / 2);
 
         // Generators, by homological degree and motivic degree.
         let mut gens: Vec<BTreeMap<i32, Vec<Gen>>> = Vec::new();
@@ -229,23 +180,10 @@ impl KoszulLift {
 
         // D_1 on each generator: for the legacy pages by tuple, otherwise by number, with the
         // targets outside the box dropped.
-        let terms_of = |g: Gen, out: &mut dyn FnMut(PackedXi, Gen)| {
-            let (a, (t_z, z), k) = g;
-            if a > 0 {
-                for (r, x) in res.terms(a, t_z, z) {
-                    for r1 in splits(r) {
-                        for &s in chi.get(&(r - r1)).into_iter().flatten() {
-                            for &k2 in up(s, k).iter() {
-                                out(r1, (a - 1, x, k2));
-                            }
-                        }
-                    }
-                }
-            }
-        };
+        let terms_of = |g: Gen, out: &mut dyn FnMut(PackedXi, Gen)| source.terms(g, false, out);
         let mut d1: FxHashMap<Gen, Vec<(PackedXi, Gen)>> = FxHashMap::default();
         let mut compact = None;
-        if build != Build::Lean {
+        if matches!(build, Build::D1 | Build::Full) {
             for by_t in &gens {
                 for list in by_t.values() {
                     for &g in list {
@@ -255,7 +193,7 @@ impl KoszulLift {
                     }
                 }
             }
-        } else {
+        } else if build == Build::Lean {
             use maybe_rayon::prelude::*;
             let mut order: Vec<Gen> = gens
                 .iter()
@@ -301,8 +239,8 @@ impl KoszulLift {
                     .map_or(0, |c: &CompactD1| c.terms.iter().map(Vec::len).sum());
             eprintln!(
                 "new_box: {n} D_1 terms; act memo {} entries; {} up-action blocks",
-                memo.len(),
-                blocks.len()
+                source.cached().0,
+                source.cached().1
             );
         }
 
@@ -1420,10 +1358,289 @@ impl KoszulLift {
 /// What [`KoszulLift::new_box`] builds beyond the generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Build {
+    /// The generators only, for [`KoszulLift::d3_by_cocycles`] with a [`D1Source`].
+    Gens,
     /// $D_1$ by number only, for [`KoszulLift::lean`].
     Lean,
+    /// $D_1$ by generator only.
+    D1,
     /// $D_1$ by generator, $W$, $D_2$ and $D_3$, for [`KoszulLift::pages`].
     Full,
+}
+
+/// The terms $P(R') g'$ of $D_1$ on one cell.
+pub type D1Terms = Arc<[(PackedXi, Gen)]>;
+
+/// A generator $x$ of the backbone $P_a$, as `(a, (t, index))`.
+pub type Classical = (i32, (i32, u32));
+
+/// The up-action of one $P(S)$ on the monomials of one length and degree: for each $K$, the $K'$
+/// whose down-action contains it.
+type UpBlock = FxHashMap<QMono, Vec<QMono>>;
+
+/// $D_1$ on any cell, computed from the backbone when asked: each term $P(R) x$ of $dz$ gives
+/// $P(R_1) (a - 1, x, K')$ for each split $R = R_1 + R_2$, each $S$ in $\chi(R_2)$ and each $K'$
+/// that the down-action of $P(S)$ takes to $K$.
+pub struct D1Source<'r, B> {
+    res: &'r B,
+    /// The monomials by length and halved degree, $v_0$ explicit.
+    q_by: FxHashMap<(u32, i32), Vec<QMono>>,
+    q_down: QDown,
+    memo: ActMemo,
+    /// The up-action by $(S, |K|, \deg)$, built a block at a time and shared by the threads.
+    blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<UpBlock>>,
+    chi: FxHashMap<PackedXi, Vec<PackedXi>>,
+}
+
+impl<'r, B: Backbone> D1Source<'r, B> {
+    /// For the cells of homological degree through `max_h` and motivic degree through `max_t`.
+    pub fn new(res: &'r B, max_h: i32, max_t: i32) -> Self {
+        let max_d = max_t / 2;
+        let mut q_by: FxHashMap<(u32, i32), Vec<QMono>> = FxHashMap::default();
+        for (d, bucket) in monomials(max_h as u32 + 2, |_| max_d).iter().enumerate() {
+            for m in bucket {
+                let len: u32 = m.iter().sum();
+                for j in len..=max_h as u32 + 2 {
+                    if 2 * d as i32 + j as i32 > max_t {
+                        break;
+                    }
+                    let mut q = [0u16; QDOWN_VARS];
+                    for (i, &e) in m.iter().enumerate() {
+                        q[i] = e as u16;
+                    }
+                    q[0] += (j - len) as u16;
+                    q_by.entry((j, d as i32)).or_default().push(q);
+                }
+            }
+        }
+        Self {
+            res,
+            q_by,
+            q_down: QDown::new(max_h as u32 + 2, |_| max_d, Convention::Xi),
+            memo: ActMemo::default(),
+            blocks: Default::default(),
+            chi: chi_table(max_d),
+        }
+    }
+
+    /// The monomials $K'$ that the down-action of $P(S)$ takes to `k`.
+    fn up(&self, s: PackedXi, k: QMono) -> Vec<QMono> {
+        if s == 0 {
+            return vec![k];
+        }
+        let key = (s, qmono_len(&k), qdeg(&k) + rdeg(s));
+        let block = match self.blocks.get(&key) {
+            Some(b) => Arc::clone(&b),
+            None => {
+                let (s, len, d2) = key;
+                let mut block = UpBlock::default();
+                for k2 in self.q_by.get(&(len, d2)).into_iter().flatten() {
+                    for out in self.q_down.act_memo(s, k2, &self.memo, 1 << 22).iter() {
+                        let mut out = *out;
+                        out[0] += (len - qmono_len(&out)) as u16;
+                        block.entry(out).or_default().push(*k2);
+                    }
+                }
+                let block = Arc::new(block);
+                self.blocks.insert(key, Arc::clone(&block));
+                block
+            }
+        };
+        block.get(&k).cloned().unwrap_or_default()
+    }
+
+    /// The terms of $D_1$ on `g`, passed to `out`; only those with $R_1 = 0$, which give
+    /// $\delta_0$, when `constants`.
+    pub fn terms(&self, g: Gen, constants: bool, out: &mut dyn FnMut(PackedXi, Gen)) {
+        let (a, (t_z, z), k) = g;
+        if a == 0 {
+            return;
+        }
+        for (r, x) in self.res.terms(a, t_z, z) {
+            for r1 in splits(r) {
+                if constants && r1 != 0 {
+                    continue;
+                }
+                for &s in self.chi.get(&(r - r1)).into_iter().flatten() {
+                    for &k2 in self.up(s, k).iter() {
+                        out(r1, (a - 1, x, k2));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cells $g'$ with $g'^*$ in $\delta_0 g^*$: the terms of $D_1$ on `g` with $R_1 = 0$,
+    /// counted mod 2.
+    pub fn constants(&self, g: Gen) -> Vec<Gen> {
+        let mut c: FxHashMap<Gen, u8> = FxHashMap::default();
+        self.terms(g, true, &mut |_, g2| *c.entry(g2).or_default() ^= 1);
+        let mut v: Vec<Gen> = c
+            .into_iter()
+            .filter(|&(_, x)| x == 1)
+            .map(|(g2, _)| g2)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// For each generator $x$ of the backbone through filtration `max_a` and degree `max_t`, the
+    /// generators $z$ with $x$ in $dz$.
+    pub fn classical_up(&self, max_a: i32, max_t: i32) -> FxHashMap<Classical, Vec<Classical>> {
+        let mut up: FxHashMap<Classical, Vec<Classical>> = FxHashMap::default();
+        for a in 1..=max_a {
+            for t in 0..=max_t {
+                for z in 0..self.res.num_gens(a, t) as u32 {
+                    for (_, x) in self.res.terms(a, t, z) {
+                        up.entry((a - 1, x)).or_default().push((a, (t, z)));
+                    }
+                }
+            }
+        }
+        up
+    }
+
+    /// The number of cached monomial actions and up-action blocks.
+    pub fn cached(&self) -> (usize, usize) {
+        (self.memo.len(), self.blocks.len())
+    }
+}
+
+/// The cells $(a, x, K')$ with $K' \leq K$ for some $(a, x, K)$ in `cells`.
+fn down_closure(cells: impl IntoIterator<Item = Gen>) -> rustc_hash::FxHashSet<Gen> {
+    let mut out = rustc_hash::FxHashSet::default();
+    let mut stack: Vec<Gen> = cells.into_iter().collect();
+    while let Some(g) = stack.pop() {
+        if out.insert(g) {
+            stack.extend(lower(&g).into_iter().map(|(_, g2)| g2));
+        }
+    }
+    out
+}
+
+/// The first-order lift on demand, keeping only the terms that can still reach a set of cells:
+/// $D_3$ with targets in its down-closure $R_3$, and $D_2$ with targets in $R_3$ or on a
+/// generator $x'$ whose $dx'$ meets the generators of $R_3$. Products and multiplications by
+/// $Q_l$ keep the target of a term and the contraction only raises its $K$, so a term dropped
+/// never comes back; and $D_1$ on $(a, x, K)$ lands on the generators of $dx$ whatever $K$ is.
+struct Pruned<'a> {
+    lift: &'a KoszulLift,
+    engine: &'a MotivicMilnorAlgebra,
+    d1: &'a dyn Fn(Gen) -> D1Terms,
+    r3: rustc_hash::FxHashSet<Gen>,
+    /// The generators $x'$ whose $dx'$ meets those of $R_3$.
+    above: rustc_hash::FxHashSet<Classical>,
+    d2: FxHashMap<Gen, Elem>,
+    d3: FxHashMap<Gen, Elem>,
+    /// The products of $D_1$ coefficients formed for $W$.
+    products: usize,
+    /// The cells whose $D_1$ was read.
+    touched: rustc_hash::FxHashSet<Gen>,
+}
+
+impl Pruned<'_> {
+    /// Whether a term of $D_2$ on `g` can reach $R_3$.
+    fn keep2(&self, g: &Gen) -> bool {
+        self.r3.contains(g) || self.above.contains(&(g.0, g.1))
+    }
+
+    /// $D_1$ on an element of total degree `t`, read from `d1`.
+    fn apply_d1(&mut self, e: &Elem, t: i32) -> Elem {
+        let lift = self.lift;
+        let mut out = Elem::default();
+        for (g, v) in e {
+            let vd = t - gen_degree(g);
+            self.touched.insert(*g);
+            for &(r1, g1) in (self.d1)(*g).iter() {
+                let (od, pidx) = lift.p_index(r1);
+                let mut w = FpVector::new(TWO, lift.algebra.dimension(vd + od));
+                for (j, _) in v.iter_nonzero() {
+                    lift.algebra
+                        .multiply_basis_elements(w.as_slice_mut(), 1, vd, j, od, pidx);
+                }
+                if !w.is_zero() {
+                    add_term(&mut out, g1, &w);
+                }
+            }
+        }
+        out
+    }
+
+    /// $D_2(g)$ with the targets [`Self::keep2`] keeps.
+    fn d2(&mut self, g: Gen) -> Elem {
+        if let Some(e) = self.d2.get(&g) {
+            return e.clone();
+        }
+        let lift = self.lift;
+        let mut w = Elem::default();
+        self.touched.insert(g);
+        for &(r1, g1) in (self.d1)(g).iter() {
+            let (o1, i1) = lift.p_index(r1);
+            self.touched.insert(g1);
+            for &(r2, g2) in (self.d1)(g1).iter() {
+                if !self.keep2(&g2) {
+                    continue;
+                }
+                let (o2, i2) = lift.p_index(r2);
+                self.products += 1;
+                // The engine orders its factors oppositely to the Milnor algebra.
+                for idx in self.engine.product_indexed(o2, i2, o1, i1) {
+                    if self.engine.tau_exponent(o2, i2, o1, i1, idx) == 1 {
+                        let dim = lift.algebra.dimension(o1 + o2);
+                        w.entry(g2)
+                            .or_insert_with(|| FpVector::new(TWO, dim))
+                            .add_basis_element(idx, 1);
+                    }
+                }
+            }
+        }
+        w.retain(|_, v| !v.is_zero());
+        for (i, gi) in lower(&g) {
+            let e = self.d2(gi);
+            add_elem(&mut w, &lift.q_mul(i, &e, gen_degree(&gi)));
+        }
+        let mut d2 = lift.contract(&w, gen_degree(&g));
+        d2.retain(|g2, _| self.keep2(g2));
+        self.d2.insert(g, d2.clone());
+        d2
+    }
+
+    /// $D_3(g)$ with targets in $R_3$.
+    fn d3(&mut self, g: Gen) -> Elem {
+        if let Some(e) = self.d3.get(&g) {
+            return e.clone();
+        }
+        let lift = self.lift;
+        let t = gen_degree(&g);
+        let d2 = self.d2(g);
+        let mut arg = self.apply_d1(&d2, t);
+        arg.retain(|g2, _| self.r3.contains(g2));
+        for &(r1, g1) in (self.d1)(g).iter() {
+            let mut e = self.d2(g1);
+            e.retain(|g2, _| self.r3.contains(g2));
+            if !e.is_empty() {
+                add_elem(&mut arg, &lift.p_mul(r1, &e, gen_degree(&g1)));
+            }
+        }
+        for (i, gi) in lower(&g) {
+            let e = self.d3(gi);
+            add_elem(&mut arg, &lift.q_mul(i, &e, gen_degree(&gi)));
+        }
+        let mut d3 = lift.contract(&arg, t);
+        d3.retain(|g2, _| self.r3.contains(g2));
+        self.d3.insert(g, d3.clone());
+        d3
+    }
+}
+
+/// $D_1$, $\delta_0$ and the backbone's up-index, as [`KoszulLift::d3_by_cocycles`] reads them.
+pub struct CocycleInputs<'a> {
+    /// $D_1$ on a cell.
+    pub d1: &'a dyn Fn(Gen) -> D1Terms,
+    /// The cells $g'$ with $g'^* \in \delta_0 g^*$.
+    pub constants: &'a dyn Fn(Gen) -> Vec<Gen>,
+    /// See [`D1Source::classical_up`].
+    pub classical_up: &'a FxHashMap<Classical, Vec<Classical>>,
 }
 
 impl KoszulLift {
@@ -1442,4 +1659,204 @@ impl KoszulLift {
             })
             .collect()
     }
+
+    /// The degree and index of $P(R)$.
+    fn p_index(&self, r: PackedXi) -> (i32, usize) {
+        let p: Vec<_> = unpack(r).into_iter().map(|x| x as _).collect();
+        let mut e = MilnorBasisElement {
+            q_part: 0,
+            p_part: PPart::from_slice(&p),
+            degree: 0,
+        };
+        self.algebra.compute_degree(&mut e);
+        (e.degree, self.algebra.basis_element_to_index(&e))
+    }
+
+    /// The rank of $d_3$ out of each tridegree $(n, s, w)$ with $n \leq$ `max_n`, at the cocycle
+    /// level: $\langle \delta_1 x_i, z_j \rangle = \langle x_i, D_3 z_j \rangle$ for the $E_1$
+    /// cocycles $x_i$ there and the cycles $z_j$ of the dual complex spanning $E_1$ at
+    /// $(n - 1, s + 1, w + 1)$, with the first-order lift built only where it can join their
+    /// supports.
+    pub fn d3_by_cocycles(
+        &self,
+        max_n: i32,
+        input: &CocycleInputs,
+    ) -> BTreeMap<(i32, i32, i32), D3Entry> {
+        let engine = MotivicMilnorAlgebra::new();
+        engine.compute_basis(*self.gens[0].keys().max().unwrap());
+        let mut out = BTreeMap::new();
+        let top = self.gens.len() - 2;
+        let max_t = *self.gens[0].keys().max().unwrap();
+        let empty = BTreeMap::new();
+        for t in 0..=max_t {
+            let cells = |h: usize| -> &[Gen] {
+                self.gens
+                    .get(h)
+                    .unwrap_or(&empty)
+                    .get(&t)
+                    .map_or(&[], Vec::as_slice)
+            };
+            // d0[h]: cochain j of M_{h-1} to the cochains of M_h in its coboundary, and the
+            // boundary of the dual chains, cell i of M_h to cells of M_{h-1}.
+            let mut d0: Vec<FxHashMap<usize, Vec<usize>>> = vec![FxHashMap::default(); top + 2];
+            let mut boundary: Vec<Vec<Vec<usize>>> = vec![Vec::new(); top + 2];
+            for h in 1..=top + 1 {
+                let index: FxHashMap<Gen, usize> = cells(h - 1)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| (*g, i))
+                    .collect();
+                boundary[h] = vec![Vec::new(); cells(h).len()];
+                if index.is_empty() || (h as i32) < t - max_n {
+                    continue;
+                }
+                for (i, g) in cells(h).iter().enumerate() {
+                    for g2 in (input.constants)(*g) {
+                        if let Some(&j) = index.get(&g2) {
+                            d0[h].entry(j).or_default().push(i);
+                            boundary[h][i].push(j);
+                        }
+                    }
+                }
+            }
+            for h in 0..top {
+                let t_n = t - h as i32;
+                let (here_gens, next_gens) = (cells(h), cells(h + 1));
+                if t_n > max_n || here_gens.is_empty() || next_gens.is_empty() {
+                    continue;
+                }
+                let weights: std::collections::BTreeSet<i32> =
+                    here_gens.iter().map(gen_weight).collect();
+                for w in weights {
+                    let here: Vec<usize> = (0..here_gens.len())
+                        .filter(|&g| gen_weight(&here_gens[g]) == w)
+                        .collect();
+                    let incoming: Vec<Vec<usize>> = (0..cells(h.wrapping_sub(1)).len())
+                        .map(|g| d0[h].get(&g).cloned().unwrap_or_default())
+                        .collect();
+                    let reps = cohomology(
+                        &here,
+                        |g| d0[h + 1].get(&g).cloned().unwrap_or_default(),
+                        next_gens.len(),
+                        if h == 0 { Vec::new() } else { incoming },
+                        here_gens.len(),
+                    );
+                    if reps.is_empty() {
+                        continue;
+                    }
+                    let there: Vec<usize> = (0..next_gens.len())
+                        .filter(|&g| gen_weight(&next_gens[g]) == w + 1)
+                        .collect();
+                    let cycles = cohomology(
+                        &there,
+                        |g| boundary[h + 1][g].clone(),
+                        here_gens.len(),
+                        boundary[h + 2].clone(),
+                        next_gens.len(),
+                    );
+                    let mut entry = D3Entry {
+                        e1: reps.len(),
+                        ..Default::default()
+                    };
+                    if !cycles.is_empty() {
+                        let gather = |vs: &[FpVector], gens: &[Gen]| -> Vec<Gen> {
+                            let mut s: Vec<usize> = vs
+                                .iter()
+                                .flat_map(|r| r.iter_nonzero().map(|(i, _)| i))
+                                .collect();
+                            s.sort_unstable();
+                            s.dedup();
+                            s.into_iter().map(|i| gens[i]).collect()
+                        };
+                        let support = gather(&reps, here_gens);
+                        let sources = gather(&cycles, next_gens);
+                        let (d, counts) = self.delta1_on(&engine, input, &support, &sources);
+                        let index: FxHashMap<Gen, usize> =
+                            here_gens.iter().enumerate().map(|(i, g)| (*g, i)).collect();
+                        let mut ech = Echelon::default();
+                        for x in &reps {
+                            let mut row = FpVector::new(TWO, cycles.len());
+                            for (j, z) in cycles.iter().enumerate() {
+                                let mut c = 0;
+                                for (gi, _) in z.iter_nonzero() {
+                                    for g2 in &d[&next_gens[gi]] {
+                                        c ^= x.entry(index[g2]);
+                                    }
+                                }
+                                if c == 1 {
+                                    row.add_basis_element(j, 1);
+                                }
+                            }
+                            ech.insert(row);
+                        }
+                        entry.rank = ech.rows.len();
+                        entry.cells = [support.len(), sources.len()];
+                        entry.counts = counts;
+                    }
+                    out.insert((t_n, h as i32, w), entry);
+                }
+            }
+        }
+        out
+    }
+
+    /// For each of `sources`, the constant terms of $D_3$ on it that land in `support`, with
+    /// the first-order lift built by [`Pruned`]. Also returns the numbers of $D_2$ and $D_3$
+    /// terms held, of products formed and of cells whose $D_1$ was read.
+    fn delta1_on(
+        &self,
+        engine: &MotivicMilnorAlgebra,
+        input: &CocycleInputs,
+        support: &[Gen],
+        sources: &[Gen],
+    ) -> (FxHashMap<Gen, Vec<Gen>>, [usize; 4]) {
+        let r3 = down_closure(support.iter().copied());
+        let classical: rustc_hash::FxHashSet<Classical> = r3.iter().map(|g| (g.0, g.1)).collect();
+        let above = classical
+            .iter()
+            .flat_map(|x| input.classical_up.get(x).into_iter().flatten().copied())
+            .collect();
+        let mut p = Pruned {
+            lift: self,
+            engine,
+            d1: input.d1,
+            r3,
+            above,
+            d2: FxHashMap::default(),
+            d3: FxHashMap::default(),
+            products: 0,
+            touched: Default::default(),
+        };
+        let support: rustc_hash::FxHashSet<Gen> = support.iter().copied().collect();
+        let out = sources
+            .iter()
+            .map(|&g| {
+                let mut v: Vec<Gen> = p
+                    .d3(g)
+                    .iter()
+                    .filter(|(g2, v)| {
+                        support.contains(g2) && gen_degree(g2) == gen_degree(&g) && v.entry(0) == 1
+                    })
+                    .map(|(g2, _)| *g2)
+                    .collect();
+                v.sort_unstable();
+                (g, v)
+            })
+            .collect();
+        let held = |m: &FxHashMap<Gen, Elem>| m.values().map(|e| e.len()).sum::<usize>();
+        (out, [held(&p.d2), held(&p.d3), p.products, p.touched.len()])
+    }
+}
+
+/// One tridegree of [`KoszulLift::d3_by_cocycles`].
+#[derive(Clone, Debug, Default)]
+pub struct D3Entry {
+    /// $\dim E_1$.
+    pub e1: usize,
+    /// The rank of $d_3$ out of it.
+    pub rank: usize,
+    /// The cells in the supports of the cocycles and of the dual cycles.
+    pub cells: [usize; 2],
+    /// The $D_2$ and $D_3$ terms held, the products formed and the cells whose $D_1$ was read.
+    pub counts: [usize; 4],
 }
