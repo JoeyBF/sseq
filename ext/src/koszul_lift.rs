@@ -111,10 +111,9 @@ pub struct KoszulLift {
     /// $D_2$ and $D_3$ on each generator.
     d2: FxHashMap<Gen, Elem>,
     d3: FxHashMap<Gen, Elem>,
-    /// Per degree, $P(R) Q^E$ in the Milnor basis, by Milnor basis label.
-    pq_to_milnor: Vec<Vec<FpVector>>,
-    /// Per degree, the Milnor basis in the basis $P(R) Q^E$.
-    milnor_to_pq: Vec<Vec<FpVector>>,
+    /// Per degree, built when first asked for by [`Self::bases`]: $P(R) Q^E$ in the Milnor
+    /// basis, by Milnor basis label, and the Milnor basis in the basis $P(R) Q^E$.
+    bases: Vec<std::sync::OnceLock<(Vec<FpVector>, Vec<FpVector>)>>,
 }
 
 /// $D_1$ on the generators of a box by number: the generators in the order of
@@ -245,46 +244,6 @@ impl KoszulLift {
             );
         }
 
-        // The change of basis between Q^E P(R) (Milnor) and P(R) Q^E.
-        let label = |d: i32, i: usize| {
-            let e = algebra.basis_element_from_index(d, i);
-            (e.q_part, e.p_part)
-        };
-        let mut pq_to_milnor = Vec::new();
-        let mut milnor_to_pq = Vec::new();
-        for d in 0..=max_t {
-            let dim = algebra.dimension(d);
-            let rows: Vec<FpVector> = (0..dim)
-                .map(|i| {
-                    let (q, p) = label(d, i);
-                    let mut pe = MilnorBasisElement {
-                        q_part: 0,
-                        p_part: p,
-                        degree: 0,
-                    };
-                    algebra.compute_degree(&mut pe);
-                    let mut qe = MilnorBasisElement {
-                        q_part: q,
-                        p_part: PPart::from_slice(&[]),
-                        degree: 0,
-                    };
-                    algebra.compute_degree(&mut qe);
-                    let mut v = FpVector::new(TWO, dim);
-                    algebra.multiply_basis_elements(
-                        v.as_slice_mut(),
-                        1,
-                        pe.degree,
-                        algebra.basis_element_to_index(&pe),
-                        qe.degree,
-                        algebra.basis_element_to_index(&qe),
-                    );
-                    v
-                })
-                .collect();
-            milnor_to_pq.push(invert(&rows));
-            pq_to_milnor.push(rows);
-        }
-
         let mut lift = Self {
             algebra,
             gens,
@@ -292,8 +251,7 @@ impl KoszulLift {
             compact,
             d2: FxHashMap::default(),
             d3: FxHashMap::default(),
-            pq_to_milnor,
-            milnor_to_pq,
+            bases: (0..=max_t).map(|_| std::sync::OnceLock::new()).collect(),
         };
         if build != Build::Full {
             return lift;
@@ -360,6 +318,53 @@ impl KoszulLift {
             lift.d3.insert(g, d3);
         }
         lift
+    }
+
+    /// The change of basis between $Q^E P(R)$ (Milnor) and $P(R) Q^E$ in degree `d`: the second
+    /// in the first, by Milnor label, and its inverse.
+    fn bases(&self, d: usize) -> &(Vec<FpVector>, Vec<FpVector>) {
+        self.bases[d].get_or_init(|| {
+            let algebra = &self.algebra;
+            let d = d as i32;
+            let dim = algebra.dimension(d);
+            let rows: Vec<FpVector> = (0..dim)
+                .map(|i| {
+                    let e = algebra.basis_element_from_index(d, i);
+                    let mut pe = MilnorBasisElement {
+                        q_part: 0,
+                        p_part: e.p_part,
+                        degree: 0,
+                    };
+                    algebra.compute_degree(&mut pe);
+                    let mut qe = MilnorBasisElement {
+                        q_part: e.q_part,
+                        p_part: PPart::from_slice(&[]),
+                        degree: 0,
+                    };
+                    algebra.compute_degree(&mut qe);
+                    let mut v = FpVector::new(TWO, dim);
+                    algebra.multiply_basis_elements(
+                        v.as_slice_mut(),
+                        1,
+                        pe.degree,
+                        algebra.basis_element_to_index(&pe),
+                        qe.degree,
+                        algebra.basis_element_to_index(&qe),
+                    );
+                    v
+                })
+                .collect();
+            let inverse = invert(&rows);
+            (rows, inverse)
+        })
+    }
+
+    /// The degrees whose change of basis [`Self::bases`] has built, and their dimensions.
+    pub fn bases_built(&self) -> Vec<(i32, usize)> {
+        (0..self.bases.len())
+            .filter(|&d| self.bases[d].get().is_some())
+            .map(|d| (d as i32, self.algebra.dimension(d as i32)))
+            .collect()
     }
 
     /// $c \cdot e$ for $c$ the basis element `(deg, idx)`, with `e` of total degree `t`.
@@ -445,7 +450,7 @@ impl KoszulLift {
             // Into the basis P(R) Q^E.
             let mut pq = FpVector::new(TWO, v.len());
             for (j, _) in v.iter_nonzero() {
-                pq.add(&self.milnor_to_pq[d][j], 1);
+                pq.add(&self.bases(d).1[j], 1);
             }
             for (l, _) in pq.iter_nonzero() {
                 let elt = self.algebra.basis_element_from_index(d as i32, l);
@@ -465,7 +470,7 @@ impl KoszulLift {
                 };
                 self.algebra.compute_degree(&mut rest);
                 let ri = self.algebra.basis_element_to_index(&rest);
-                let w = &self.pq_to_milnor[rest.degree as usize][ri];
+                let w = &self.bases(rest.degree as usize).0[ri];
                 add_term(&mut out, g2, w);
             }
         }
@@ -1204,7 +1209,7 @@ impl KoszulLift {
                 return Arc::clone(&v);
             }
             let mut out = Vec::new();
-            for (l, _) in this.milnor_to_pq[d as usize][c as usize].iter_nonzero() {
+            for (l, _) in this.bases(d as usize).1[c as usize].iter_nonzero() {
                 let elt = this.algebra.basis_element_from_index(d, l);
                 let q = elt.q_part;
                 if q == 0 {
@@ -1222,7 +1227,7 @@ impl KoszulLift {
                 };
                 this.algebra.compute_degree(&mut rest);
                 let ri = this.algebra.basis_element_to_index(&rest);
-                for (j, _) in this.pq_to_milnor[rest.degree as usize][ri].iter_nonzero() {
+                for (j, _) in this.bases(rest.degree as usize).0[ri].iter_nonzero() {
                     out.push((i as u8, j as u16));
                 }
             }

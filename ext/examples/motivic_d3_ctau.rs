@@ -257,6 +257,12 @@ fn main() -> anyhow::Result<()> {
         }
         ext.clear_spaces();
     }
+    let built = lift.bases_built();
+    eprintln!(
+        "change of basis built in {} degrees, largest {:?}",
+        built.len(),
+        built.iter().max_by_key(|x| x.1)
+    );
     eprintln!(
         "d_3: {total} tridegrees, {nonzero} nonzero; D_2 {} D_3 {} terms, {} products, D_1 on {} \
          cells: {:.1?}; total {:.1?}, peak {:.1} GB",
