@@ -151,7 +151,8 @@ impl KoszulLift {
 
         // Generators, by homological degree and motivic degree.
         let mut gens: Vec<BTreeMap<i32, Vec<Gen>>> = Vec::new();
-        for h in 0..=max_h + 1 {
+        let top_h = if build == Build::Bare { -1 } else { max_h + 1 };
+        for h in 0..=top_h {
             let mut by_t: BTreeMap<i32, Vec<Gen>> = BTreeMap::new();
             for a in 0..=h {
                 let j = (h - a) as u32;
@@ -1358,6 +1359,8 @@ impl KoszulLift {
 /// What [`KoszulLift::new_box`] builds beyond the generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Build {
+    /// Only the algebra and its tables, for [`KoszulLift::delta1_on`] with a [`D1Source`].
+    Bare,
     /// The generators only, for [`KoszulLift::d3_by_cocycles`] with a [`D1Source`].
     Gens,
     /// $D_1$ by number only, for [`KoszulLift::lean`].
@@ -1803,7 +1806,7 @@ impl KoszulLift {
     /// For each of `sources`, the constant terms of $D_3$ on it that land in `support`, with
     /// the first-order lift built by [`Pruned`]. Also returns the numbers of $D_2$ and $D_3$
     /// terms held, of products formed and of cells whose $D_1$ was read.
-    fn delta1_on(
+    pub fn delta1_on(
         &self,
         engine: &MotivicMilnorAlgebra,
         input: &CocycleInputs,

@@ -50,11 +50,30 @@ pub struct Tower {
     death: u16,
 }
 
+impl Tower {
+    /// The positions of the coordinates summed, sorted; the first is the tower's own.
+    pub fn psi(&self) -> &[u32] {
+        &self.psi
+    }
+
+    /// The level from which the functional no longer vanishes on coboundaries, or [`NEVER`].
+    pub fn death(&self) -> u16 {
+        self.death
+    }
+}
+
 /// A complex that has been exported, as what a later export reads of it: its towers by
 /// filtration and weight.
 pub struct Exported {
     pub cx: Complex,
     towers: FxHashMap<(i32, i32), Arc<Vec<Tower>>>,
+}
+
+impl Exported {
+    /// The towers at filtration `a` and weight `u`.
+    pub fn towers_at(&self, a: i32, u: i32) -> &[Tower] {
+        self.towers.get(&(a, u)).map_or(&[], |t| t.as_slice())
+    }
 }
 
 /// The maps an export computes.
