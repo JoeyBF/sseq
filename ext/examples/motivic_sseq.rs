@@ -95,7 +95,259 @@ impl Complex {
     }
 }
 
-/// Usage: `motivic_sseq <complex dir> <max h> <first power> <out csv>`. Builds the
+/// The towers of $\mathrm{Ext}_{A/\tau}$ by $(a, u)$, each as (id, birth, length), in id order.
+type Towers = FxHashMap<(i32, i32), Vec<(u32, i32, i32)>>;
+
+/// Reads `Ctau_towers.csv` (`id,stem,filtration,weight,length`) into [`Towers`].
+fn read_towers(path: &std::path::Path) -> anyhow::Result<Towers> {
+    let mut out = Towers::default();
+    for l in std::fs::read_to_string(path)?.lines().skip(1) {
+        let v: Vec<&str> = l.split(',').collect();
+        let (id, n, s, w): (u32, i32, i32, i32) =
+            (v[0].parse()?, v[1].parse()?, v[2].parse()?, v[3].parse()?);
+        let len = if v[4] == "inf" {
+            i32::MAX
+        } else {
+            v[4].parse()?
+        };
+        let a = 2 * w - n;
+        out.entry((a, w)).or_default().push((id, s - a, len));
+    }
+    for v in out.values_mut() {
+        v.sort_unstable();
+    }
+    Ok(out)
+}
+
+/// The ids of the towers of `(a, u)` holding a class at level `k`, which is the basis of the
+/// degree $(a + k, 2u + k, u)$ in order.
+fn alive(towers: &Towers, a: i32, u: i32, k: i32) -> Vec<u32> {
+    towers.get(&(a, u)).map_or_else(Vec::new, |v| {
+        v.iter()
+            .filter(|&&(_, b, len)| b <= k && (k - b) < len)
+            .map(|&(id, _, _)| id)
+            .collect()
+    })
+}
+
+/// The shift of [`TauBockstein`] degrees under $h_j$, $j \le 4$ ($h_0$ moves up a tower).
+fn h_shift(j: u32) -> [i32; 3] {
+    if j == 0 {
+        [1, 1, 0]
+    } else {
+        [1, 1 << j, 1 << (j - 1)]
+    }
+}
+
+/// Checks the differentials of `sseq` against multiplication by $h_0, \dots, h_4$ from the
+/// `Ctau_towers.csv` and `Ctau_h.csv` of `dir`, on the pages each motivic degree is known to,
+/// and reports how much of each page is not an $h_j$-multiple.
+fn check_products(
+    sseq: &Sseq<3, TauBockstein>,
+    dims: &FxHashMap<(i32, i32, i32), usize>,
+    max_h: i32,
+    cap: &dyn Fn(i32) -> u32,
+    dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let towers = read_towers(&dir.join("Ctau_towers.csv"))?;
+    // The (a, u) of each tower, and h_j of each.
+    let mut key_of: FxHashMap<u32, (i32, i32)> = FxHashMap::default();
+    for (&k, v) in &towers {
+        for &(id, _, _) in v {
+            key_of.insert(id, k);
+        }
+    }
+    let mut h: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
+    for l in std::fs::read_to_string(dir.join("Ctau_h.csv"))?
+        .lines()
+        .skip(1)
+    {
+        let v: Vec<&str> = l.split(',').collect();
+        let targets = v[2].split(' ').map(str::parse).collect::<Result<_, _>>()?;
+        h.insert((v[0].parse()?, v[1].parse()?), targets);
+    }
+    // The degrees agree with the cells of the complex.
+    let mut mismatched = 0;
+    for (&(hd, t, w), &n) in dims {
+        let k = t - 2 * w;
+        if alive(&towers, hd - k, w, k).len() != n {
+            mismatched += 1;
+        }
+    }
+    eprintln!(
+        "{} degrees, {mismatched} with a different count of towers",
+        dims.len()
+    );
+
+    // h_j on a degree, as rows over the basis of the target.
+    let matrix = |j: u32, b: [i32; 3]| -> Option<fp::matrix::Matrix> {
+        let [hd, t, w] = b;
+        let k = t - 2 * w;
+        let a = hd - k;
+        let s = h_shift(j);
+        let tb = [hd + s[0], t + s[1], w + s[2]];
+        let tdim = *dims.get(&(tb[0], tb[1], tb[2]))?;
+        let src = alive(&towers, a, w, k);
+        let (ta, tu, tk) = if j == 0 {
+            (a, w, k + 1)
+        } else {
+            (a + 1, w + (1 << (j - 1)), k)
+        };
+        let tgt = alive(&towers, ta, tu, tk);
+        if tgt.len() != tdim {
+            return None;
+        }
+        let pos: FxHashMap<u32, usize> = tgt.iter().enumerate().map(|(i, &x)| (x, i)).collect();
+        let mut m = fp::matrix::Matrix::new(TWO, src.len(), tdim);
+        for (row, &id) in src.iter().enumerate() {
+            let targets: &[u32] = if j == 0 {
+                std::slice::from_ref(&id)
+            } else {
+                h.get(&(j, id)).map_or(&[], |v| v)
+            };
+            for x in targets {
+                if let Some(&p) = pos.get(x) {
+                    m.row_mut(row).add_basis_element(p, 1);
+                }
+            }
+        }
+        let _ = key_of.len();
+        Some(m)
+    };
+
+    // The page r of a degree, as the last page computed if r is beyond it.
+    let page = |b: MultiDegree<3>, r: i32| -> &fp::matrix::Subquotient {
+        let p = sseq.page_data(b);
+        &p[r.min(p.max_degree())]
+    };
+    // d_r of an element of page r, as a vector of profile(r, b); zero where none was computed.
+    let d = |b: MultiDegree<3>, r: i32, v: &FpVector| -> Option<FpVector> {
+        let tb = TauBockstein::profile(r, b);
+        let mut out = FpVector::new(TWO, sseq.get_dimension(tb)?);
+        let diffs = sseq.differentials(b);
+        if diffs.range().contains(&r) {
+            diffs[r].evaluate(v.as_slice(), out.as_slice_mut());
+        }
+        Some(out)
+    };
+    // The element of page r with the same class as v: its coordinates over the generators.
+    let lift = |q: &fp::matrix::Subquotient, v: &FpVector| -> FpVector {
+        let mut x = v.clone();
+        let coords = q.reduce(x.as_slice_mut());
+        let mut out = FpVector::new(TWO, v.len());
+        for (g, c) in q.gens().zip(coords) {
+            if c != 0 {
+                out.add(&g.to_owned(), 1);
+            }
+        }
+        out
+    };
+    let apply = |m: &fp::matrix::Matrix, v: &FpVector| -> FpVector {
+        let mut out = FpVector::new(TWO, m.columns());
+        m.apply(out.as_slice_mut(), 1, v.as_slice());
+        out
+    };
+
+    let max_r = (0..1000).map(|t| cap(t)).max().unwrap_or(1) as i32;
+    let degrees: Vec<[i32; 3]> = {
+        let mut v: Vec<[i32; 3]> = dims.keys().map(|&(a, b, c)| [a, b, c]).collect();
+        v.sort_unstable();
+        v
+    };
+    let (mut checked, mut wrong) = (0usize, 0usize);
+    // (page, dim E_r, dim of the h_j-multiples) over the degrees whose t is known to page r.
+    let mut economy = vec![(0usize, 0usize); max_r as usize + 1];
+    for &bc in &degrees {
+        let b: MultiDegree<3> = bc.into();
+        if bc[0] > max_h || dims[&(bc[0], bc[1], bc[2])] == 0 {
+            continue;
+        }
+        for r in 1..=max_r {
+            if r as u32 > cap(bc[1]) {
+                break;
+            }
+            let q = page(b, r);
+            // The h_j-multiples landing here, as coordinates over the generators of page r.
+            let mut span = fp::matrix::Subspace::new(TWO, q.dimension().max(1));
+            for j in 0..=4u32 {
+                let s = h_shift(j);
+                let sb = [bc[0] - s[0], bc[1] - s[1], bc[2] - s[2]];
+                if !dims.contains_key(&(sb[0], sb[1], sb[2])) {
+                    continue;
+                }
+                let Some(m) = matrix(j, sb) else { continue };
+                for g in page(sb.into(), r).gens() {
+                    let mut v = apply(&m, &g.to_owned());
+                    let coords = q.reduce(v.as_slice_mut());
+                    if q.dimension() > 0 {
+                        let mut c = FpVector::new(TWO, q.dimension());
+                        for (i, x) in coords.into_iter().enumerate() {
+                            c.set_entry(i, x);
+                        }
+                        span.add_vector(c.as_slice());
+                    }
+                }
+            }
+            economy[r as usize].0 += q.dimension();
+            economy[r as usize].1 += if q.dimension() > 0 {
+                span.dimension()
+            } else {
+                0
+            };
+
+            // Leibniz: d_r(h_j g) = h_j d_r(g) on page r, where both sides are known.
+            for j in 0..=4u32 {
+                let s = h_shift(j);
+                let tb = [bc[0] + s[0], bc[1] + s[1], bc[2] + s[2]];
+                if tb[0] > max_h
+                    || r as u32 > cap(tb[1])
+                    || !dims.contains_key(&(tb[0], tb[1], tb[2]))
+                {
+                    continue;
+                }
+                let Some(m) = matrix(j, bc) else { continue };
+                let tdeg: MultiDegree<3> = tb.into();
+                let dt = TauBockstein::profile(r, tdeg);
+                let ds = TauBockstein::profile(r, b);
+                let (Some(mt), true) =
+                    (matrix(j, ds.coords()), sseq.defined(dt) && sseq.defined(ds))
+                else {
+                    continue;
+                };
+                for g in q.gens() {
+                    let g = g.to_owned();
+                    let Some(dg) = d(b, r, &g) else { continue };
+                    let mut left = apply(&mt, &dg);
+                    let hg = lift(page(tdeg, r), &apply(&m, &g));
+                    let Some(mut right) = d(tdeg, r, &hg) else {
+                        continue;
+                    };
+                    let z = page(dt, r);
+                    z.reduce_by_quotient(left.as_slice_mut());
+                    z.reduce_by_quotient(right.as_slice_mut());
+                    checked += 1;
+                    if left != right {
+                        wrong += 1;
+                        if wrong <= 5 {
+                            eprintln!("Leibniz fails: h_{j} at {bc:?}, page {r}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("Leibniz: {checked} products checked, {wrong} wrong");
+    for (r, (total, dec)) in economy.iter().enumerate().skip(1) {
+        eprintln!(
+            "page {r}: dim {total}, h_j-multiples {dec}, left {} ({:.1}%)",
+            total - dec,
+            100.0 * (total - dec) as f64 / (*total).max(1) as f64
+        );
+    }
+    Ok(())
+}
+
+/// Usage: `motivic_sseq<complex dir> <max h> <first power> <out csv>`. Builds the
 /// $\tau$-Bockstein spectral sequence of the complex, each motivic degree $t$ known to the power
 /// in `caps.csv` (else `first power`), and writes `n,s,w,order,count` read off its pages.
 fn main() -> anyhow::Result<()> {
@@ -185,6 +437,28 @@ fn main() -> anyhow::Result<()> {
                 v = xor_sorted(&v, pv);
             }
             let Some(&low) = col.last() else {
+                // A cycle through the power computed: d_r of its leading part is zero for every
+                // r up to it, which the pages need to evaluate d_r on any class.
+                let src_b: MultiDegree<3> = [h, t, wg].into();
+                let mut src = FpVector::new(TWO, by_htw[&(h, t, wg)].len());
+                for &x in &v {
+                    if c.weight[x as usize] == wg {
+                        src.add_basis_element(local[x as usize] as usize, 1);
+                    }
+                }
+                for r2 in 1..=cap as i32 {
+                    let b = TauBockstein::profile(r2, src_b);
+                    if !sseq.defined(b) {
+                        sseq.set_dimension(b, 0);
+                    }
+                }
+                let tb = TauBockstein::profile(cap as i32, src_b);
+                let zero = FpVector::new(TWO, sseq.dimension(tb));
+                sseq.add_differential(
+                    cap as i32,
+                    &MultiDegreeElement::new(src_b, src),
+                    zero.as_slice(),
+                );
                 continue;
             };
             let ylow = next[low as usize];
@@ -220,6 +494,12 @@ fn main() -> anyhow::Result<()> {
     }
     sseq.update();
     eprintln!("{added} differentials, {:.1?}", begin.elapsed());
+    if let Ok(dir) = std::env::var("PRODUCTS") {
+        let dims: FxHashMap<(i32, i32, i32), usize> =
+            by_htw.iter().map(|(k, v)| (*k, v.len())).collect();
+        let cap = |t: i32| c.caps.get(&t).copied().unwrap_or(first);
+        check_products(&sseq, &dims, max_h, &cap, std::path::Path::new(&dir))?;
+    }
 
     // A class of degree b is hit by d_r when the zeros of b grow from page r to page r + 1;
     // what is left on the last page is free, or of order above the power computed.
