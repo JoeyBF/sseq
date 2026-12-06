@@ -1694,12 +1694,23 @@ pub struct D1Source<'r, B> {
     blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<UpBlock>>,
     chi: Arc<FxHashMap<PackedXi, Vec<PackedXi>>>,
     /// [`Self::act`] by $(R, K)$, cleared past [`ACT_LIMIT`] entries.
-    acted: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>>,
+    acted: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>, rustc_hash::FxBuildHasher>,
+    /// Entries put in `acted` since it was last cleared, and how many times it was cleared.
+    acted_count: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
 }
 
 /// How many results [`D1Source::act`] keeps: higher saves recomputing the up-action of a
 /// $\chi(P(R))$ on a $\gamma_K$ seen before, at the cost of memory.
-const ACT_LIMIT: usize = 1 << 23;
+/// `ACT_LIMIT=<k>` sets it to $2^k$.
+static ACT_LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    1 << std::env::var("ACT_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(25)
+});
 
 impl<'r, B: Backbone> D1Source<'r, B> {
     /// For the cells of homological degree through `max_h` and motivic degree through `max_t`.
@@ -1713,6 +1724,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             blocks: Default::default(),
             chi: chi_table_shared(max_t / 2),
             acted: Default::default(),
+            acted_count: Default::default(),
         }
     }
 
@@ -1809,7 +1821,10 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             .filter(|run| run.len() % 2 == 1)
             .map(|run| run[0])
             .collect();
-        if self.acted.len() > ACT_LIMIT {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.acted_count.0.fetch_add(1, Relaxed) > *ACT_LIMIT {
+            self.acted_count.0.store(0, Relaxed);
+            self.acted_count.1.fetch_add(1, Relaxed);
             self.acted.clear();
         }
         self.acted.insert((r, k), Arc::clone(&v));
@@ -1865,6 +1880,16 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             }
         }
         up
+    }
+
+    /// How many results [`Self::act`] computed since its memo was last cleared, and how many
+    /// times it was cleared.
+    pub fn act_stats(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.acted_count.0.load(Relaxed),
+            self.acted_count.1.load(Relaxed),
+        )
     }
 
     /// The number of cached monomial actions and up-action blocks.
@@ -2096,10 +2121,10 @@ pub struct Orders<'a> {
     lift: &'a KoszulLift,
     d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     max_pow: u32,
-    memo: dashmap::DashMap<(usize, Gen), Arc<TElem>>,
+    memo: dashmap::DashMap<(usize, Gen), Arc<TElem>, rustc_hash::FxBuildHasher>,
     /// For `(d1, i1, d2)`, the product of basis element `(d1, i1)` with each basis element of
     /// degree `d2`, filled as asked for, as [`product`] gives it.
-    products: dashmap::DashMap<(i32, usize, i32), ProductRow>,
+    products: dashmap::DashMap<(i32, usize, i32), ProductRow, rustc_hash::FxBuildHasher>,
     /// The cells some $D_m$ was computed on.
     pub touched: dashmap::DashSet<Gen>,
     /// With [`Self::with_transport`], $\chi(P(R))$ acting on $\gamma_K$, by which $D_m$ on a

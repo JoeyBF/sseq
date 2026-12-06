@@ -465,9 +465,11 @@ fn main() -> anyhow::Result<()> {
             .collect();
         hpl.prepare(keys);
         eprintln!(
-            "  tables for {} elements: {} cells transported, {:.1?}",
+            "  tables for {} elements: {} cells transported, chi actions (since cleared, \
+             clears) {:?}, {:.1?}",
             xs.len(),
             hpl.transported,
+            hpl.source.act_stats(),
             begin.elapsed()
         );
         let hpl: &Hpl = hpl;
