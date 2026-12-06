@@ -59,14 +59,18 @@ fn xor_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
 
 /// A complex saved by `motivic_hpl`: the weight, homological degree and motivic degree of each
 /// cell, the terms $(y, x, e)$ of $\delta$ ($\tau^e y$ in $\delta x$), and the power of $\tau$
-/// each motivic degree was computed to beyond the first.
+/// the differential out of each $(h, t)$ was computed to beyond the first ($h$ = [`ALL_H`] for
+/// every $h$ of $t$).
 struct Complex {
     weight: Vec<i32>,
     hdeg: Vec<i32>,
     deg: Vec<i32>,
     delta: Vec<(u32, u32, u32)>,
-    caps: FxHashMap<i32, u32>,
+    caps: FxHashMap<(i32, i32), u32>,
 }
+
+/// The `h` of a power in [`Complex::caps`] that holds for every $h$ of a motivic degree.
+const ALL_H: i32 = i32::MIN;
 
 impl Complex {
     /// Reads `cells.csv`, `delta.csv` and `caps.csv` from `dir`.
@@ -89,9 +93,21 @@ impl Complex {
                 .collect(),
             caps: rows("caps.csv")?
                 .iter()
-                .map(|r| (r[0] as i32, r[1] as u32))
+                .map(|r| match r[..] {
+                    [h, t, c] => ((h as i32, t as i32), c as u32),
+                    _ => ((ALL_H, r[0] as i32), r[1] as u32),
+                })
                 .collect(),
         })
+    }
+
+    /// The power the differential out of `(h, t)` is exact to, `first` where none is recorded.
+    fn cap(&self, first: u32, h: i32, t: i32) -> u32 {
+        self.caps
+            .get(&(h, t))
+            .or_else(|| self.caps.get(&(ALL_H, t)))
+            .copied()
+            .unwrap_or(first)
     }
 }
 
@@ -146,7 +162,7 @@ fn check_products(
     sseq: &Sseq<3, TauBockstein>,
     dims: &FxHashMap<(i32, i32, i32), usize>,
     max_h: i32,
-    cap: &dyn Fn(i32) -> u32,
+    cap: &dyn Fn(i32, i32) -> u32,
     dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     let towers = read_towers(&dir.join("Ctau_towers.csv"))?;
@@ -248,7 +264,7 @@ fn check_products(
         out
     };
 
-    let max_r = (0..1000).map(|t| cap(t)).max().unwrap_or(1) as i32;
+    let max_r = dims.keys().map(|&(h, t, _)| cap(h, t)).max().unwrap_or(1) as i32;
     let degrees: Vec<[i32; 3]> = {
         let mut v: Vec<[i32; 3]> = dims.keys().map(|&(a, b, c)| [a, b, c]).collect();
         v.sort_unstable();
@@ -263,7 +279,7 @@ fn check_products(
             continue;
         }
         for r in 1..=max_r {
-            if r as u32 > cap(bc[1]) {
+            if r as u32 > cap(bc[0], bc[1]) {
                 break;
             }
             let q = page(b, r);
@@ -300,7 +316,7 @@ fn check_products(
                 let s = h_shift(j);
                 let tb = [bc[0] + s[0], bc[1] + s[1], bc[2] + s[2]];
                 if tb[0] > max_h
-                    || r as u32 > cap(tb[1])
+                    || r as u32 > cap(tb[0], tb[1])
                     || !dims.contains_key(&(tb[0], tb[1], tb[2]))
                 {
                     continue;
@@ -347,9 +363,10 @@ fn check_products(
     Ok(())
 }
 
-/// Usage: `motivic_sseq<complex dir> <max h> <first power> <out csv>`. Builds the
-/// $\tau$-Bockstein spectral sequence of the complex, each motivic degree $t$ known to the power
-/// in `caps.csv` (else `first power`), and writes `n,s,w,order,count` read off its pages.
+/// Usage: `motivic_sseq <complex dir> <max h> <first power> <out csv>`. Builds the
+/// $\tau$-Bockstein spectral sequence of the complex, the differential out of each $(h, t)$
+/// known to the power in `caps.csv` (else `first power`), and writes `n,s,w,order,count` read
+/// off its pages.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(&args[1]);
@@ -415,7 +432,7 @@ fn main() -> anyhow::Result<()> {
             .enumerate()
             .map(|(i, &g)| (g, i as u32))
             .collect();
-        let cap = c.caps.get(&t).copied().unwrap_or(first);
+        let cap = c.cap(first, h, t);
         let mut pivots: FxHashMap<u32, (Vec<u32>, Vec<u32>)> = FxHashMap::default();
         for &g in here {
             let wg = c.weight[g as usize];
@@ -497,7 +514,7 @@ fn main() -> anyhow::Result<()> {
     if let Ok(dir) = std::env::var("PRODUCTS") {
         let dims: FxHashMap<(i32, i32, i32), usize> =
             by_htw.iter().map(|(k, v)| (*k, v.len())).collect();
-        let cap = |t: i32| c.caps.get(&t).copied().unwrap_or(first);
+        let cap = |h: i32, t: i32| c.cap(first, h, t);
         check_products(&sseq, &dims, max_h, &cap, std::path::Path::new(&dir))?;
     }
 

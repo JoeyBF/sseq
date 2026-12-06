@@ -236,14 +236,15 @@ impl TauExt {
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
     ) -> Self {
-        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, &|_| u32::MAX)
+        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, &|_, _| u32::MAX)
     }
 
-    /// [`Self::from_complex`] in each motivic degree $t$ over
-    /// $\mathbb{F}_2[\tau]/\tau^{P + 1}$ for $P$ = `max_pow(t)`, for a differential known only
-    /// modulo that power there: the orders up to $P$ are those of the complex, and a class of
-    /// order above it is reported $\tau$-free. The differential preserves $t$, so each $t$ is
-    /// reduced on its own.
+    /// [`Self::from_complex`] with $\delta$ out of each $(h, t)$ known only modulo
+    /// $\tau^{P + 1}$ for $P$ = `max_pow(h, t)`: the reduction of $(h, t)$ keeps only the terms
+    /// within that power, so the classes of $(h + 1, t)$ it hits have their orders up to $P$,
+    /// one of order above it is reported $\tau$-free, and a cochain whose differential starts
+    /// above it is taken for a cocycle. The differential preserves $t$ and raises $h$ by one,
+    /// so each $(h, t)$ is reduced on its own.
     ///
     /// # Panics
     ///
@@ -254,7 +255,7 @@ impl TauExt {
         deg: Vec<i32>,
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
-        max_pow: &(dyn Fn(i32) -> u32 + Sync),
+        max_pow: &(dyn Fn(i32, i32) -> u32 + Sync),
     ) -> Self {
         use maybe_rayon::prelude::*;
         let n = weight.len();
@@ -328,8 +329,8 @@ impl TauExt {
                     col.sort_unstable();
                     // The targets within tau^max_pow of c: next is sorted by decreasing weight.
                     let first = match next {
-                        Some(nb) if max_pow(t) != u32::MAX => {
-                            let top = weight[c as usize] as i64 + max_pow(t) as i64;
+                        Some(nb) if max_pow(h, t) != u32::MAX => {
+                            let top = weight[c as usize] as i64 + max_pow(h, t) as i64;
                             nb.cells
                                 .partition_point(|&g| weight[g as usize] as i64 > top)
                                 as u32
