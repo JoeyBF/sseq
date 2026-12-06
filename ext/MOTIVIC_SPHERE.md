@@ -1,8 +1,9 @@
 # The C-motivic Adams E2 page of the sphere from the classical resolution
 
 Design and results for `examples/motivic_hpl.rs`, the all-orders lift `koszul_lift::Orders`, the
-transports `KoszulLift::transport_prepared` and `Orders::transported`, and
-`motivic_sphere::TauExt::from_complex_truncated`. Everything is 2-primary and C-motivic. It reads
+transports `KoszulLift::transport_prepared` and `Orders::transported`,
+`motivic_sphere::TauExt::from_complex_truncated`, the `d_3` export of
+`examples/motivic_d3_ctau.rs`, and the spectral-sequence check `examples/motivic_sseq.rs`. Everything is 2-primary and C-motivic. It reads
 the saved minimal resolution of the classical sphere and computes no new resolution. Timings were
 measured on `mdt25` (12 cores, 251 GB).
 
@@ -23,6 +24,10 @@ measured on `mdt25` (12 cores, 251 GB).
     all-orders computation on the full Koszul box (13,071 generators: 2,027 τ-free; orders
     1–4: 10,724 / 249 / 70 / 1). The same holds at stems 30, 50 and 70.
   * Stem 120: two different truncation schedules agree (27,191 generators).
+  * Leibniz: the differentials satisfy `d_r(h_j x) = h_j d_r(x)` for `j ≤ 4` on every page they
+    are known on, checked in an `Sseq` against the Cτ products of `ctau_scale` (section 5).
+  * `d_3` from `motivic_d3_ctau`, an independent method, equals the transferred `δ_1` entry by
+    entry (section 4).
 
 ## 2. The pieces
 
@@ -68,15 +73,16 @@ computed by `u_0 = i x`, `w_e = Σ_{f≤e} δ_f u_{e−f}`, `D_e x = p w_e`, `u_
 
 ### Persistence
 
-Every `δ_e` preserves the motivic degree `t = 2u + k`. `TauExt::from_complex_truncated`
-therefore reduces each `(h, t)` on its own:
+Every `δ_e` preserves the motivic degree `t = 2u + k` and raises `h` by one.
+`TauExt::from_complex_truncated` therefore reduces each `(h, t)` on its own:
 * cells are sorted by weight, and a class's order is the gap in weight;
-* each `t` is reduced over `F_2[τ]/τ^{P(t)+1}`: after every column addition, entries more than
-  `P(t)` above the source weight are dropped.
+* the differential out of `(h, t)` is known modulo `τ^{P(h,t)+1}`, and the reduction of `(h, t)`
+  drops, after every column addition, the entries more than `P(h, t)` above the source weight.
 
-With `D` exact modulo `τ^{P(t)+1}`, the orders up to `P(t)` are those of the true module: an
-invariant factor `τ^j` with `j ≤ P` depends only on `D` modulo `τ^{P+1}`. A class of higher
-order is reported as τ-free.
+With `D` out of `(h, t)` exact modulo `τ^{P+1}`, the orders up to `P` of the classes it hits in
+`(h + 1, t)` are those of the true module: an invariant factor `τ^j` with `j ≤ P` depends only
+on `D` modulo `τ^{P+1}`. A class of higher order is reported as τ-free, and a cochain whose
+differential starts above `τ^P` is taken for a cocycle.
 
 Reducing over `F_2[τ]` without the truncation is wrong. A truncated `D` has `D² ≠ 0` above
 `τ^P`, and at stem 120 with `P = 5` that produced a spurious class of order 8, plus a τ-free
@@ -103,10 +109,26 @@ above the power computed are at least as many as the classical rank, and exactly
 no differential beyond that power is missing.
 
 `motivic_hpl` with `RANKS=<rank.csv>`:
-1. Transfers every E_1 element to τ^1.
-2. Raises the power by one in each motivic degree `t = n + s` that has an excess, transferring
-   only those elements again (the tables of `δ_e` already made remain exact).
+1. Transfers every E_1 element to τ^1, or takes `δ_1` from `motivic_d3_ctau` (below).
+2. For each `(n, s)` with an excess, raises by one the power out of `(s − 1, t)` and `(s, t)`,
+   `t = n + s`, and transfers only the elements there again (the tables of `δ_e` already made
+   remain exact). An excess is a class of `(s, t)` that supports a differential, or is hit by
+   one, beyond the power computed, so only those two reductions need more.
 3. Stops when no `(n, s)` has an excess.
+
+The transferred complex is saved after every round; `HPL_RESUME=<dir>` starts the rounds from a
+saved complex instead of from step 1.
+
+`motivic_d3_ctau` computes `d_3` independently, by the `Θ_2` Yoneda product on cocycles, and
+with `DELTA_OUT=<file>` writes it in the tower basis: tower `i` of `(a, u)` at level `k` to tower
+`j` of `(a + 3, u + 1)` at level `k − 2`. It pairs `d_3` with the dual functionals of the target
+towers, which are dual to the towers only up to a unitriangular change of basis (a functional
+can see a lower-born tower's `h_0`-multiple), so each level's values are turned into tower
+coordinates by the inverse of the functionals' matrix on the tower generators.
+`motivic_hpl` with `HPL_D3=<file>` takes `δ_1` from it in place of step 1. The `d_3` run must go
+one stem further than the HPL, for the sources whose `d_3` lands in the last stem. At stem 100
+the two `δ_1` agree in all 11,478 entries, and the rounds from it give the all-orders table
+exactly.
 
 A shortfall is reported as an error. So is an excess in a `t` where every power has already
 been computed.
@@ -116,12 +138,16 @@ stops, and it can only stop too late, never too early.
 
 At stem 100, starting from τ^1:
 
-| round | power of τ | bidegrees with an excess | motivic degrees raised |
-|------:|-----------:|-------------------------:|-----------------------:|
-| 1 | τ^1 | 452 | 71 |
-| 2 | τ^2 | 134 | 38 |
-| 3 | τ^3 | 2: (92, 16) and (93, 15) | 1 |
-| 4 | τ^4 | 0 | — |
+| round | power of τ | bidegrees with an excess | `(h, t)` raised | elements transferred |
+|------:|-----------:|-------------------------:|----------------:|---------------------:|
+| 1 | τ^1 | 452 | 591 | 5,027 |
+| 2 | τ^2 | 134 | 198 | 1,759 |
+| 3 | τ^3 | 2: (92, 16) and (93, 15) | 3 | 13 |
+| 4 | τ^4 | 0 | — | — |
+
+Raising whole motivic degrees instead transfers about two to three times as many elements: at
+stem 160 the first raise is 150,860 elements by `t` against 76,228 by `(h, t)`; at stem 180 the
+raise to τ^3 is 226,926 against 77,887.
 
 The one class of order 4 is at (92, 16) and (93, 15).
 
@@ -141,7 +167,29 @@ The classes of order 5 come from two `d_11`, at (125, 21)/(126, 20) and (128, 21
 At stem 140, the bidegrees with an excess by round were 1,587 (τ^1), then 11 (τ^3), then 4
 (τ^4), then none (τ^5). Only 2 of the 131 motivic degrees raised at the first step needed τ^5.
 
-## 6. Running it
+## 6. The spectral sequence, and Leibniz
+
+`motivic_sseq <complex dir> <max h> 1 <out csv>` puts the τ-Bockstein spectral sequence of a
+saved complex in an `Sseq` graded by `(h, t, w)`, `d_r` raising `h` by one and `w` by `r`. Each
+pair of the reduction is a `d_r` on the leading parts of its source and coboundary, and each
+cycle a `d_r = 0` for every `r` up to the power computed. A class hit by `d_r` has order `r`.
+The orders it reads off the pages are those of `motivic_hpl`: 94,080 generators at stem 160, in
+5 s.
+
+With `PRODUCTS=<dir>` of `Ctau_towers.csv` and `Ctau_h.csv` from `ctau_scale` (the same tower
+basis), it checks `d_r(h_j x) = h_j d_r(x)` for `j ≤ 4` on page `r` wherever both sides are
+known, and reports how much of each page is not an `h_j`-multiple. At stem 160: 222,939 products
+checked, none failing; not `h_j`-multiples:
+
+| page | dim E_r | not `h_j`-multiples |
+|-----:|--------:|--------------------:|
+| 1 | 182,481 | 7,359 (4.0%) |
+| 2 | 14,117 | 5,338 |
+| 3 | 8,514 | 4,371 |
+| 4 | 1,308 | 797 |
+| 5 | 178 | 74 |
+
+## 7. Running it
 
 ```
 CARGO_TARGET_DIR=... cargo build --release --no-default-features \
@@ -151,5 +199,12 @@ RANKS=<save>/rank.csv RAYON_NUM_THREADS=12 RUST_LOG=warn \
 ```
 
 This writes `generators.csv` (`n,s,w,order`, with `order` empty for τ-free). Beside it, it writes
-the transferred complex (`cells.csv`, `delta.csv`, `caps.csv`). `HPL_COMPLEX=<out dir>` redoes
-the persistence from that complex.
+the transferred complex (`cells.csv`, `delta.csv`, `caps.csv` as `h,t,power`). `HPL_COMPLEX=<out
+dir>` redoes the persistence from that complex.
+
+With `d_3` from the faster run, for stem `N`:
+
+```
+D3_TWISTED=1 DELTA_OUT=d3.csv target/release/examples/motivic_d3_ctau <save copy> <N + 1> ranks.csv
+HPL_D3=d3.csv RANKS=... target/release/examples/motivic_hpl <save copy> <N> 1 <out dir>
+```
