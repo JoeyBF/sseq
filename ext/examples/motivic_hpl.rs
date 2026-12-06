@@ -93,14 +93,23 @@ impl Hpl<'_> {
         self.ext.space(self.q, self.bb, a, u)
     }
 
-    /// $D(x \otimes 1)$.
-    fn base(&mut self, a: i32, x: (i32, u32)) -> Arc<TElem> {
-        if let Some(b) = self.bases.get(&(a, x)) {
-            return Arc::clone(b);
-        }
-        let b = Arc::new(self.orders.total((a, x, Default::default())));
-        self.bases.insert((a, x), Arc::clone(&b));
-        b
+    /// Computes $D(x \otimes 1)$ for each classical generator of `cells` not yet in `bases`, in
+    /// parallel.
+    fn fill_bases(&mut self, cells: &[Gen]) {
+        use maybe_rayon::prelude::*;
+        let mut need: Vec<(i32, (i32, u32))> = cells
+            .iter()
+            .map(|g| (g.0, g.1))
+            .filter(|x| !self.bases.contains_key(x))
+            .collect();
+        need.sort_unstable();
+        need.dedup();
+        let orders = &self.orders;
+        let made: Vec<_> = need
+            .into_maybe_par_iter()
+            .map(|(a, x)| ((a, x), Arc::new(orders.total((a, x, Default::default())))))
+            .collect();
+        self.bases.extend(made);
     }
 
     /// $\delta_e$ into the space `key`, transposed: for each position of the source space
@@ -113,11 +122,23 @@ impl Hpl<'_> {
         let tgt = self.space(a, u);
         let mut by_power: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
         let end = if k < 0 { 0 } else { tgt.level_end(k as usize) };
-        for p in 0..end as u32 {
-            let g = cell(self.q, &tgt, a, p, k);
-            let base = self.base(g.0, g.1);
-            self.transported += 1;
-            for (g2, f) in self.lift.transport(self.source, &base, g) {
+        let cells: Vec<Gen> = (0..end as u32)
+            .map(|p| cell(self.q, &tgt, a, p, k))
+            .collect();
+        self.fill_bases(&cells);
+        self.transported += cells.len();
+        let moved: Vec<Vec<(Gen, u32)>> = {
+            use maybe_rayon::prelude::*;
+            let (lift, source, bases) = (self.lift, self.source, &self.bases);
+            cells
+                .as_slice()
+                .into_maybe_par_iter()
+                .map(|g| lift.transport(source, &bases[&(g.0, g.1)], *g))
+                .collect()
+        };
+        for (p, (g, terms)) in cells.iter().zip(moved).enumerate() {
+            let p = p as u32;
+            for (g2, f) in terms {
                 if f == 0 {
                     continue;
                 }

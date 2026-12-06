@@ -53,8 +53,33 @@ fn main() -> anyhow::Result<()> {
         }
     }
     gens.sort_by_key(|g| (gen_degree(g) - g.0, g.0, *g));
-    let mut orders = Orders::new(&lift, &d1, max_pow);
+    let orders = Orders::new(&lift, &d1, max_pow);
     let begin = Instant::now();
+    if std::env::var("ORDERS_PAR").is_ok() {
+        // Every generator at once, sharing the memo between threads.
+        use maybe_rayon::prelude::*;
+        let terms: usize = gens
+            .clone()
+            .into_maybe_par_iter()
+            .map(|g| {
+                orders
+                    .total(g)
+                    .values()
+                    .map(|c| c.values().map(|v| v.iter_nonzero().count()).sum::<usize>())
+                    .sum::<usize>()
+            })
+            .sum();
+        eprintln!(
+            "done: {} generators, {:.1?}, {} cells touched, {} D_m memoised, {terms} terms, rss \
+             {:.1} GB",
+            gens.len(),
+            begin.elapsed(),
+            orders.touched.len(),
+            orders.memo_len(),
+            rss_gb()
+        );
+        return Ok(());
+    }
     let (mut terms, mut next) = (0usize, 10);
     for g in &gens {
         let n = gen_degree(g) - g.0;

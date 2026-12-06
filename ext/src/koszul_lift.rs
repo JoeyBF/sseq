@@ -48,24 +48,6 @@ fn add_tau(e: &mut TElem, g: Gen, pow: u32, w: &FpVector) {
     }
 }
 
-/// Adds $\tau^e$ times basis element `idx` of a degree of dimension `dim` to the coefficient
-/// of `g`, leaving zero coefficients in place for [`prune`].
-fn flip_tau(e: &mut TElem, g: Gen, pow: u32, dim: usize, idx: usize) {
-    e.entry(g)
-        .or_default()
-        .entry(pow)
-        .or_insert_with(|| FpVector::new(TWO, dim))
-        .add_basis_element(idx, 1);
-}
-
-/// Drops the zero coefficients of `e`.
-fn prune(e: &mut TElem) {
-    e.retain(|_, c| {
-        c.retain(|_, v| !v.is_zero());
-        !c.is_empty()
-    });
-}
-
 /// The halved degree of a monomial in the $v_i$.
 fn qdeg(k: &QMono) -> i32 {
     k.iter()
@@ -818,7 +800,7 @@ impl KoszulLift {
         max_pow: u32,
     ) -> (usize, usize, usize, usize) {
         let (_, d) = self.all_orders_parts(i32::MAX / 4, 0);
-        let mut orders = Orders::new(self, d1, max_pow);
+        let orders = Orders::new(self, d1, max_pow);
         let (mut cells, mut differ) = (0, 0);
         let mut keys: Vec<Gen> = d[1]
             .keys()
@@ -2016,20 +1998,54 @@ impl Pruned<'_> {
     }
 }
 
+/// $a b$ in $A_\mathbb{C}$ for $a$, $b$ the basis elements `(d1, i1)`, `(d2, i2)` of $A/\tau$:
+/// the indices of the terms in degree `d1 + d2` and their powers of $\tau$, up to `max_pow`.
+fn product(
+    lift: &KoszulLift,
+    max_pow: u32,
+    d1: i32,
+    i1: usize,
+    d2: i32,
+    i2: usize,
+) -> Box<[(usize, u32)]> {
+    let monomial = |d: i32, i: usize| {
+        let e = lift.algebra.basis_element_from_index(d, i);
+        algebra::motivic::milnor::Monomial::new(e.q_part, e.p_part)
+    };
+    algebra::motivic::milnor::product_via_classical(monomial(d1, i1), monomial(d2, i2))
+        .into_iter()
+        .filter(|&(_, k)| k <= max_pow)
+        .map(|(z, k)| {
+            let e = MilnorBasisElement {
+                q_part: z.0.q_part,
+                p_part: z.0.p_part,
+                degree: d1 + d2,
+            };
+            (lift.algebra.basis_element_to_index(&e), k)
+        })
+        .collect()
+}
+
 /// The lifted differential to every order up to a power of $\tau$, computed only where it is
 /// asked for: $D_m(g) = h\big(\sum_{i = 1}^{m - 1} D_i D_{m - i}(g) + \sum_j Q_j D_m(g_j)\big)$
 /// for $m \ge 2$, with $g_j$ the cells below $g$, every product taken exactly in
 /// $A_\mathbb{C}$ by [`algebra::motivic::milnor::product_via_classical`] and every term above
-/// $\tau^{\mathtt{max\_pow}}$ dropped.
+/// $\tau^{\mathtt{max\_pow}}$ dropped. Shared between threads: two asking for the same $D_m$ at
+/// once may both compute it.
 pub struct Orders<'a> {
     lift: &'a KoszulLift,
     d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     max_pow: u32,
-    memo: FxHashMap<(usize, Gen), Arc<TElem>>,
-    products: FxHashMap<(i32, usize, i32, usize), Arc<[(usize, u32)]>>,
+    memo: dashmap::DashMap<(usize, Gen), Arc<TElem>>,
+    /// For `(d1, i1, d2)`, the product of basis element `(d1, i1)` with each basis element of
+    /// degree `d2`, filled as asked for, as [`product`] gives it.
+    products: dashmap::DashMap<(i32, usize, i32), ProductRow>,
     /// The cells some $D_m$ was computed on.
-    pub touched: rustc_hash::FxHashSet<Gen>,
+    pub touched: dashmap::DashSet<Gen>,
 }
+
+/// The products of one basis element with each basis element of a degree, as asked for.
+type ProductRow = Arc<[std::sync::OnceLock<Box<[(usize, u32)]>>]>;
 
 impl<'a> Orders<'a> {
     /// The differential of `lift` modulo $\tau^{\mathtt{max\_pow} + 1}$, with $D_1$ read from
@@ -2043,89 +2059,71 @@ impl<'a> Orders<'a> {
             lift,
             d1,
             max_pow,
-            memo: FxHashMap::default(),
-            products: FxHashMap::default(),
+            memo: Default::default(),
+            products: Default::default(),
             touched: Default::default(),
         }
     }
 
-    /// The Milnor basis element of $A/\tau$ with that degree and index, as a monomial.
-    fn monomial(&self, d: i32, i: usize) -> algebra::motivic::milnor::Monomial {
-        let e = self.lift.algebra.basis_element_from_index(d, i);
-        algebra::motivic::milnor::Monomial::new(e.q_part, e.p_part)
-    }
-
-    /// $a b$ in $A_\mathbb{C}$ for $a$, $b$ the basis elements `(d1, i1)`, `(d2, i2)`: the
-    /// indices of the terms in degree `d1 + d2` and their powers of $\tau$.
-    fn mul(&mut self, d1: i32, i1: usize, d2: i32, i2: usize) -> Arc<[(usize, u32)]> {
-        if let Some(v) = self.products.get(&(d1, i1, d2, i2)) {
-            return Arc::clone(v);
-        }
-        let (a, b) = (self.monomial(d1, i1), self.monomial(d2, i2));
-        let algebra = &self.lift.algebra;
-        let max_pow = self.max_pow;
-        let v: Arc<[(usize, u32)]> = algebra::motivic::milnor::product_via_classical(a, b)
-            .into_iter()
-            .filter(|&(_, k)| k <= max_pow)
-            .map(|(z, k)| {
-                let e = MilnorBasisElement {
-                    q_part: z.0.q_part,
-                    p_part: z.0.p_part,
-                    degree: d1 + d2,
-                };
-                (algebra.basis_element_to_index(&e), k)
-            })
-            .collect();
-        self.products.insert((d1, i1, d2, i2), Arc::clone(&v));
-        v
-    }
-
     /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
     /// the elements `e(g')` of total degree that of $g'$.
-    fn left(
-        &mut self,
-        c: &TElem,
-        t: i32,
-        mut e: impl FnMut(&mut Self, Gen) -> Arc<TElem>,
-    ) -> TElem {
+    fn left(&self, c: &TElem, t: i32, e: impl Fn(&Self, Gen) -> Arc<TElem>) -> TElem {
         let mut out = TElem::default();
+        let lift = self.lift;
+        let max_pow = self.max_pow;
+        let mut acc: Vec<Option<FpVector>> = Vec::new();
         for (g2, cv) in c {
             let dc = t - gen_degree(g2);
             let eg = e(self, *g2);
             let t2 = gen_degree(g2);
             for (g3, w) in eg.iter() {
                 let dw = t2 - gen_degree(g3);
-                let dim = self.lift.algebra.dimension(dc + dw);
+                let dim = lift.algebra.dimension(dc + dw);
+                let dim2 = lift.algebra.dimension(dw);
+                acc.clear();
+                acc.resize(max_pow as usize + 1, None);
                 for (&p1, v1) in cv {
-                    for (&p2, v2) in w {
-                        if p1 + p2 > self.max_pow {
-                            continue;
-                        }
-                        for (i1, _) in v1.iter_nonzero() {
+                    for (i1, _) in v1.iter_nonzero() {
+                        let row: ProductRow =
+                            Arc::clone(&self.products.entry((dc, i1, dw)).or_insert_with(|| {
+                                (0..dim2).map(|_| std::sync::OnceLock::new()).collect()
+                            }));
+                        for (&p2, v2) in w {
+                            if p1 + p2 > max_pow {
+                                continue;
+                            }
                             for (i2, _) in v2.iter_nonzero() {
-                                for &(idx, k) in self.mul(dc, i1, dw, i2).iter() {
+                                let terms =
+                                    row[i2].get_or_init(|| product(lift, max_pow, dc, i1, dw, i2));
+                                for &(idx, k) in terms.iter() {
                                     let pow = p1 + p2 + k;
-                                    if pow <= self.max_pow {
-                                        flip_tau(&mut out, *g3, pow, dim, idx);
+                                    if pow <= max_pow {
+                                        acc[pow as usize]
+                                            .get_or_insert_with(|| FpVector::new(TWO, dim))
+                                            .add_basis_element(idx, 1);
                                     }
                                 }
                             }
                         }
                     }
                 }
+                for (pow, v) in acc.iter().enumerate() {
+                    if let Some(v) = v {
+                        add_tau(&mut out, *g3, pow as u32, v);
+                    }
+                }
             }
         }
-        prune(&mut out);
         out
     }
 
     /// $D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
-    pub fn d(&mut self, m: usize, g: Gen) -> Arc<TElem> {
+    pub fn d(&self, m: usize, g: Gen) -> Arc<TElem> {
         if m == 0 || m > g.0 as usize || (m / 2) as u32 > self.max_pow {
             return Arc::default();
         }
         if let Some(v) = self.memo.get(&(m, g)) {
-            return Arc::clone(v);
+            return Arc::clone(&v);
         }
         self.touched.insert(g);
         let t = gen_degree(&g);
@@ -2194,7 +2192,7 @@ impl<'a> Orders<'a> {
     }
 
     /// $D(g) = \sum_{m \ge 1} D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
-    pub fn total(&mut self, g: Gen) -> TElem {
+    pub fn total(&self, g: Gen) -> TElem {
         let mut out = TElem::default();
         for m in 1..=g.0 as usize {
             for (g2, c) in self.d(m, g).iter() {
