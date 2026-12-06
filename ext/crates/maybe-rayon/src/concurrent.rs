@@ -56,6 +56,11 @@ pub mod prelude {
     impl<T: Send> MaybeParallelSliceMut<T> for [T] {}
 }
 
+/// The number of threads parallel work is spread over.
+pub fn current_num_threads() -> usize {
+    rayon::current_num_threads()
+}
+
 pub fn join<A, B, RA, RB>(oper_a: A, oper_b: B) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,

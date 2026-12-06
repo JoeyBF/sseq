@@ -2075,7 +2075,6 @@ struct RecomputeReader<'a, M: ZeroModule<Algebra = MilnorAlgebra>> {
     /// The signatures still to compute, the zero signature first as the step writes it.
     signatures: std::vec::IntoIter<MilnorBasisElement>,
     pending: VecDeque<NassauCommand>,
-    scratch: FpVector,
 }
 
 impl<'a, M: ZeroModule<Algebra = MilnorAlgebra>> RecomputeReader<'a, M> {
@@ -2104,13 +2103,12 @@ impl<'a, M: ZeroModule<Algebra = MilnorAlgebra>> RecomputeReader<'a, M> {
             profile: subalgebra.to_store_profile(),
             signatures: signatures.into_iter(),
             pending: VecDeque::new(),
-            scratch: FpVector::new(res.prime(), 0),
         })
     }
 
-    /// Row-reduce `d_{b.s}` restricted to `signature` and queue its commands, as
+    /// Row-reduce `d_{b.s}` restricted to `signature` and return its commands, as
     /// [`Resolution::step_resolution_with_subalgebra`] writes them, without its degree bounds.
-    fn queue(&mut self, signature: &MilnorBasisElement) -> anyhow::Result<()> {
+    fn block(&self, signature: &MilnorBasisElement) -> anyhow::Result<VecDeque<NassauCommand>> {
         let (b, p) = (self.b, self.res.prime());
         let source = &*self.res.modules[b.s()];
         let next = &*self.res.modules[b.s() - 1];
@@ -2139,27 +2137,58 @@ impl<'a, M: ZeroModule<Algebra = MilnorAlgebra>> RecomputeReader<'a, M> {
             .add_masked(&full_matrix, &next_mask);
         masked_matrix.segment(1, 1).add_identity();
         masked_matrix.row_reduce();
+        let mut commands = VecDeque::new();
         Resolution::<M>::write_qi(
-            &mut Some(&mut self.pending),
-            &mut self.scratch,
+            &mut Some(&mut commands),
+            &mut FpVector::new(p, 0),
             self.subalgebra,
             signature,
             &next_mask,
             &full_matrix,
             &masked_matrix,
-        )
+        )?;
+        Ok(commands)
     }
 }
+
+/// How many signatures a [`RecomputeReader`] reduces at once, from `EXT_QI_RECOMPUTE_WINDOW`
+/// (default: the thread count). Each holds its block's matrices until its commands are read, so a
+/// wider window trades memory for parallelism within one bidegree.
+static QI_RECOMPUTE_WINDOW: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("EXT_QI_RECOMPUTE_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(maybe_rayon::current_num_threads)
+        .max(1)
+});
 
 impl<M: ZeroModule<Algebra = MilnorAlgebra>> Iterator for RecomputeReader<'_, M> {
     type Item = anyhow::Result<NassauCommand>;
 
-    /// The next command, regenerating the next signature's block when the queue runs dry.
+    /// The next command. When the queue runs dry, the next [`QI_RECOMPUTE_WINDOW`] signatures'
+    /// blocks are reduced in parallel and queued in signature order.
     fn next(&mut self) -> Option<Self::Item> {
+        use maybe_rayon::prelude::*;
+
         while self.pending.is_empty() {
-            let signature = self.signatures.next()?;
-            if let Err(e) = self.queue(&signature) {
-                return Some(Err(e));
+            let window: Vec<MilnorBasisElement> = self
+                .signatures
+                .by_ref()
+                .take(*QI_RECOMPUTE_WINDOW)
+                .collect();
+            if window.is_empty() {
+                return None;
+            }
+            let this = &*self;
+            let blocks: Vec<anyhow::Result<VecDeque<NassauCommand>>> = window
+                .into_maybe_par_iter()
+                .map(|signature| this.block(&signature))
+                .collect();
+            for block in blocks {
+                match block {
+                    Ok(commands) => self.pending.extend(commands),
+                    Err(e) => return Some(Err(e)),
+                }
             }
         }
         self.pending.pop_front().map(Ok)
