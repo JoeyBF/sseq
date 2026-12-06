@@ -371,13 +371,17 @@ fn main() -> anyhow::Result<()> {
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("generators.csv"))?);
     writeln!(f, "n,s,w,order")?;
     let mut orders: std::collections::BTreeMap<Option<u32>, usize> = Default::default();
+    let mut free: FxHashMap<(i32, i32), usize> = FxHashMap::default();
     for c in &tau_ext.classes {
         if c.n() > max_n || c.h > max_n + 1 || c.n() < 0 {
             continue;
         }
         *orders.entry(c.order).or_default() += 1;
         match c.order {
-            None => writeln!(f, "{},{},{},", c.n(), c.h, c.w)?,
+            None => {
+                *free.entry((c.n(), c.h)).or_default() += 1;
+                writeln!(f, "{},{},{},", c.n(), c.h, c.w)?
+            }
             Some(o) => writeln!(f, "{},{},{},{o}", c.n(), c.h, c.w)?,
         }
     }
@@ -385,5 +389,37 @@ fn main() -> anyhow::Result<()> {
         "generators by order (None = tau-free): {orders:?}; total {:.1?}",
         begin.elapsed()
     );
+    // Whether a higher page is needed: inverting tau gives classical Ext, so the tau-free
+    // generators at (n, s) number the classical rank there unless a differential beyond the
+    // last power computed is missing. RANKS is the save's rank.csv.
+    if let Ok(path) = std::env::var("RANKS") {
+        let mut ranks: FxHashMap<(i32, i32), usize> = FxHashMap::default();
+        for l in std::fs::read_to_string(path)?.lines().skip(1) {
+            let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
+            ranks.insert((v[0], v[1]), v[2] as usize);
+        }
+        let mut bad = Vec::new();
+        for n in 0..=max_n {
+            for s in 0..=max_n + 1 {
+                let want = ranks.get(&(n, s)).copied().unwrap_or(0);
+                let got = free.get(&(n, s)).copied().unwrap_or(0);
+                if got != want {
+                    bad.push((n, s, got, want));
+                }
+            }
+        }
+        eprintln!(
+            "tau-free against classical: {} bidegrees differ{}",
+            bad.len(),
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (n, s, tau-free, classical): {:?}",
+                    &bad[..bad.len().min(20)]
+                )
+            }
+        );
+    }
     Ok(())
 }
