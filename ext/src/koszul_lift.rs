@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     algebraic_novikov::{
-        ActMemo, Convention, PackedXi, QDOWN_VARS, QDown, QMono, chi_table, monomials, pack,
+        ActMemo, Convention, PackedXi, QDOWN_VARS, QDown, QMono, chi_table_shared, monomials, pack,
         qmono_len, unpack, v_degree,
     },
     tau_lift::{Backbone, Gen},
@@ -146,7 +146,7 @@ impl KoszulLift {
         engine.compute_basis(max_t);
 
         let source = D1Source::new(res, max_h, max_t);
-        let (q_by, max_d) = (&source.q_by, max_t / 2);
+        let max_d = max_t / 2;
 
         // Generators, by homological degree and motivic degree.
         let mut gens: Vec<BTreeMap<i32, Vec<Gen>>> = Vec::new();
@@ -162,7 +162,7 @@ impl KoszulLift {
                             if t > max_t {
                                 break;
                             }
-                            for &k in q_by.get(&(j, dd)).into_iter().flatten() {
+                            for &k in source.q_by().get(&(j, dd)).into_iter().flatten() {
                                 if t - h > max_n {
                                     continue;
                                 }
@@ -1426,18 +1426,48 @@ type UpBlock = FxHashMap<QMono, Vec<QMono>>;
 /// that the down-action of $P(S)$ takes to $K$.
 pub struct D1Source<'r, B> {
     res: &'r B,
-    /// The monomials by length and halved degree, $v_0$ explicit.
-    q_by: FxHashMap<(u32, i32), Vec<QMono>>,
-    q_down: QDown,
+    /// The range the monomial tables cover: `max_h` and `max_t` of [`Self::new`].
+    range: (i32, i32),
+    /// The monomials by length and halved degree, $v_0$ explicit, built on first use by
+    /// [`Self::q_by`].
+    q_by: std::sync::OnceLock<FxHashMap<(u32, i32), Vec<QMono>>>,
+    /// The down-action, built on first use: only [`Self::up_by_blocks`] reads it.
+    q_down: std::sync::OnceLock<QDown>,
     memo: ActMemo,
     /// The up-action by $(S, |K|, \deg)$, built a block at a time and shared by the threads.
     blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<UpBlock>>,
-    chi: FxHashMap<PackedXi, Vec<PackedXi>>,
+    chi: Arc<FxHashMap<PackedXi, Vec<PackedXi>>>,
 }
 
 impl<'r, B: Backbone> D1Source<'r, B> {
     /// For the cells of homological degree through `max_h` and motivic degree through `max_t`.
     pub fn new(res: &'r B, max_h: i32, max_t: i32) -> Self {
+        Self {
+            res,
+            range: (max_h, max_t),
+            q_by: Default::default(),
+            q_down: Default::default(),
+            memo: ActMemo::default(),
+            blocks: Default::default(),
+            chi: chi_table_shared(max_t / 2),
+        }
+    }
+
+    /// The monomials by length and halved degree, $v_0$ explicit.
+    pub fn q_by(&self) -> &FxHashMap<(u32, i32), Vec<QMono>> {
+        self.q_by.get_or_init(|| self.build_q_by())
+    }
+
+    /// The down-action on the monomials of the range.
+    fn q_down(&self) -> &QDown {
+        let (max_h, max_t) = self.range;
+        self.q_down
+            .get_or_init(|| QDown::new(max_h as u32 + 2, |_| max_t / 2, Convention::Xi))
+    }
+
+    /// The table [`Self::q_by`] returns.
+    fn build_q_by(&self) -> FxHashMap<(u32, i32), Vec<QMono>> {
+        let (max_h, max_t) = self.range;
         let max_d = max_t / 2;
         let mut q_by: FxHashMap<(u32, i32), Vec<QMono>> = FxHashMap::default();
         for (d, bucket) in monomials(max_h as u32 + 2, |_| max_d).iter().enumerate() {
@@ -1456,14 +1486,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
                 }
             }
         }
-        Self {
-            res,
-            q_by,
-            q_down: QDown::new(max_h as u32 + 2, |_| max_d, Convention::Xi),
-            memo: ActMemo::default(),
-            blocks: Default::default(),
-            chi: chi_table(max_d),
-        }
+        q_by
     }
 
     /// The monomials $K'$ that the down-action of $P(S)$ takes to `k`.
@@ -1492,8 +1515,8 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             None => {
                 let (s, len, d2) = key;
                 let mut block = UpBlock::default();
-                for k2 in self.q_by.get(&(len, d2)).into_iter().flatten() {
-                    for out in self.q_down.act_memo(s, k2, &self.memo, 1 << 22).iter() {
+                for k2 in self.q_by().get(&(len, d2)).into_iter().flatten() {
+                    for out in self.q_down().act_memo(s, k2, &self.memo, 1 << 22).iter() {
                         let mut out = *out;
                         out[0] += (len - qmono_len(&out)) as u16;
                         block.entry(out).or_default().push(*k2);

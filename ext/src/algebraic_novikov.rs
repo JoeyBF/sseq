@@ -102,7 +102,89 @@ pub(crate) fn conjugates(max: usize) -> Vec<XiPoly> {
 
 /// `chi[S]` lists the $R$ of degree at most `max_degree` with $\xi^S$ in $\chi(\xi^R)$, so that
 /// $\chi(P(S)) = \sum_{R \in \mathtt{chi}[S]} P(R)$.
+///
+/// Works on packed monomials, where the Frobenius is a shift and a product of monomials a sum:
+/// $\chi(\xi^R) = \prod_{j, i} (\chi\xi_{j+1})^{2^i}$ over the binary digits $2^i$ of $r_j$.
 pub(crate) fn chi_table(max_degree: i32) -> FxHashMap<PackedXi, Vec<PackedXi>> {
+    use maybe_rayon::prelude::*;
+    assert!(
+        max_degree < 1 << XI_BITS,
+        "exponents must fit a field of a PackedXi"
+    );
+    let top = (0..)
+        .take_while(|&i| v_degree(i) <= max_degree)
+        .last()
+        .unwrap_or(0);
+    let chi_xi: Vec<Vec<PackedXi>> = conjugates(top)
+        .iter()
+        .map(|p| p.iter().map(|m| pack(m)).collect())
+        .collect();
+    let algebra = MilnorAlgebra::new(fp::prime::TWO, false);
+    algebra.compute_basis(max_degree);
+    let pairs: Vec<Vec<(PackedXi, PackedXi)>> = (0..=max_degree)
+        .into_maybe_par_iter()
+        .map(|d| {
+            let mut pairs = Vec::new();
+            for idx in 0..algebra.dimension(d) {
+                let r: Vec<u32> = algebra
+                    .basis_element_from_index(d, idx)
+                    .p_part
+                    .iter()
+                    .collect();
+                let mut poly: Vec<PackedXi> = vec![0];
+                for (j, &e) in r.iter().enumerate() {
+                    for bit in 0..32 {
+                        if e >> bit & 1 == 1 {
+                            let mut next = Vec::with_capacity(poly.len() * chi_xi[j + 1].len());
+                            for &x in &poly {
+                                for &y in &chi_xi[j + 1] {
+                                    next.push(x + (y << bit));
+                                }
+                            }
+                            poly = odd_terms(next);
+                        }
+                    }
+                }
+                let packed_r = pack(&r);
+                pairs.extend(poly.into_iter().map(|m| (m, packed_r)));
+            }
+            pairs
+        })
+        .collect();
+    let mut chi: FxHashMap<PackedXi, Vec<PackedXi>> = FxHashMap::default();
+    for (m, r) in pairs.into_iter().flatten() {
+        chi.entry(m).or_default().push(r);
+    }
+    chi
+}
+
+/// [`chi_table`], built once per `max_degree` and shared by every caller in the process.
+pub(crate) fn chi_table_shared(max_degree: i32) -> Arc<FxHashMap<PackedXi, Vec<PackedXi>>> {
+    static TABLES: std::sync::Mutex<BTreeMap<i32, Arc<FxHashMap<PackedXi, Vec<PackedXi>>>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut tables = TABLES.lock().unwrap();
+    Arc::clone(
+        tables
+            .entry(max_degree)
+            .or_insert_with(|| Arc::new(chi_table(max_degree))),
+    )
+}
+
+/// The terms that occur an odd number of times, sorted.
+fn odd_terms(mut v: Vec<PackedXi>) -> Vec<PackedXi> {
+    v.sort_unstable();
+    let mut out = Vec::with_capacity(v.len());
+    for run in v.chunk_by(|a, b| a == b) {
+        if run.len() % 2 == 1 {
+            out.push(run[0]);
+        }
+    }
+    out
+}
+
+/// The table of [`chi_table`] by multiplying exponent vectors, which the tests check it against.
+#[cfg(test)]
+fn chi_table_reference(max_degree: i32) -> FxHashMap<PackedXi, Vec<PackedXi>> {
     let top = (0..)
         .take_while(|&i| v_degree(i) <= max_degree)
         .last()
@@ -1161,6 +1243,23 @@ mod tests {
     use algebra::module::Module;
 
     use super::*;
+
+    /// The packed [`chi_table`] agrees with the reference through degree 60.
+    #[test]
+    fn chi_table_matches_reference() {
+        let sorted = |t: FxHashMap<PackedXi, Vec<PackedXi>>| {
+            let mut v: Vec<_> = t
+                .into_iter()
+                .map(|(k, mut v)| {
+                    v.sort_unstable();
+                    (k, v)
+                })
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(sorted(chi_table(60)), sorted(chi_table_reference(60)));
+    }
 
     /// $\chi(\xi_2) = \xi_2 + \xi_1^3$.
     #[test]

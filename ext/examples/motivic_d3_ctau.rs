@@ -129,8 +129,11 @@ fn main() -> anyhow::Result<()> {
     let max_h = max_n + 2;
     let top_t = box_n + max_h + 1;
     let sbb = SavedBackbone::read(&dir, max_h + 1, |a| top_t.min((box_n + a) / 2 + 2))?;
+    eprintln!("  backbone read: {:.1?}", start.elapsed());
     let lift = KoszulLift::new_box(&sbb, max_h, top_t, box_n, Build::Bare);
+    eprintln!("  box: {:.1?}", start.elapsed());
     let d1_source = D1Source::new(&sbb, max_h, top_t);
+    eprintln!("  D1Source: {:.1?}", start.elapsed());
     let cache: dashmap::DashMap<Gen, D1Terms> = Default::default();
     let d1 = |g: Gen| {
         if let Some(v) = cache.get(&g) {
@@ -144,6 +147,7 @@ fn main() -> anyhow::Result<()> {
     };
     let no_constants = |_: Gen| Vec::new();
     let classical_up = d1_source.classical_up(max_h + 1, top_t / 2);
+    eprintln!("  classical_up: {:.1?}", start.elapsed());
     let input = CocycleInputs {
         d1: &d1,
         constants: &no_constants,
