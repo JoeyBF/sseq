@@ -212,29 +212,42 @@ impl TauExt {
     ///
     /// If a term of $\delta$ is not homogeneous in weight.
     pub fn new(lift: &LeanLift, max_h: i32) -> Self {
-        use maybe_rayon::prelude::*;
-        let n = lift.gens.len();
         let weight: Vec<i32> = lift.gens.iter().map(gen_weight).collect();
         let hdeg: Vec<i32> = lift.gens.iter().map(gen_h).collect();
+        let delta = lift.delta().into_iter().map(|(g, g2, e)| (g, g2, e as u32));
+        Self::from_complex(weight, hdeg, lift.deg.clone(), delta, max_h)
+    }
+
+    /// Reduces every $(h, t)$ with $h \leq$ `max_h` of a cochain complex of free
+    /// $\mathbb{F}_2[\tau]$-modules, given by each cell's weight, homological degree and motivic
+    /// degree and by its differential as `(g, g', e)`: $\tau^e g$ in the coboundary of $g'$.
+    ///
+    /// # Panics
+    ///
+    /// If a term of $\delta$ is not homogeneous in weight.
+    pub fn from_complex(
+        weight: Vec<i32>,
+        hdeg: Vec<i32>,
+        deg: Vec<i32>,
+        delta: impl IntoIterator<Item = (u32, u32, u32)>,
+        max_h: i32,
+    ) -> Self {
+        use maybe_rayon::prelude::*;
+        let n = weight.len();
         // δ on cochains: the column of cell g' lists the cells g with τ^e g' in D g.
         let mut cols: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for (g, g2, e) in lift.delta() {
+        for (g, g2, e) in delta {
             assert_eq!(
                 weight[g as usize] - weight[g2 as usize],
                 e as i32,
-                "δ is not homogeneous at {:?} -> {:?}",
-                lift.gens[g2 as usize],
-                lift.gens[g as usize]
+                "δ is not homogeneous at cell {g2} -> {g}",
             );
             cols[g2 as usize].push(g);
         }
         let mut by_ht: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
         for g in 0..n {
             if hdeg[g] <= max_h + 1 {
-                by_ht
-                    .entry((hdeg[g], lift.deg[g]))
-                    .or_default()
-                    .push(g as u32);
+                by_ht.entry((hdeg[g], deg[g])).or_default().push(g as u32);
             }
         }
         let mut bidegrees: FxHashMap<(i32, i32), Bidegree> = by_ht
@@ -353,7 +366,7 @@ impl TauExt {
             bidegrees,
             weight,
             hdeg,
-            deg: lift.deg.clone(),
+            deg,
         }
     }
 
