@@ -767,7 +767,7 @@ impl KoszulLift {
                         continue;
                     }
                     let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
-                    for k2 in source.act(pack(&p), g.2) {
+                    for &k2 in source.act(pack(&p), g.2).iter() {
                         let mut k = g2.2;
                         let mut odd = true;
                         for j in 0..k.len() {
@@ -1633,7 +1633,13 @@ pub struct D1Source<'r, B> {
     /// The up-action by $(S, |K|, \deg)$, built a block at a time and shared by the threads.
     blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<UpBlock>>,
     chi: Arc<FxHashMap<PackedXi, Vec<PackedXi>>>,
+    /// [`Self::act`] by $(R, K)$, cleared past [`ACT_LIMIT`] entries.
+    acted: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>>,
 }
+
+/// How many results [`D1Source::act`] keeps: higher saves recomputing the up-action of a
+/// $\chi(P(R))$ on a $\gamma_K$ seen before, at the cost of memory.
+const ACT_LIMIT: usize = 1 << 23;
 
 impl<'r, B: Backbone> D1Source<'r, B> {
     /// For the cells of homological degree through `max_h` and motivic degree through `max_t`.
@@ -1646,6 +1652,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             memo: ActMemo::default(),
             blocks: Default::default(),
             chi: chi_table_shared(max_t / 2),
+            acted: Default::default(),
         }
     }
 
@@ -1728,17 +1735,25 @@ impl<'r, B: Backbone> D1Source<'r, B> {
 
     /// $\chi(P(R))$ acting on $\gamma_K$, as $D_1$ untwists $P(R) (x' \otimes \gamma_K)$: the
     /// $\gamma_{K'}$ with odd coefficient.
-    pub fn act(&self, r: PackedXi, k: QMono) -> Vec<QMono> {
-        let mut c: FxHashMap<QMono, u8> = FxHashMap::default();
-        for &s in self.chi.get(&r).into_iter().flatten() {
-            for k2 in self.up(s, k) {
-                *c.entry(k2).or_default() ^= 1;
-            }
+    pub fn act(&self, r: PackedXi, k: QMono) -> Arc<[QMono]> {
+        if let Some(v) = self.acted.get(&(r, k)) {
+            return Arc::clone(&v);
         }
-        c.into_iter()
-            .filter(|&(_, x)| x == 1)
-            .map(|(k2, _)| k2)
-            .collect()
+        let mut all: Vec<QMono> = Vec::new();
+        for &s in self.chi.get(&r).into_iter().flatten() {
+            all.extend(self.up(s, k));
+        }
+        all.sort_unstable();
+        let v: Arc<[QMono]> = all
+            .chunk_by(|a, b| a == b)
+            .filter(|run| run.len() % 2 == 1)
+            .map(|run| run[0])
+            .collect();
+        if self.acted.len() > ACT_LIMIT {
+            self.acted.clear();
+        }
+        self.acted.insert((r, k), Arc::clone(&v));
+        v
     }
 
     /// The terms of $D_1$ on `g`, passed to `out`; only those with $R_1 = 0$, which give
@@ -2570,7 +2585,7 @@ impl KoszulLift {
                     continue;
                 }
                 let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
-                for k2 in source.act(pack(&p), g.2) {
+                for &k2 in source.act(pack(&p), g.2).iter() {
                     let mut k = g2.2;
                     let mut odd = true;
                     for j in 0..k.len() {
