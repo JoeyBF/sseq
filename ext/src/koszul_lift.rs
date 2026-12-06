@@ -48,6 +48,24 @@ fn add_tau(e: &mut TElem, g: Gen, pow: u32, w: &FpVector) {
     }
 }
 
+/// Adds $\tau^e$ times basis element `idx` of a degree of dimension `dim` to the coefficient
+/// of `g`, leaving zero coefficients in place for [`prune`].
+fn flip_tau(e: &mut TElem, g: Gen, pow: u32, dim: usize, idx: usize) {
+    e.entry(g)
+        .or_default()
+        .entry(pow)
+        .or_insert_with(|| FpVector::new(TWO, dim))
+        .add_basis_element(idx, 1);
+}
+
+/// Drops the zero coefficients of `e`.
+fn prune(e: &mut TElem) {
+    e.retain(|_, c| {
+        c.retain(|_, v| !v.is_zero());
+        !c.is_empty()
+    });
+}
+
 /// The halved degree of a monomial in the $v_i$.
 fn qdeg(k: &QMono) -> i32 {
     k.iter()
@@ -2087,12 +2105,9 @@ impl<'a> Orders<'a> {
                             for (i2, _) in v2.iter_nonzero() {
                                 for &(idx, k) in self.mul(dc, i1, dw, i2).iter() {
                                     let pow = p1 + p2 + k;
-                                    if pow > self.max_pow {
-                                        continue;
+                                    if pow <= self.max_pow {
+                                        flip_tau(&mut out, *g3, pow, dim, idx);
                                     }
-                                    let mut u = FpVector::new(TWO, dim);
-                                    u.set_entry(idx, 1);
-                                    add_tau(&mut out, *g3, pow, &u);
                                 }
                             }
                         }
@@ -2100,6 +2115,7 @@ impl<'a> Orders<'a> {
                 }
             }
         }
+        prune(&mut out);
         out
     }
 

@@ -160,19 +160,23 @@ pub struct TauExt {
     deg: Vec<i32>,
 }
 
-/// Reduces a sparse column (sorted positions, pivot its largest) against `pivots`; returns
-/// the reduced column and the columns added.
+/// Reduces a sparse column (sorted positions, pivot its largest) against `pivots`, dropping
+/// the positions below `first` after each addition; returns the reduced column and the columns
+/// added.
 fn reduce(
     mut col: Vec<u32>,
     pivots: &FxHashMap<u32, (Vec<u32>, u32)>,
     track: bool,
+    first: u32,
 ) -> (Vec<u32>, Vec<u32>) {
     let mut added = Vec::new();
+    col.retain(|&p| p >= first);
     while let Some(&low) = col.last() {
         let Some((other, src)) = pivots.get(&low) else {
             break;
         };
         col = xor_sorted(&col, other);
+        col.retain(|&p| p >= first);
         if track {
             added.push(*src);
         }
@@ -231,6 +235,24 @@ impl TauExt {
         deg: Vec<i32>,
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
+    ) -> Self {
+        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, u32::MAX)
+    }
+
+    /// [`Self::from_complex`] over $\mathbb{F}_2[\tau]/\tau^{\mathtt{max\_pow} + 1}$, for a
+    /// differential known only modulo that power: the orders up to `max_pow` are those of the
+    /// complex, and a class of order above it is reported $\tau$-free.
+    ///
+    /// # Panics
+    ///
+    /// If a term of $\delta$ is not homogeneous in weight.
+    pub fn from_complex_truncated(
+        weight: Vec<i32>,
+        hdeg: Vec<i32>,
+        deg: Vec<i32>,
+        delta: impl IntoIterator<Item = (u32, u32, u32)>,
+        max_h: i32,
+        max_pow: u32,
     ) -> Self {
         use maybe_rayon::prelude::*;
         let n = weight.len();
@@ -302,7 +324,17 @@ impl TauExt {
                         None => Vec::new(),
                     };
                     col.sort_unstable();
-                    let (col, added) = reduce(col, &pivots, true);
+                    // The targets within tau^max_pow of c: next is sorted by decreasing weight.
+                    let first = match next {
+                        Some(nb) if max_pow != u32::MAX => {
+                            let top = weight[c as usize] as i64 + max_pow as i64;
+                            nb.cells
+                                .partition_point(|&g| weight[g as usize] as i64 > top)
+                                as u32
+                        }
+                        _ => 0,
+                    };
+                    let (col, added) = reduce(col, &pivots, true, first);
                     // The cocycle V_i = i + Σ V of the columns added.
                     let mut v = vec![i as u32];
                     for s in added {

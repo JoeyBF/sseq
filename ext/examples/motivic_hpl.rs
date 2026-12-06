@@ -252,7 +252,9 @@ impl Hpl<'_> {
 
 /// Usage: `motivic_hpl <save copy> <max stem> <max power> <out dir>`. Writes
 /// `<out dir>/generators.csv` as `n,s,w,order` for stems up to `max stem` and filtrations up to
-/// `max stem + 1`, `order` empty for $\tau$-free.
+/// `max stem + 1`, `order` empty for $\tau$-free or of order above `max power`, and the
+/// transferred complex beside it; with `HPL_COMPLEX=<dir>`, reads that complex from `<dir>`
+/// instead of computing it.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(&args[1]);
@@ -261,6 +263,10 @@ fn main() -> anyhow::Result<()> {
     let out = std::path::PathBuf::from(&args[4]);
     std::fs::create_dir_all(&out)?;
     let begin = Instant::now();
+    if let Ok(from) = std::env::var("HPL_COMPLEX") {
+        let (weight, hdeg, deg, delta) = load_complex(std::path::Path::new(&from))?;
+        return report(&out, max_n, max_pow, weight, hdeg, deg, delta, begin);
+    }
     let n_e1 = max_n + 1;
     let max_s = max_n + 2;
 
@@ -370,7 +376,66 @@ fn main() -> anyhow::Result<()> {
         hpl.transported,
         begin.elapsed()
     );
-    let tau_ext = TauExt::from_complex(weight, hdeg, deg, delta, max_s);
+    save_complex(&out, &weight, &hdeg, &deg, &delta)?;
+    report(&out, max_n, max_pow, weight, hdeg, deg, delta, begin)
+}
+
+/// Writes the transferred complex to `<out>/cells.csv` (weight, filtration, motivic degree of
+/// each $E_1$ element) and `<out>/delta.csv` (`y,x,e`: $\tau^e y$ in $D x$).
+fn save_complex(
+    out: &std::path::Path,
+    weight: &[i32],
+    hdeg: &[i32],
+    deg: &[i32],
+    delta: &[(u32, u32, u32)],
+) -> anyhow::Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("cells.csv"))?);
+    for i in 0..weight.len() {
+        writeln!(f, "{},{},{}", weight[i], hdeg[i], deg[i])?;
+    }
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("delta.csv"))?);
+    for &(y, x, e) in delta {
+        writeln!(f, "{y},{x},{e}")?;
+    }
+    Ok(())
+}
+
+/// Reads what [`save_complex`] wrote.
+#[allow(clippy::type_complexity)]
+fn load_complex(
+    dir: &std::path::Path,
+) -> anyhow::Result<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<(u32, u32, u32)>)> {
+    let (mut weight, mut hdeg, mut deg) = (Vec::new(), Vec::new(), Vec::new());
+    for l in std::fs::read_to_string(dir.join("cells.csv"))?.lines() {
+        let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
+        weight.push(v[0]);
+        hdeg.push(v[1]);
+        deg.push(v[2]);
+    }
+    let mut delta = Vec::new();
+    for l in std::fs::read_to_string(dir.join("delta.csv"))?.lines() {
+        let v: Vec<u32> = l.split(',').map(|x| x.parse().unwrap()).collect();
+        delta.push((v[0], v[1], v[2]));
+    }
+    Ok((weight, hdeg, deg, delta))
+}
+
+/// The $\mathbb{F}_2[\tau]$-module of the transferred complex modulo $\tau^{\mathtt{max\_pow} +
+/// 1}$: writes `<out>/generators.csv` and, with `RANKS`, compares the classes of order above
+/// `max_pow` with classical Ext.
+#[allow(clippy::too_many_arguments)]
+fn report(
+    out: &std::path::Path,
+    max_n: i32,
+    max_pow: u32,
+    weight: Vec<i32>,
+    hdeg: Vec<i32>,
+    deg: Vec<i32>,
+    delta: Vec<(u32, u32, u32)>,
+    begin: Instant,
+) -> anyhow::Result<()> {
+    let max_s = max_n + 2;
+    let tau_ext = TauExt::from_complex_truncated(weight, hdeg, deg, delta, max_s, max_pow);
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("generators.csv"))?);
     writeln!(f, "n,s,w,order")?;
     let mut orders: std::collections::BTreeMap<Option<u32>, usize> = Default::default();
