@@ -2042,7 +2042,13 @@ pub struct Orders<'a> {
     products: dashmap::DashMap<(i32, usize, i32), ProductRow>,
     /// The cells some $D_m$ was computed on.
     pub touched: dashmap::DashSet<Gen>,
+    /// With [`Self::with_transport`], $\chi(P(R))$ acting on $\gamma_K$, by which $D_m$ on a
+    /// cell with $K \ne 0$ is [`Self::transported`] rather than recursed.
+    act: Option<&'a ActFn<'a>>,
 }
+
+/// $\chi(P(R))$ acting on $\gamma_K$, as [`D1Source::act`].
+pub type ActFn<'b> = dyn Fn(PackedXi, QMono) -> Arc<[QMono]> + Sync + 'b;
 
 /// The products of one basis element with each basis element of a degree, as asked for.
 type ProductRow = Arc<[std::sync::OnceLock<Box<[(usize, u32)]>>]>;
@@ -2062,7 +2068,16 @@ impl<'a> Orders<'a> {
             memo: Default::default(),
             products: Default::default(),
             touched: Default::default(),
+            act: None,
         }
+    }
+
+    /// Computes $D_m$ on the cells with $K \ne 0$ from $D_m$ on the cell with $K = 0$ by
+    /// [`Self::transported`], with `act` the action of [`D1Source::act`], so that the
+    /// recursion runs only over the classical generators.
+    pub fn with_transport(mut self, act: &'a ActFn<'a>) -> Self {
+        self.act = Some(act);
+        self
     }
 
     /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
@@ -2127,7 +2142,9 @@ impl<'a> Orders<'a> {
         }
         self.touched.insert(g);
         let t = gen_degree(&g);
-        let out = if m == 1 {
+        let out = if let Some(act) = self.act.filter(|_| m >= 2 && g.2.iter().any(|&x| x > 0)) {
+            self.transported(act, m, g)
+        } else if m == 1 {
             let mut e = TElem::default();
             for &(r1, g1) in (self.d1)(g).iter() {
                 let (pd, pi) = self.lift.p_index(r1);
@@ -2211,6 +2228,119 @@ impl<'a> Orders<'a> {
     /// How many entries of $D$ are memoised.
     pub fn memo_len(&self) -> usize {
         self.memo.len()
+    }
+
+    /// The candidate $D_m(x \otimes \gamma_K)$ from $D_m(x \otimes 1)$: each term
+    /// $\tau^e Q(E) P(R) (x' \otimes \gamma_L)$ gives $\tau^e Q(E) P(R_1) (x' \otimes \gamma_L
+    /// \gamma_{K'})$ for each split $R = R_1 + R_2$ and each $\gamma_{K'}$ in
+    /// $\chi(P(R_2)) \gamma_K$.
+    pub fn transported(&self, act: &ActFn<'_>, m: usize, g: Gen) -> TElem {
+        let algebra = &self.lift.algebra;
+        let base = self.d(m, (g.0, g.1, Default::default()));
+        let t0 = gen_degree(&(g.0, g.1, Default::default()));
+        let t = gen_degree(&g);
+        let mut out = TElem::default();
+        for (g2, coef) in base.iter() {
+            let deg = t0 - gen_degree(g2);
+            for (&pow, v) in coef {
+                for (i, _) in v.iter_nonzero() {
+                    let e = algebra.basis_element_from_index(deg, i);
+                    let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
+                    let r = pack(&p);
+                    for r1 in splits(r) {
+                        for &k2 in act(r - r1, g.2).iter() {
+                            let mut k = g2.2;
+                            let mut odd = true;
+                            for j in 0..k.len() {
+                                odd &= k[j] & k2[j] == 0;
+                                k[j] += k2[j];
+                            }
+                            if !odd {
+                                continue;
+                            }
+                            let g3 = (g2.0, g2.1, k);
+                            let p1: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
+                            let mut c = MilnorBasisElement {
+                                q_part: e.q_part,
+                                p_part: PPart::from_slice(&p1),
+                                degree: 0,
+                            };
+                            algebra.compute_degree(&mut c);
+                            assert_eq!(c.degree, t - gen_degree(&g3));
+                            let mut w = FpVector::new(TWO, algebra.dimension(c.degree));
+                            w.set_entry(algebra.basis_element_to_index(&c), 1);
+                            add_tau(&mut out, g3, pow, &w);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Compares [`Self::transported`] with every memoised $D_m$ on a cell with $K \ne 0$: how
+    /// many agree and how many differ, printing the first few that differ.
+    pub fn check_transported<B: Backbone + Sync>(&self, source: &D1Source<B>) -> (usize, usize) {
+        let mut cells: Vec<(usize, Gen)> = self
+            .memo
+            .iter()
+            .map(|e| *e.key())
+            .filter(|(_, g)| g.2.iter().any(|&x| x > 0))
+            .collect();
+        cells.sort_unstable();
+        let (mut same, mut differ) = (0, 0);
+        for (m, g) in cells {
+            let want = self.d(m, g);
+            let got = self.transported(&|r, k| source.act(r, k), m, g);
+            if *want == got {
+                same += 1;
+            } else {
+                differ += 1;
+                if differ <= 5 {
+                    let only = |a: &TElem, b: &TElem| -> Vec<(Gen, u32, Vec<usize>)> {
+                        let mut v = Vec::new();
+                        for (g2, c) in a {
+                            for (&pw, w) in c {
+                                let other = b.get(g2).and_then(|c| c.get(&pw));
+                                let idx: Vec<usize> = w
+                                    .iter_nonzero()
+                                    .map(|(i, _)| i)
+                                    .filter(|&i| other.is_none_or(|o| o.entry(i) == 0))
+                                    .collect();
+                                if !idx.is_empty() {
+                                    v.push((*g2, pw, idx));
+                                }
+                            }
+                        }
+                        v
+                    };
+                    eprintln!(
+                        "D_{m} on {g:?}: only recursion {:?}; only transport {:?}",
+                        &only(&want, &got)[..only(&want, &got).len().min(4)],
+                        &only(&got, &want)[..only(&got, &want).len().min(4)]
+                    );
+                }
+            }
+        }
+        (same, differ)
+    }
+
+    /// The memoised $D_m$ by $m$ and the length of $K$ of the cell: how many, and their
+    /// coefficients' nonzero entries.
+    pub fn memo_stats(&self) -> BTreeMap<(usize, u32), (usize, usize)> {
+        let mut out: BTreeMap<(usize, u32), (usize, usize)> = BTreeMap::new();
+        for e in self.memo.iter() {
+            let ((m, g), v) = (e.key(), e.value());
+            let len: u32 = g.2.iter().map(|&x| x as u32).sum();
+            let terms: usize = v
+                .values()
+                .map(|c| c.values().map(|w| w.iter_nonzero().count()).sum::<usize>())
+                .sum();
+            let x = out.entry((*m, len)).or_default();
+            x.0 += 1;
+            x.1 += terms;
+        }
+        out
     }
 }
 

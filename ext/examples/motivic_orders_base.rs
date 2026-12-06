@@ -53,22 +53,37 @@ fn main() -> anyhow::Result<()> {
         }
     }
     gens.sort_by_key(|g| (gen_degree(g) - g.0, g.0, *g));
-    let orders = Orders::new(&lift, &d1, max_pow);
+    let act = |r, k| source.act(r, k);
+    let orders = if std::env::var("TRANSPORT").is_ok() {
+        Orders::new(&lift, &d1, max_pow).with_transport(&act)
+    } else {
+        Orders::new(&lift, &d1, max_pow)
+    };
     let begin = Instant::now();
     if std::env::var("ORDERS_PAR").is_ok() {
         // Every generator at once, sharing the memo between threads.
         use maybe_rayon::prelude::*;
-        let terms: usize = gens
+        // The number of terms and an order-free fingerprint of them.
+        let (terms, print) = gens
             .clone()
             .into_maybe_par_iter()
             .map(|g| {
-                orders
-                    .total(g)
-                    .values()
-                    .map(|c| c.values().map(|v| v.iter_nonzero().count()).sum::<usize>())
-                    .sum::<usize>()
+                let (mut n, mut h) = (0usize, 0u64);
+                for (g2, c) in orders.total(g) {
+                    for (pow, v) in c {
+                        for (i, _) in v.iter_nonzero() {
+                            use std::hash::{BuildHasher, Hash, Hasher};
+                            let mut st = rustc_hash::FxBuildHasher.build_hasher();
+                            (g, g2, pow, i).hash(&mut st);
+                            n += 1;
+                            h = h.wrapping_add(st.finish());
+                        }
+                    }
+                }
+                (n, h)
             })
-            .sum();
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1.wrapping_add(b.1)));
+        eprintln!("fingerprint {print:016x}");
         eprintln!(
             "done: {} generators, {:.1?}, {} cells touched, {} D_m memoised, {terms} terms, rss \
              {:.1} GB",
@@ -78,6 +93,15 @@ fn main() -> anyhow::Result<()> {
             orders.memo_len(),
             rss_gb()
         );
+        if std::env::var("CHECK_TRANSPORT").is_ok() {
+            let (same, differ) = orders.check_transported(&source);
+            eprintln!("transport of D_m to K != 0: {same} agree, {differ} differ");
+        }
+        if std::env::var("MEMO_STATS").is_ok() {
+            for ((m, len), (n, terms)) in orders.memo_stats() {
+                eprintln!("D_{m} on |K| = {len}: {n} cells, {terms} terms");
+            }
+        }
         return Ok(());
     }
     let (mut terms, mut next) = (0usize, 10);

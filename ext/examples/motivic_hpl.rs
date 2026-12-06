@@ -9,7 +9,7 @@ use ext::{
         Complex, NEVER, OpTables, Reduced, ScaledExt, Space, StreamedBackbone, cancel_pairs,
         needed_operations, pullback_column, set_keep_combos,
     },
-    koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, TElem},
+    koszul_lift::{ActFn, Build, D1Source, D1Terms, KoszulLift, Orders, TElem},
     motivic_sphere::{SavedBackbone, TauExt},
     save::ZarrSaveStore,
     tau_lift::Gen,
@@ -64,6 +64,7 @@ struct Hpl<'a> {
     lift: &'a KoszulLift,
     source: &'a D1Source<'a, SavedBackbone>,
     d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
+    act: &'a ActFn<'a>,
     orders: Orders<'a>,
     /// $D(x \otimes 1)$ for each classical generator.
     bases: FxHashMap<(i32, (i32, u32)), Arc<TElem>>,
@@ -81,7 +82,7 @@ impl Hpl<'_> {
     /// truncation above a power leaves the terms up to it exact.
     fn raise(&mut self, cap: u32) {
         if cap > self.cap {
-            self.orders = Orders::new(self.lift, self.d1, cap);
+            self.orders = Orders::new(self.lift, self.d1, cap).with_transport(self.act);
             self.bases.clear();
             self.cap = cap;
         }
@@ -399,6 +400,7 @@ fn main() -> anyhow::Result<()> {
         source.terms(g, false, &mut |r, g2| v.push((r, g2)));
         v.into()
     };
+    let act = |r, k| source.act(r, k);
     let mut hpl = Hpl {
         q: &q,
         bb: &bb,
@@ -407,7 +409,8 @@ fn main() -> anyhow::Result<()> {
         lift: &lift,
         source: &source,
         d1: &d1,
-        orders: Orders::new(&lift, &d1, first),
+        act: &act,
+        orders: Orders::new(&lift, &d1, first).with_transport(&act),
         bases: FxHashMap::default(),
         transposed: FxHashMap::default(),
         transported: 0,
