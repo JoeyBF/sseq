@@ -1282,6 +1282,18 @@ pub struct Reduced {
     tower_of: Vec<u32>,
     /// The column generating each tower.
     pub towers: Vec<u32>,
+    /// With [`set_keep_combos`], the sources (positions of the filtration below) whose
+    /// coboundary each column is; empty otherwise.
+    combos: Vec<Vec<u32>>,
+}
+
+/// Whether [`reduce_weight`] keeps the source combination of every column, which
+/// [`Reduced::combo`] reads: memory for a contracting homotopy.
+static KEEP_COMBOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes [`reduce_weight`] keep, or stop keeping, the source combination of every column.
+pub fn set_keep_combos(keep: bool) {
+    KEEP_COMBOS.store(keep, Ordering::Relaxed);
 }
 
 impl Reduced {
@@ -1293,7 +1305,32 @@ impl Reduced {
             death: Vec::new(),
             tower_of: Vec::new(),
             towers: Vec::new(),
+            combos: Vec::new(),
         }
+    }
+
+    /// The level at which column `c` is born and the level at which it dies.
+    pub fn levels(&self, c: usize) -> (u16, u16) {
+        (self.birth[c], self.death[c])
+    }
+
+    /// The tower column `c` generates, if any.
+    pub fn tower_of(&self, c: usize) -> Option<u32> {
+        Some(self.tower_of[c]).filter(|&t| t != NO_TOWER)
+    }
+
+    /// The sources whose coboundary column `c` is, as positions of the filtration below.
+    ///
+    /// # Panics
+    ///
+    /// If the reduction did not keep them.
+    pub fn combo(&self, c: usize) -> &[u32] {
+        &self.combos[c]
+    }
+
+    /// Whether the source combinations were kept.
+    pub fn has_combos(&self) -> bool {
+        self.combos.len() == self.birth.len()
     }
 
     /// Adds a reduced cocycle born at `birth` that dies at `death`.
@@ -1447,8 +1484,10 @@ struct Elimination<'a> {
     src: &'a Space,
     tgt: &'a Space,
     red: Reduced,
-    /// With `essential`, the combination of sources each column of `red` is the coboundary of.
+    /// With `track`, the combination of sources each column of `red` is the coboundary of.
     combos: Vec<Vec<u32>>,
+    /// Whether to find `combos`, which `essential` needs.
+    track: bool,
     essential: Option<Reduced>,
     ws: Option<SparseWorkspace>,
     stats: &'a mut ReduceStats,
@@ -1464,7 +1503,7 @@ impl Elimination<'_> {
     /// only the additions by a column of the same leaf are made in order.
     fn solve(&mut self, positions: &[u32], pending: &mut [Pending]) {
         use maybe_rayon::prelude::*;
-        let track = self.essential.is_some();
+        let track = self.track;
         if pending.len() <= REDUCE_LEAF {
             timed(Phase::Ordered, || {
                 for (&pos, p) in positions.iter().zip(pending) {
@@ -1496,7 +1535,7 @@ impl Elimination<'_> {
         let level = self.src.level(pos);
         self.stats.additions += p.added;
         let rest = std::mem::take(&mut p.rest);
-        let combo = self.essential.is_some().then(|| {
+        let combo = self.track.then(|| {
             let mut set = std::collections::BTreeSet::from([pos]);
             for &c in &p.used {
                 for &r in &self.combos[c as usize] {
@@ -1545,6 +1584,7 @@ pub fn reduce_step(
     track: bool,
     stats: &mut ReduceStats,
 ) -> (Reduced, Option<Reduced>) {
+    let keep = KEEP_COMBOS.load(Ordering::Relaxed);
     use maybe_rayon::prelude::*;
     stats.cochains += src.dim();
     stats.largest = stats.largest.max(src.dim());
@@ -1573,11 +1613,15 @@ pub fn reduce_step(
         tgt,
         red: Reduced::new(tgt.dim()),
         combos: Vec::new(),
+        track: track || keep,
         essential: track.then(|| Reduced::new(src.dim())),
         ws: None,
         stats,
     };
     timed(Phase::Solve, || state.solve(&positions, &mut pending));
+    if keep {
+        state.red.combos = state.combos;
+    }
     (state.red, state.essential)
 }
 

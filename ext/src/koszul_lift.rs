@@ -22,10 +22,10 @@ use crate::{
 type Elem = FxHashMap<Gen, FpVector>;
 
 /// A coefficient in $A_\mathbb{C}$: by power of $\tau$, an element of one degree of the basis.
-type TauCoef = BTreeMap<u32, FpVector>;
+pub type TauCoef = BTreeMap<u32, FpVector>;
 
 /// An element of the free $A_\mathbb{C}$-module on the generators.
-type TElem = FxHashMap<Gen, TauCoef>;
+pub type TElem = FxHashMap<Gen, TauCoef>;
 
 /// Adds $\tau^e w$ to the coefficient of `g`.
 fn add_tau(e: &mut TElem, g: Gen, pow: u32, w: &FpVector) {
@@ -739,42 +739,55 @@ impl KoszulLift {
             .into_iter()
             .map(|g| {
                 let b = base.get(&(g.0, g.1, Default::default())).unwrap_or(&empty);
-                let t = gen_degree(&(g.0, g.1, Default::default()));
-                let mut c: FxHashMap<(Gen, u32), u8> = FxHashMap::default();
-                for (g2, coef) in b {
-                    let deg = t - gen_degree(g2);
-                    for (&pow, v) in coef {
-                        for (i, _) in v.iter_nonzero() {
-                            let e = self.algebra.basis_element_from_index(deg, i);
-                            if e.q_part != 0 {
-                                continue;
-                            }
-                            let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
-                            for k2 in source.act(pack(&p), g.2) {
-                                let mut k = g2.2;
-                                let mut odd = true;
-                                for j in 0..k.len() {
-                                    odd &= k[j] & k2[j] == 0;
-                                    k[j] += k2[j];
-                                }
-                                if odd {
-                                    *c.entry(((g2.0, g2.1, k), pow)).or_default() ^= 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut v: Vec<(Gen, u32)> = c
-                    .into_iter()
-                    .filter(|&(_, x)| x == 1)
-                    .map(|(k, _)| k)
-                    .collect();
-                v.sort_unstable();
-                (g, v)
+                (g, self.transport(source, b, g))
             })
             .filter(|(_, v)| !v.is_empty())
             .collect();
         (exact, predicted, with_q)
+    }
+
+    /// The cochain differential on the cell $g = x \otimes \gamma_K$, as `(g', e)` with
+    /// $\tau^e g'$ in $D g$ constant, from `base` $= D(x \otimes 1)$: each term
+    /// $\tau^e P(R) (x' \otimes \gamma_L)$ of it gives $\tau^e x' \otimes \gamma_L \gamma_{K'}$
+    /// for each $\gamma_{K'}$ in $\chi(P(R)) \gamma_K$. Terms with a $Q$ give no constants.
+    pub fn transport<B: Backbone>(
+        &self,
+        source: &D1Source<B>,
+        base: &TElem,
+        g: Gen,
+    ) -> Vec<(Gen, u32)> {
+        let t = gen_degree(&(g.0, g.1, Default::default()));
+        let mut c: FxHashMap<(Gen, u32), u8> = FxHashMap::default();
+        for (g2, coef) in base {
+            let deg = t - gen_degree(g2);
+            for (&pow, v) in coef {
+                for (i, _) in v.iter_nonzero() {
+                    let e = self.algebra.basis_element_from_index(deg, i);
+                    if e.q_part != 0 {
+                        continue;
+                    }
+                    let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
+                    for k2 in source.act(pack(&p), g.2) {
+                        let mut k = g2.2;
+                        let mut odd = true;
+                        for j in 0..k.len() {
+                            odd &= k[j] & k2[j] == 0;
+                            k[j] += k2[j];
+                        }
+                        if odd {
+                            *c.entry(((g2.0, g2.1, k), pow)).or_default() ^= 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut v: Vec<(Gen, u32)> = c
+            .into_iter()
+            .filter(|&(_, x)| x == 1)
+            .map(|(k, _)| k)
+            .collect();
+        v.sort_unstable();
+        v
     }
 
     /// Compares [`Orders`] with [`Self::all_orders`] on the cells with $K = 0$ and stem at most

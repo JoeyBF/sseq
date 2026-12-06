@@ -1,0 +1,389 @@
+//! The C-motivic Adams $E_2$ page as an $\mathbb{F}_2[\tau]$-module, by perturbation from $E_1$.
+
+use std::{io::Write, time::Instant};
+
+use algebra::MilnorAlgebra;
+use ext::{
+    ctau::{OpTable, QAlgebra, QMono as CtauMono},
+    ctau_scale::{
+        Complex, NEVER, OpTables, Reduced, ScaledExt, Space, StreamedBackbone, cancel_pairs,
+        needed_operations, pullback_column, set_keep_combos,
+    },
+    koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, TElem},
+    motivic_sphere::{SavedBackbone, TauExt},
+    save::ZarrSaveStore,
+    tau_lift::Gen,
+};
+use fp::matrix::SparseWorkspace;
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
+
+/// The shifts `ctau_scale` builds its tables for; only the coboundary is read here.
+const SHIFTS: [u128; 1] = [0];
+
+/// A space of cochains read at one level: filtration, weight, level.
+type Key = (i32, i32, i32);
+
+/// The cell of the cochain at `pos` of `space` (filtration `a`) read at level `k`.
+fn cell(q: &QAlgebra, space: &Space, a: i32, pos: u32, k: i32) -> Gen {
+    let (_, t, i, m, level): (usize, u16, u32, CtauMono, u16) = space.decode(q, pos);
+    let mut g: Gen = (a, (t as i32, i), Default::default());
+    g.2[0] = (k - level as i32) as u16;
+    for (j, &e) in m.iter().enumerate() {
+        if e > 0 {
+            g.2[j + 1] = e;
+        }
+    }
+    g
+}
+
+/// The position of a cell in `space`, if its $q_0$-free part is a monomial of it.
+fn position(q: &QAlgebra, space: &Space, g: &Gen) -> u32 {
+    let mut m: CtauMono = Default::default();
+    for j in 1..g.2.len() {
+        if g.2[j] > 0 {
+            m[j - 1] = g.2[j];
+        }
+    }
+    space.pos(q, 0, g.1.0 as u16, g.1.1, &m)
+}
+
+/// Exclusive or of sorted position lists.
+fn xor(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = a.iter().chain(b).copied().collect();
+    cancel_pairs(&mut v);
+    v
+}
+
+/// Everything the perturbation reads.
+struct Hpl<'a> {
+    q: &'a QAlgebra,
+    bb: &'a StreamedBackbone,
+    cx: Complex,
+    ext: &'a ScaledExt,
+    lift: &'a KoszulLift,
+    source: &'a D1Source<'a, SavedBackbone>,
+    orders: Orders<'a>,
+    /// $D(x \otimes 1)$ for each classical generator.
+    bases: FxHashMap<(i32, (i32, u32)), Arc<TElem>>,
+    /// For a space at a level and a power $e$: source position to target positions of
+    /// $\delta_e$ into that space.
+    transposed: FxHashMap<(Key, u32), Arc<FxHashMap<u32, Vec<u32>>>>,
+    ws: FxHashMap<usize, SparseWorkspace>,
+    /// Cells transported.
+    transported: usize,
+}
+
+impl Hpl<'_> {
+    /// The cochains of filtration `a`, weight `u`.
+    fn space(&self, a: i32, u: i32) -> Arc<Space> {
+        self.ext.space(self.q, self.bb, a, u)
+    }
+
+    /// $D(x \otimes 1)$.
+    fn base(&mut self, a: i32, x: (i32, u32)) -> Arc<TElem> {
+        if let Some(b) = self.bases.get(&(a, x)) {
+            return Arc::clone(b);
+        }
+        let b = Arc::new(self.orders.total((a, x, Default::default())));
+        self.bases.insert((a, x), Arc::clone(&b));
+        b
+    }
+
+    /// $\delta_e$ into the space `key`, transposed: for each position of the source space
+    /// $(a - 2e - 1, u - e, k + 2e)$, the positions of `key` it reaches.
+    fn transposed(&mut self, key: Key, e: u32) -> Arc<FxHashMap<u32, Vec<u32>>> {
+        if let Some(t) = self.transposed.get(&(key, e)) {
+            return Arc::clone(t);
+        }
+        let (a, u, k) = key;
+        let tgt = self.space(a, u);
+        let mut by_power: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
+        let end = if k < 0 { 0 } else { tgt.level_end(k as usize) };
+        for p in 0..end as u32 {
+            let g = cell(self.q, &tgt, a, p, k);
+            let base = self.base(g.0, g.1);
+            self.transported += 1;
+            for (g2, f) in self.lift.transport(self.source, &base, g) {
+                if f == 0 {
+                    continue;
+                }
+                let src = self.space(g2.0, u - f as i32);
+                assert_eq!(
+                    g2.0,
+                    a - 2 * f as i32 - 1,
+                    "delta_{f} of {g:?} reached {g2:?}"
+                );
+                let sp = position(self.q, &src, &g2);
+                by_power
+                    .entry(f)
+                    .or_default()
+                    .entry(sp)
+                    .or_default()
+                    .push(p);
+            }
+        }
+        for (f, mut t) in by_power {
+            for v in t.values_mut() {
+                cancel_pairs(v);
+            }
+            t.retain(|_, v| !v.is_empty());
+            self.transposed.insert((key, f), Arc::new(t));
+        }
+        self.transposed
+            .entry((key, e))
+            .or_insert_with(|| Arc::new(FxHashMap::default()));
+        Arc::clone(&self.transposed[&(key, e)])
+    }
+
+    /// $\delta_0$ of a cochain of `key`, into filtration `a + 1`.
+    fn delta0(&self, key: Key, v: &[u32]) -> Vec<u32> {
+        let (a, u, _) = key;
+        let (src, tgt) = (self.space(a, u), self.space(a + 1, u));
+        let mut out = Vec::new();
+        for &p in v {
+            pullback_column(self.q, self.bb, &self.cx, &src, &tgt, p, 0, &mut out);
+        }
+        cancel_pairs(&mut out);
+        out
+    }
+
+    /// Reduces `v` by `red`: what is left, and the columns used.
+    fn reduce(&mut self, red: &Reduced, v: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+        let rows = red.echelon.rows();
+        let ws = self
+            .ws
+            .entry(rows)
+            .or_insert_with(|| SparseWorkspace::new(rows));
+        let mut used = Vec::new();
+        let rest = red.echelon.reduce(ws, v, Some(&mut used));
+        (rest, used)
+    }
+
+    /// The contraction at `key` of a cochain `w` there: its class, as towers alive at the
+    /// level, and $h w$, a cochain of filtration `a - 1`.
+    fn split(&mut self, key: Key, w: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+        let (a, u, k) = key;
+        let level = k as u16;
+        // The part of w in the complement of the cocycles: z with delta_0 z = delta_0 w, from
+        // the coboundaries out of key.
+        let dw = self.delta0(key, &w);
+        let mut w = w;
+        if !dw.is_empty() {
+            let out = self
+                .ext
+                .reduced(a + 1, u)
+                .unwrap_or_else(|| panic!("no reduction at {:?}", (a + 1, u)));
+            assert!(out.has_combos());
+            let (rest, used) = self.reduce(out, dw);
+            assert!(rest.is_empty(), "delta_0 w is no coboundary at {key:?}");
+            for c in used {
+                let (_, death) = out.levels(c as usize);
+                assert!(death <= level, "the complement leaves level {level}");
+                w = xor(&w, out.combo(c as usize));
+            }
+        }
+        if w.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let red = self
+            .ext
+            .reduced(a, u)
+            .unwrap_or_else(|| panic!("no reduction at {:?}", (a, u)));
+        assert!(red.has_combos());
+        let (rest, used) = self.reduce(red, w);
+        assert!(rest.is_empty(), "not a cocycle at {key:?}");
+        let (mut class, mut y) = (Vec::new(), Vec::new());
+        for c in used {
+            let (_, death) = red.levels(c as usize);
+            if death > level {
+                class.push(
+                    red.tower_of(c as usize)
+                        .expect("an alive column is a tower"),
+                );
+            } else {
+                y = xor(&y, red.combo(c as usize));
+            }
+        }
+        class.sort_unstable();
+        (class, y)
+    }
+
+    /// The transferred differential on the class of tower `i` of `(a, u)` at level `k`: for
+    /// each power $e$, the towers of $(a + 2e + 1, u + e)$ at level $k - 2e$ it reaches.
+    fn transfer(&mut self, a: i32, u: i32, i: usize, k: i32) -> Vec<(u32, Vec<u32>)> {
+        let red = self.ext.reduced(a, u).unwrap();
+        let mut us: Vec<Vec<u32>> = vec![red.generator(i).to_vec()];
+        let mut out = Vec::new();
+        for e in 1u32.. {
+            let tk = k - 2 * e as i32;
+            if tk < 0 {
+                break;
+            }
+            let key = (a + 2 * e as i32 + 1, u + e as i32, tk);
+            if self.ext.reduced(key.0, key.1).is_none() {
+                break;
+            }
+            let mut w: Vec<u32> = Vec::new();
+            for f in 1..=e {
+                let from = &us[(e - f) as usize];
+                if from.is_empty() {
+                    continue;
+                }
+                let t = self.transposed(key, f);
+                for p in from {
+                    if let Some(v) = t.get(p) {
+                        w.extend_from_slice(v);
+                    }
+                }
+            }
+            cancel_pairs(&mut w);
+            let (class, y) = self.split(key, w);
+            if !class.is_empty() {
+                out.push((e, class));
+            }
+            us.push(y);
+        }
+        out
+    }
+}
+
+/// Usage: `motivic_hpl <save copy> <max stem> <max power> <out dir>`. Writes
+/// `<out dir>/generators.csv` as `n,s,w,order` for stems up to `max stem` and filtrations up to
+/// `max stem + 1`, `order` empty for $\tau$-free.
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let dir = std::path::PathBuf::from(&args[1]);
+    let max_n: i32 = args[2].parse()?;
+    let max_pow: u32 = args[3].parse()?;
+    let out = std::path::PathBuf::from(&args[4]);
+    std::fs::create_dir_all(&out)?;
+    let begin = Instant::now();
+    let n_e1 = max_n + 1;
+    let max_s = max_n + 2;
+
+    // E_1 with the source combination of every column.
+    set_keep_combos(true);
+    let store = ZarrSaveStore::create(&dir)?;
+    let algebra = std::sync::Arc::new(MilnorAlgebra::new(fp::prime::TWO, false));
+    let ops = OpTable::new(std::sync::Arc::clone(&algebra));
+    let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
+    let bb = StreamedBackbone::read(&store, &algebra, &ops, max_a, &max_t)?;
+    let q_degree = n_e1 / 2 + 2;
+    let mut q = QAlgebra::new(q_degree, q_degree as u32);
+    q.set_memo_limit(1 << 31);
+    let tables = OpTables::new(
+        &q,
+        Some(&needed_operations(
+            bb.operations(ScaledExt::reach(n_e1)),
+            &SHIFTS,
+        )),
+        q_degree,
+    );
+    q.clear_memo();
+    let ext = ScaledExt::new(&q, &bb, &tables, Complex::sphere(), n_e1);
+    eprintln!("E_1: {} towers, {:.1?}", ext.num_towers(), begin.elapsed());
+
+    let box_n = n_e1 + 3;
+    let max_h = n_e1 + 2;
+    let top_t = box_n + max_h + 1;
+    let sbb = SavedBackbone::read(&dir, max_h + 1, |a| top_t.min((box_n + a) / 2 + 2))?;
+    let lift = KoszulLift::new_box(&sbb, max_h, top_t, box_n, Build::Bare);
+    let source = D1Source::new(&sbb, max_h, top_t);
+    let d1 = |g: Gen| -> D1Terms {
+        let mut v = Vec::new();
+        source.terms(g, false, &mut |r, g2| v.push((r, g2)));
+        v.into()
+    };
+    let mut hpl = Hpl {
+        q: &q,
+        bb: &bb,
+        cx: Complex::sphere(),
+        ext: &ext,
+        lift: &lift,
+        source: &source,
+        orders: Orders::new(&lift, &d1, max_pow),
+        bases: FxHashMap::default(),
+        transposed: FxHashMap::default(),
+        ws: FxHashMap::default(),
+        transported: 0,
+    };
+    eprintln!("lift setup: {:.1?}", begin.elapsed());
+
+    // The elements of E_1: each tower at each level it lives at, with filtration at most max_s.
+    let mut id: FxHashMap<(i32, i32, u32, i32), u32> = FxHashMap::default();
+    let (mut weight, mut hdeg, mut deg) = (Vec::new(), Vec::new(), Vec::new());
+    let mut elems: Vec<(i32, i32, u32, i32)> = Vec::new();
+    for &(a, u) in ext.keys() {
+        let red = ext.reduced(a, u).unwrap();
+        for i in 0..red.towers.len() {
+            let (b, len) = red.tower(i);
+            let end = if len == NEVER {
+                i32::MAX
+            } else {
+                b as i32 + len as i32
+            };
+            for k in b as i32..end.min(max_s - a + 1) {
+                id.insert((a, u, i as u32, k), elems.len() as u32);
+                elems.push((a, u, i as u32, k));
+                weight.push(u);
+                hdeg.push(a + k);
+                deg.push(2 * u + k);
+            }
+        }
+    }
+    eprintln!("E_1 elements: {}", elems.len());
+    let mut delta: Vec<(u32, u32, u32)> = Vec::new();
+    let mut by_power: std::collections::BTreeMap<u32, usize> = Default::default();
+    let mut last = Instant::now();
+    for (x, &(a, u, i, k)) in elems.iter().enumerate() {
+        if 2 * u - a < 1 {
+            continue;
+        }
+        for (e, class) in hpl.transfer(a, u, i as usize, k) {
+            let ta = a + 2 * e as i32 + 1;
+            let tu = u + e as i32;
+            let tk = k - 2 * e as i32;
+            for t in class {
+                if let Some(&y) = id.get(&(ta, tu, t, tk)) {
+                    delta.push((y, x as u32, e));
+                    *by_power.entry(e).or_default() += 1;
+                }
+            }
+        }
+        if last.elapsed().as_secs() >= 60 {
+            last = Instant::now();
+            eprintln!(
+                "  {x} of {} elements, {:.1?}, {} cells transported",
+                elems.len(),
+                begin.elapsed(),
+                hpl.transported
+            );
+        }
+    }
+    eprintln!(
+        "transferred differential: {:?} entries by power, {} cells transported, {:.1?}",
+        by_power,
+        hpl.transported,
+        begin.elapsed()
+    );
+    let tau_ext = TauExt::from_complex(weight, hdeg, deg, delta, max_s);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("generators.csv"))?);
+    writeln!(f, "n,s,w,order")?;
+    let mut orders: std::collections::BTreeMap<Option<u32>, usize> = Default::default();
+    for c in &tau_ext.classes {
+        if c.n() > max_n || c.h > max_n + 1 || c.n() < 0 {
+            continue;
+        }
+        *orders.entry(c.order).or_default() += 1;
+        match c.order {
+            None => writeln!(f, "{},{},{},", c.n(), c.h, c.w)?,
+            Some(o) => writeln!(f, "{},{},{},{o}", c.n(), c.h, c.w)?,
+        }
+    }
+    eprintln!(
+        "generators by order (None = tau-free): {orders:?}; total {:.1?}",
+        begin.elapsed()
+    );
+    Ok(())
+}
