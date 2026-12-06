@@ -355,10 +355,19 @@ fn main() -> anyhow::Result<()> {
     let ranks: Option<FxHashMap<(i32, i32), usize>> = match std::env::var("RANKS") {
         Ok(path) => {
             let mut ranks = FxHashMap::default();
-            for l in std::fs::read_to_string(path)?.lines().skip(1) {
+            for l in std::fs::read_to_string(&path)?.lines().skip(1) {
                 let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
                 ranks.insert((v[0], v[1]), v[2] as usize);
             }
+            // rank.csv lists every nonzero rank in its range; beyond it a rank is unknown.
+            let max_s = ranks.keys().map(|&(_, s)| s).max().unwrap_or(0);
+            let max_stem = ranks.keys().map(|&(n, _)| n).max().unwrap_or(0);
+            anyhow::ensure!(
+                max_n + 1 <= max_s && max_n <= max_stem,
+                "{path} covers stems to {max_stem} and filtrations to {max_s}, short of \
+                 ({max_n}, {})",
+                max_n + 1
+            );
             Some(ranks)
         }
         Err(_) => None,
@@ -499,8 +508,17 @@ fn main() -> anyhow::Result<()> {
                     let key = (a + 2 * e as i32 + 1, u + e as i32);
                     let tk = k - 2 * e as i32;
                     for t in class {
-                        if let Some(&y) = id.get(&(key.0, key.1, t, tk)) {
-                            col.push((y, e));
+                        match id.get(&(key.0, key.1, t, tk)) {
+                            Some(&y) => col.push((y, e)),
+                            // Only targets above the filtrations kept are left out: within
+                            // them a missing element would make a term of D read as zero.
+                            None => assert!(
+                                key.0 + tk > max_s,
+                                "delta_{e} of {:?} reached ({}, {}, {t}, {tk}), not an element",
+                                elems[x],
+                                key.0,
+                                key.1
+                            ),
                         }
                     }
                 }
@@ -748,24 +766,41 @@ fn report(
         max_s,
         cap,
     );
-    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("generators.csv"))?);
-    writeln!(f, "n,s,w,order")?;
-    let mut orders: std::collections::BTreeMap<Option<u32>, usize> = Default::default();
+    // Every power D can have at t: d_{2e+1} lowers the level k = t - 2w, at least 0, by 2e.
+    let mut top: FxHashMap<i32, u32> = FxHashMap::default();
+    for x in 0..weight.len() {
+        let k = deg[x] - 2 * weight[x];
+        let c = top.entry(deg[x]).or_default();
+        *c = (*c).max(k.max(0) as u32 / 2);
+    }
+    // A class reduced as a cocycle hit by nothing is free only if the differentials out of its
+    // (h, t) and into it are known to every power t can have; else its order is above the power
+    // computed, if it is a class at all.
+    let undetermined = |h: i32, t: i32| -> Option<u32> {
+        let p = cap(h - 1, t).min(cap(h, t));
+        (p < top.get(&t).copied().unwrap_or(0)).then_some(p)
+    };
+    let mut orders: std::collections::BTreeMap<String, usize> = Default::default();
     let mut free: FxHashMap<(i32, i32), usize> = FxHashMap::default();
+    let mut rows = Vec::new();
     for c in &tau_ext.classes {
         if c.n() > max_n || c.h > max_n + 1 || c.n() < 0 {
             continue;
         }
-        *orders.entry(c.order).or_default() += 1;
-        match c.order {
+        let order = match c.order {
+            Some(o) => o.to_string(),
             None => {
                 *free.entry((c.n(), c.h)).or_default() += 1;
-                writeln!(f, "{},{},{},", c.n(), c.h, c.w)?
+                match undetermined(c.h, c.t) {
+                    Some(p) => format!(">{p}"),
+                    None => "free".to_string(),
+                }
             }
-            Some(o) => writeln!(f, "{},{},{},{o}", c.n(), c.h, c.w)?,
-        }
+        };
+        *orders.entry(order.clone()).or_default() += 1;
+        rows.push((c.n(), c.h, c.w, order));
     }
-    eprintln!("generators by order (None = free or above the power computed): {orders:?}");
+    eprintln!("generators by order: {orders:?}");
     let (mut bad, mut short) = (Vec::new(), Vec::new());
     if let Some(ranks) = ranks {
         for n in 0..=max_n {
@@ -784,6 +819,20 @@ fn report(
             bad.len(),
             &bad[..bad.len().min(20)]
         );
+    }
+    // `count`: whether the classes free or of order above the power computed in (n, s) are as
+    // many as classical Ext there, which makes each of them free.
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("generators.csv"))?);
+    writeln!(f, "n,s,w,order,count")?;
+    for (n, h, w, order) in rows {
+        let matches = ranks.is_some_and(|r| {
+            free.get(&(n, h)).copied().unwrap_or(0) == r.get(&(n, h)).copied().unwrap_or(0)
+        });
+        writeln!(
+            f,
+            "{n},{h},{w},{order},{}",
+            if matches { "matches" } else { "" }
+        )?;
     }
     Ok((bad, short))
 }

@@ -166,6 +166,9 @@ fn check_products(
     dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     let towers = read_towers(&dir.join("Ctau_towers.csv"))?;
+    // The stems the files were computed through: beyond them a product is unknown, not zero
+    // (Ctau_h.csv lists only nonzero products, and none whose target is out of range).
+    let file_max_n = towers.keys().map(|&(a, u)| 2 * u - a).max().unwrap_or(0);
     // The (a, u) of each tower, and h_j of each.
     let mut key_of: FxHashMap<u32, (i32, i32)> = FxHashMap::default();
     for (&k, v) in &towers {
@@ -209,6 +212,9 @@ fn check_products(
         } else {
             (a + 1, w + (1 << (j - 1)), k)
         };
+        if 2 * tu - ta > file_max_n || 2 * w - a > file_max_n {
+            return None;
+        }
         let tgt = alive(&towers, ta, tu, tk);
         if tgt.len() != tdim {
             return None;
@@ -518,9 +524,17 @@ fn main() -> anyhow::Result<()> {
         check_products(&sseq, &dims, max_h, &cap, std::path::Path::new(&dir))?;
     }
 
-    // A class of degree b is hit by d_r when the zeros of b grow from page r to page r + 1;
-    // what is left on the last page is free, or of order above the power computed.
-    let mut counts: std::collections::BTreeMap<(i32, i32, i32, u32), usize> = Default::default();
+    // A class of degree b is hit by d_r when the zeros of b grow from page r to page r + 1.
+    // What is left on the last page is free only if the differentials out of b and into it are
+    // known to every power its t can have (d_{2e+1} lowers the level t - 2w, at least 0, by 2e);
+    // else the pages past the power computed are unknown, and it is written >P.
+    let mut top: FxHashMap<i32, u32> = FxHashMap::default();
+    for x in 0..n {
+        let k = c.deg[x] - 2 * c.weight[x];
+        let e = top.entry(c.deg[x]).or_default();
+        *e = (*e).max(k.max(0) as u32 / 2);
+    }
+    let mut counts: std::collections::BTreeMap<(i32, i32, i32, String), usize> = Default::default();
     let mut inconsistent = 0;
     for b in sseq.iter_degrees().collect::<Vec<_>>() {
         let [h, t, w] = b.coords();
@@ -532,22 +546,26 @@ fn main() -> anyhow::Result<()> {
         for r in pages.range().skip(1) {
             let hit = pages[r].zeros().dimension() - pages[r - 1].zeros().dimension();
             if hit > 0 {
-                *counts.entry((t - h, h, w, (r - 1) as u32)).or_default() += hit;
+                *counts
+                    .entry((t - h, h, w, (r - 1).to_string()))
+                    .or_default() += hit;
             }
         }
-        let free = pages.last().unwrap().dimension();
-        if free > 0 {
-            *counts.entry((t - h, h, w, 0)).or_default() += free;
+        let left = pages.last().unwrap().dimension();
+        if left > 0 {
+            let p = c.cap(first, h - 1, t).min(c.cap(first, h, t));
+            let order = if p < top.get(&t).copied().unwrap_or(0) {
+                format!(">{p}")
+            } else {
+                "free".to_string()
+            };
+            *counts.entry((t - h, h, w, order)).or_default() += left;
         }
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(&args[4])?);
     writeln!(f, "n,s,w,order,count")?;
     for ((n, s, w, o), k) in &counts {
-        if *o == 0 {
-            writeln!(f, "{n},{s},{w},,{k}")?;
-        } else {
-            writeln!(f, "{n},{s},{w},{o},{k}")?;
-        }
+        writeln!(f, "{n},{s},{w},{o},{k}")?;
     }
     eprintln!(
         "{} degrees, {inconsistent} inconsistent, {:.1?}",
