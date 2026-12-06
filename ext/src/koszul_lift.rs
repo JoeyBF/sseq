@@ -1630,14 +1630,15 @@ impl Pruned<'_> {
         if let Some(v) = self.tau_part.get(&(r1, r2)) {
             return Arc::clone(v);
         }
-        let (o1, i1) = self.p_index(r1);
-        let (o2, i2) = self.p_index(r2);
-        // The engine orders its factors oppositely to the Milnor algebra.
-        let v: Arc<[usize]> = self
-            .engine
-            .product_indexed(o2, i2, o1, i1)
-            .into_iter()
-            .filter(|&idx| self.engine.tau_exponent(o2, i2, o1, i1, idx) == 1)
+        let t = self.p_index(r1).0 + self.p_index(r2).0;
+        let ppart = |r: PackedXi| {
+            let v: Vec<_> = unpack(r).into_iter().map(|x| x as _).collect();
+            algebra::milnor_algebra::PPart::from_slice(&v)
+        };
+        let engine = self.engine;
+        let v: Arc<[usize]> = algebra::motivic::milnor::tau1_part(ppart(r1), ppart(r2))
+            .iter()
+            .map(|z| engine.index_of(t, z).expect("a product lands in the basis"))
             .collect();
         self.tau_part.insert((r1, r2), Arc::clone(&v));
         v

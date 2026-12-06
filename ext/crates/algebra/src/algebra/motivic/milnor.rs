@@ -1154,6 +1154,59 @@ pub fn multiply_closed_mod_tau(a: Dual<Monomial>, b: Dual<Monomial>) -> Steenrod
     multiply_closed_inner(a, b, true)
 }
 
+/// The $\tau^1$ part of $P(R) P(S)$ in $A_\mathbb{C}$, from the classical Milnor product.
+///
+/// Inverting $\tau$ identifies $A_\mathbb{C}$ with the classical Steenrod algebra, sending
+/// $\xi_i \mapsto \xi_i^2$ and $\tau_i \mapsto \xi_{i+1}$, so $Q(E) P(T)$ corresponds to
+/// $\mathrm{Sq}(2T + E)$ and carries $\tau^{|E|/2}$. The $\tau^1$ part of $P(R) P(S)$ is thus
+/// the classical $\mathrm{Sq}(2R) \mathrm{Sq}(2S)$ restricted to exponents with exactly two odd
+/// entries, which avoids the general motivic product. The classical factors come in the opposite
+/// order, as in the closed form: `multiply_closed(a, b)` matches `tau1_part(b, a)`.
+pub fn tau1_part(r: PPart, s: PPart) -> Vec<Dual<Monomial>> {
+    use fp::prime::TWO;
+
+    use crate::algebra::milnor_algebra::{PPartAllocation, PPartMultiplier};
+
+    let double = |p: PPart| -> PPart {
+        let v: Vec<u32> = p.iter().map(|x| 2 * x).collect();
+        PPart::from_slice(&v)
+    };
+    let mut m = PPartMultiplier::<false>::new_from_allocation(
+        TWO,
+        double(r),
+        double(s),
+        PPartAllocation::with_capacity(PPart::MAX_LEN),
+        0,
+        i32::MAX,
+    );
+    // One term per Milnor matrix, so an exponent can recur and cancel mod 2.
+    let mut odd: Vec<PPart> = Vec::new();
+    while let Some(c) = m.next() {
+        if c % 2 == 1 {
+            odd.push(m.ans.p_part);
+        }
+    }
+    odd.sort_unstable_by_key(|p| p.bits());
+    let mut out = Vec::new();
+    let mut half = [0u32; PPart::MAX_LEN];
+    for run in odd.chunk_by(|a, b| a == b) {
+        if run.len() % 2 == 0 {
+            continue;
+        }
+        let mut q_part = 0u32;
+        let mut len = 0;
+        for (i, x) in run[0].iter().enumerate() {
+            q_part |= (x & 1) << i;
+            half[i] = x / 2;
+            len = i + 1;
+        }
+        if q_part.count_ones() == 2 {
+            out.push(Dual(Monomial::new(q_part, PPart::from_slice(&half[..len]))));
+        }
+    }
+    out
+}
+
 /// `row_slack[j][i]`: the most columns `j..l` can still add to row `i`. Read only by the
 /// mod-τ prune in [`Closed::enum_x`], so it is built only for that walk.
 fn row_slack_table(l: usize, r1v: &[u32], r2v: &[u32]) -> Vec<[u32; NB]> {
@@ -2078,6 +2131,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_tau1_part_matches_closed_form() {
+        // Every ordered pair of pure-P basis elements, against the τ¹ terms of the closed form.
+        let basis: Vec<(i32, Dual<Monomial>)> = (0..=40)
+            .flat_map(|t| enum_basis(t).into_iter().map(move |m| (t, m)))
+            .filter(|(_, m)| m.0.q_part == 0)
+            .collect();
+        let mut checked = 0;
+        for (ta, a) in &basis {
+            for (tb, b) in &basis {
+                if ta + tb > 60 {
+                    continue;
+                }
+                let mut want: Vec<_> = multiply_closed(*a, *b)
+                    .into_iter()
+                    .filter(|z| tau_exponent(*a, *b, *z) == 1)
+                    .collect();
+                want.sort();
+                let mut got = tau1_part(b.0.p_part, a.0.p_part);
+                got.sort();
+                assert_eq!(got, want, "tau1_part({a:?}, {b:?})");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000);
     }
 
     #[test]
