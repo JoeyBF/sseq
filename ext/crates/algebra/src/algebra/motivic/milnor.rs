@@ -1163,18 +1163,42 @@ pub fn multiply_closed_mod_tau(a: Dual<Monomial>, b: Dual<Monomial>) -> Steenrod
 /// entries, which avoids the general motivic product. The classical factors come in the opposite
 /// order, as in the closed form: `multiply_closed(a, b)` matches `tau1_part(b, a)`.
 pub fn tau1_part(r: PPart, s: PPart) -> Vec<Dual<Monomial>> {
+    product_via_classical(Monomial::new(0, r), Monomial::new(0, s))
+        .into_iter()
+        .filter(|&(_, k)| k == 1)
+        .map(|(z, _)| z)
+        .collect()
+}
+
+/// The product $a b$ in $A_\mathbb{C}$ as $\sum \tau^k z$, from the classical Milnor product.
+///
+/// $Q(E) P(T)$ corresponds to $\mathrm{Sq}(2T + E)$ after inverting $\tau$, an isomorphism of
+/// algebras, and its weight is half its degree less $|E| / 2$; so each odd term $\mathrm{Sq}(V)$
+/// of the classical product of the images gives $z$ with $E$ the odd entries of $V$, and $k$
+/// is $(|E_z| - |E_a| - |E_b|) / 2$. The classical factors come in the opposite order, as in
+/// the closed form: this is `multiply_closed(b, a)`.
+pub fn product_via_classical(a: Monomial, b: Monomial) -> Vec<(Dual<Monomial>, u32)> {
     use fp::prime::TWO;
 
     use crate::algebra::milnor_algebra::{PPartAllocation, PPartMultiplier};
 
-    let double = |p: PPart| -> PPart {
-        let v: Vec<u32> = p.iter().map(|x| 2 * x).collect();
+    let image = |m: Monomial| -> PPart {
+        let len = m.p_part.len().max(32 - m.q_part.leading_zeros() as usize);
+        let v: Vec<u32> = (0..len)
+            .map(|i| {
+                2 * if i < m.p_part.len() {
+                    m.p_part.get(i)
+                } else {
+                    0
+                } + (m.q_part >> i & 1)
+            })
+            .collect();
         PPart::from_slice(&v)
     };
     let mut m = PPartMultiplier::<false>::new_from_allocation(
         TWO,
-        double(r),
-        double(s),
+        image(a),
+        image(b),
         PPartAllocation::with_capacity(PPart::MAX_LEN),
         0,
         i32::MAX,
@@ -1187,6 +1211,7 @@ pub fn tau1_part(r: PPart, s: PPart) -> Vec<Dual<Monomial>> {
         }
     }
     odd.sort_unstable_by_key(|p| p.bits());
+    let base = a.q_part.count_ones() + b.q_part.count_ones();
     let mut out = Vec::new();
     let mut half = [0u32; PPart::MAX_LEN];
     for run in odd.chunk_by(|a, b| a == b) {
@@ -1200,9 +1225,11 @@ pub fn tau1_part(r: PPart, s: PPart) -> Vec<Dual<Monomial>> {
             half[i] = x / 2;
             len = i + 1;
         }
-        if q_part.count_ones() == 2 {
-            out.push(Dual(Monomial::new(q_part, PPart::from_slice(&half[..len]))));
-        }
+        let k = (q_part.count_ones() - base) / 2;
+        out.push((
+            Dual(Monomial::new(q_part, PPart::from_slice(&half[..len]))),
+            k,
+        ));
     }
     out
 }
@@ -2131,6 +2158,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_product_via_classical_matches_closed_form() {
+        // Every ordered pair of basis elements, Q parts included, with the powers of τ.
+        let basis: Vec<(i32, Dual<Monomial>)> = (0..=30)
+            .flat_map(|t| enum_basis(t).into_iter().map(move |m| (t, m)))
+            .collect();
+        let mut checked = 0;
+        for (ta, a) in &basis {
+            for (tb, b) in &basis {
+                if ta + tb > 45 {
+                    continue;
+                }
+                let mut want: Vec<_> = multiply_closed(*a, *b)
+                    .into_iter()
+                    .map(|z| (z, tau_exponent(*a, *b, z)))
+                    .collect();
+                want.sort();
+                let mut got = product_via_classical(b.0, a.0);
+                got.sort();
+                assert_eq!(got, want, "product_via_classical({b:?}, {a:?})");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000);
     }
 
     #[test]

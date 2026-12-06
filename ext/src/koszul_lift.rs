@@ -685,6 +685,104 @@ impl KoszulLift {
     /// [`Self::all_orders`], holding each $D_m$ only in coefficient degrees at most `cap` and
     /// forming the arguments of the contraction only in degrees at most `cap + margin`.
     pub fn all_orders_capped(&self, cap: i32, margin: i32) -> FxHashMap<Gen, Vec<(Gen, u32)>> {
+        self.all_orders_parts(cap, margin).0
+    }
+
+    /// [`Self::all_orders`] and, against it, the same differential predicted from $D(x \otimes 1)$
+    /// alone: each term $\tau^e c\, (x' \otimes \gamma_L)$ of it with $c = P(R)$ gives
+    /// $\tau^e x' \otimes \gamma_L \gamma_{K'}$ in $\delta(x \otimes \gamma_K)$ for each
+    /// $\gamma_{K'}$ in $\chi(P(R)) \gamma_K$. Also returns, by power of $\tau$, how many terms of
+    /// the $D(x \otimes 1)$ have a $Q$ in their coefficient, which the prediction drops.
+    pub fn all_orders_transported<B: Backbone>(
+        &self,
+        source: &D1Source<B>,
+    ) -> (
+        FxHashMap<Gen, Vec<(Gen, u32)>>,
+        FxHashMap<Gen, Vec<(Gen, u32)>>,
+        BTreeMap<u32, usize>,
+    ) {
+        let (exact, d) = self.all_orders_parts(i32::MAX / 4, 0);
+        // D(x (x) 1) on the cells with K = 0, summed over m.
+        let mut base: FxHashMap<Gen, TElem> = FxHashMap::default();
+        for dm in &d {
+            for (g, e) in dm {
+                if g.2.iter().any(|&x| x > 0) {
+                    continue;
+                }
+                let b = base.entry(*g).or_default();
+                for (g2, c) in e {
+                    for (&pow, v) in c {
+                        add_tau(b, *g2, pow, v);
+                    }
+                }
+            }
+        }
+        let mut with_q: BTreeMap<u32, usize> = BTreeMap::new();
+        for (g, e) in &base {
+            for (g2, c) in e {
+                let deg = gen_degree(g) - gen_degree(g2);
+                for (&pow, v) in c {
+                    for (i, _) in v.iter_nonzero() {
+                        if self.algebra.basis_element_from_index(deg, i).q_part != 0 {
+                            *with_q.entry(pow).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let empty = TElem::default();
+        let predicted = exact
+            .keys()
+            .chain(self.d1.keys())
+            .copied()
+            .collect::<rustc_hash::FxHashSet<Gen>>()
+            .into_iter()
+            .map(|g| {
+                let b = base.get(&(g.0, g.1, Default::default())).unwrap_or(&empty);
+                let t = gen_degree(&(g.0, g.1, Default::default()));
+                let mut c: FxHashMap<(Gen, u32), u8> = FxHashMap::default();
+                for (g2, coef) in b {
+                    let deg = t - gen_degree(g2);
+                    for (&pow, v) in coef {
+                        for (i, _) in v.iter_nonzero() {
+                            let e = self.algebra.basis_element_from_index(deg, i);
+                            if e.q_part != 0 {
+                                continue;
+                            }
+                            let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
+                            for k2 in source.act(pack(&p), g.2) {
+                                let mut k = g2.2;
+                                let mut odd = true;
+                                for j in 0..k.len() {
+                                    odd &= k[j] & k2[j] == 0;
+                                    k[j] += k2[j];
+                                }
+                                if odd {
+                                    *c.entry(((g2.0, g2.1, k), pow)).or_default() ^= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut v: Vec<(Gen, u32)> = c
+                    .into_iter()
+                    .filter(|&(_, x)| x == 1)
+                    .map(|(k, _)| k)
+                    .collect();
+                v.sort_unstable();
+                (g, v)
+            })
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+        (exact, predicted, with_q)
+    }
+
+    /// The constant terms of [`Self::all_orders_capped`] and every $D_m$ it built, $m \ge 1$.
+    fn all_orders_parts(
+        &self,
+        cap: i32,
+        margin: i32,
+    ) -> (FxHashMap<Gen, Vec<(Gen, u32)>>, Vec<FxHashMap<Gen, TElem>>) {
         let arg_cap = cap + margin;
         let max_t = *self.gens[0].keys().max().unwrap();
         let engine = MotivicMilnorAlgebra::new();
@@ -885,7 +983,7 @@ impl KoszulLift {
                 }
             }
         }
-        delta
+        (delta, d)
     }
 
     /// $\mathrm{Ext}$ of the cochain complex with differential $\delta$ at $\tau = 1$, by
