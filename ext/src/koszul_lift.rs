@@ -777,6 +777,64 @@ impl KoszulLift {
         (exact, predicted, with_q)
     }
 
+    /// Compares [`Orders`] with [`Self::all_orders`] on the cells with $K = 0$ and stem at most
+    /// `max_n`, modulo $\tau^{\mathtt{max\_pow} + 1}$: the number of cells compared, how many
+    /// differ, and how many cells and memo entries [`Orders`] used.
+    pub fn check_orders(
+        &self,
+        d1: &(dyn Fn(Gen) -> D1Terms + Sync),
+        max_n: i32,
+        max_pow: u32,
+    ) -> (usize, usize, usize, usize) {
+        let (_, d) = self.all_orders_parts(i32::MAX / 4, 0);
+        let mut orders = Orders::new(self, d1, max_pow);
+        let (mut cells, mut differ) = (0, 0);
+        let mut keys: Vec<Gen> = d[1]
+            .keys()
+            .filter(|g| g.2.iter().all(|&x| x == 0))
+            .filter(|g| gen_degree(g) - g.0 <= max_n)
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        for g in keys {
+            let mut want = TElem::default();
+            for dm in &d {
+                for (g2, c) in dm.get(&g).into_iter().flatten() {
+                    for (&pow, w) in c {
+                        if pow <= max_pow {
+                            add_tau(&mut want, *g2, pow, w);
+                        }
+                    }
+                }
+            }
+            want.retain(|_, c| {
+                c.retain(|_, v| !v.is_zero());
+                !c.is_empty()
+            });
+            let got = orders.total(g);
+            cells += 1;
+            if got != want {
+                differ += 1;
+                if differ <= 5 {
+                    let only = |a: &TElem, b: &TElem| {
+                        a.iter()
+                            .flat_map(|(g2, c)| c.iter().map(move |(p, v)| (*g2, *p, v)))
+                            .filter(|(g2, p, v)| b.get(g2).and_then(|c| c.get(p)) != Some(*v))
+                            .map(|(g2, p, _)| (g2, p))
+                            .take(4)
+                            .collect::<Vec<_>>()
+                    };
+                    eprintln!(
+                        "  {g:?}: exact only {:?}; on demand only {:?}",
+                        only(&want, &got),
+                        only(&got, &want)
+                    );
+                }
+            }
+        }
+        (cells, differ, orders.touched.len(), orders.memo_len())
+    }
+
     /// The constant terms of [`Self::all_orders_capped`] and every $D_m$ it built, $m \ge 1$.
     fn all_orders_parts(
         &self,
@@ -944,6 +1002,25 @@ impl KoszulLift {
             }
         }
 
+        if std::env::var("KOSZUL_POWERS").is_ok() {
+            // Nonzero entries of each D_m by power of tau, on all cells and on those with K = 0.
+            for (m, dm) in d.iter().enumerate() {
+                let mut all: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut base: BTreeMap<u32, usize> = BTreeMap::new();
+                for (g, e) in dm {
+                    for c in e.values() {
+                        for (&pow, v) in c {
+                            let n = v.iter_nonzero().count();
+                            *all.entry(pow).or_default() += n;
+                            if g.2.iter().all(|&x| x == 0) {
+                                *base.entry(pow).or_default() += n;
+                            }
+                        }
+                    }
+                }
+                eprintln!("D_{m} by power of tau: all {all:?}; K = 0 {base:?}");
+            }
+        }
         if std::env::var("KOSZUL_STATS").is_ok() {
             for (m, dm) in d.iter().enumerate() {
                 let (mut gens, mut terms, mut nz, mut bits) = (0usize, 0usize, 0usize, 0usize);
@@ -1890,6 +1967,208 @@ impl Pruned<'_> {
         d3.retain(|g2, _| self.in_r3(g2));
         self.d3.insert(g, d3.clone());
         d3
+    }
+}
+
+/// The lifted differential to every order up to a power of $\tau$, computed only where it is
+/// asked for: $D_m(g) = h\big(\sum_{i = 1}^{m - 1} D_i D_{m - i}(g) + \sum_j Q_j D_m(g_j)\big)$
+/// for $m \ge 2$, with $g_j$ the cells below $g$, every product taken exactly in
+/// $A_\mathbb{C}$ by [`algebra::motivic::milnor::product_via_classical`] and every term above
+/// $\tau^{\mathtt{max\_pow}}$ dropped.
+pub struct Orders<'a> {
+    lift: &'a KoszulLift,
+    d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
+    max_pow: u32,
+    memo: FxHashMap<(usize, Gen), Arc<TElem>>,
+    products: FxHashMap<(i32, usize, i32, usize), Arc<[(usize, u32)]>>,
+    /// The cells some $D_m$ was computed on.
+    pub touched: rustc_hash::FxHashSet<Gen>,
+}
+
+impl<'a> Orders<'a> {
+    /// The differential of `lift` modulo $\tau^{\mathtt{max\_pow} + 1}$, with $D_1$ read from
+    /// `d1`.
+    pub fn new(
+        lift: &'a KoszulLift,
+        d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
+        max_pow: u32,
+    ) -> Self {
+        Self {
+            lift,
+            d1,
+            max_pow,
+            memo: FxHashMap::default(),
+            products: FxHashMap::default(),
+            touched: Default::default(),
+        }
+    }
+
+    /// The Milnor basis element of $A/\tau$ with that degree and index, as a monomial.
+    fn monomial(&self, d: i32, i: usize) -> algebra::motivic::milnor::Monomial {
+        let e = self.lift.algebra.basis_element_from_index(d, i);
+        algebra::motivic::milnor::Monomial::new(e.q_part, e.p_part)
+    }
+
+    /// $a b$ in $A_\mathbb{C}$ for $a$, $b$ the basis elements `(d1, i1)`, `(d2, i2)`: the
+    /// indices of the terms in degree `d1 + d2` and their powers of $\tau$.
+    fn mul(&mut self, d1: i32, i1: usize, d2: i32, i2: usize) -> Arc<[(usize, u32)]> {
+        if let Some(v) = self.products.get(&(d1, i1, d2, i2)) {
+            return Arc::clone(v);
+        }
+        let (a, b) = (self.monomial(d1, i1), self.monomial(d2, i2));
+        let algebra = &self.lift.algebra;
+        let max_pow = self.max_pow;
+        let v: Arc<[(usize, u32)]> = algebra::motivic::milnor::product_via_classical(a, b)
+            .into_iter()
+            .filter(|&(_, k)| k <= max_pow)
+            .map(|(z, k)| {
+                let e = MilnorBasisElement {
+                    q_part: z.0.q_part,
+                    p_part: z.0.p_part,
+                    degree: d1 + d2,
+                };
+                (algebra.basis_element_to_index(&e), k)
+            })
+            .collect();
+        self.products.insert((d1, i1, d2, i2), Arc::clone(&v));
+        v
+    }
+
+    /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
+    /// the elements `e(g')` of total degree that of $g'$.
+    fn left(
+        &mut self,
+        c: &TElem,
+        t: i32,
+        mut e: impl FnMut(&mut Self, Gen) -> Arc<TElem>,
+    ) -> TElem {
+        let mut out = TElem::default();
+        for (g2, cv) in c {
+            let dc = t - gen_degree(g2);
+            let eg = e(self, *g2);
+            let t2 = gen_degree(g2);
+            for (g3, w) in eg.iter() {
+                let dw = t2 - gen_degree(g3);
+                let dim = self.lift.algebra.dimension(dc + dw);
+                for (&p1, v1) in cv {
+                    for (&p2, v2) in w {
+                        if p1 + p2 > self.max_pow {
+                            continue;
+                        }
+                        for (i1, _) in v1.iter_nonzero() {
+                            for (i2, _) in v2.iter_nonzero() {
+                                for &(idx, k) in self.mul(dc, i1, dw, i2).iter() {
+                                    let pow = p1 + p2 + k;
+                                    if pow > self.max_pow {
+                                        continue;
+                                    }
+                                    let mut u = FpVector::new(TWO, dim);
+                                    u.set_entry(idx, 1);
+                                    add_tau(&mut out, *g3, pow, &u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// $D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
+    pub fn d(&mut self, m: usize, g: Gen) -> Arc<TElem> {
+        if m == 0 || m > g.0 as usize || (m / 2) as u32 > self.max_pow {
+            return Arc::default();
+        }
+        if let Some(v) = self.memo.get(&(m, g)) {
+            return Arc::clone(v);
+        }
+        self.touched.insert(g);
+        let t = gen_degree(&g);
+        let out = if m == 1 {
+            let mut e = TElem::default();
+            for &(r1, g1) in (self.d1)(g).iter() {
+                let (pd, pi) = self.lift.p_index(r1);
+                let mut u = FpVector::new(TWO, self.lift.algebra.dimension(pd));
+                u.set_entry(pi, 1);
+                add_tau(&mut e, g1, 0, &u);
+            }
+            e
+        } else {
+            let mut arg = TElem::default();
+            for i in 1..m {
+                let inner = self.d(m - i, g);
+                let term = self.left(&inner, t, |s, g2| s.d(i, g2));
+                for (g3, c) in term {
+                    for (pow, w) in c {
+                        add_tau(&mut arg, g3, pow, &w);
+                    }
+                }
+            }
+            for (i, gi) in lower(&g) {
+                let mut q = MilnorBasisElement {
+                    q_part: 1 << i,
+                    p_part: PPart::from_slice(&[]),
+                    degree: 0,
+                };
+                self.lift.algebra.compute_degree(&mut q);
+                let qi = self.lift.algebra.basis_element_to_index(&q);
+                let mut u = FpVector::new(TWO, self.lift.algebra.dimension(q.degree));
+                u.set_entry(qi, 1);
+                // Q_j as the coefficient of a single cell of degree t - |Q_j|, then D_m of g_j.
+                let one: TElem = [(gi, [(0u32, u)].into_iter().collect())]
+                    .into_iter()
+                    .collect();
+                let term = self.left(&one, t, |s, g2| s.d(m, g2));
+                for (g3, c) in term {
+                    for (pow, w) in c {
+                        add_tau(&mut arg, g3, pow, &w);
+                    }
+                }
+            }
+            let mut out = TElem::default();
+            for (g2, c) in &arg {
+                for (&pow, w) in c {
+                    if w.is_zero() {
+                        continue;
+                    }
+                    let single: Elem = [(*g2, w.clone())].into_iter().collect();
+                    for (g3, v) in self.lift.contract(&single, t) {
+                        add_tau(&mut out, g3, pow, &v);
+                    }
+                }
+            }
+            out.retain(|_, c| {
+                c.retain(|_, v| !v.is_zero());
+                !c.is_empty()
+            });
+            out
+        };
+        let out = Arc::new(out);
+        self.memo.insert((m, g), Arc::clone(&out));
+        out
+    }
+
+    /// $D(g) = \sum_{m \ge 1} D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
+    pub fn total(&mut self, g: Gen) -> TElem {
+        let mut out = TElem::default();
+        for m in 1..=g.0 as usize {
+            for (g2, c) in self.d(m, g).iter() {
+                for (&pow, w) in c {
+                    add_tau(&mut out, *g2, pow, w);
+                }
+            }
+        }
+        out.retain(|_, c| {
+            c.retain(|_, v| !v.is_zero());
+            !c.is_empty()
+        });
+        out
+    }
+
+    /// How many entries of $D$ are memoised.
+    pub fn memo_len(&self) -> usize {
+        self.memo.len()
     }
 }
 

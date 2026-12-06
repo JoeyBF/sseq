@@ -42,6 +42,23 @@ fn main() -> anyhow::Result<()> {
     let lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Full);
     let source = D1Source::new(&bb, max_h, max_t);
     eprintln!("full box: {:.1?}", start.elapsed());
+    if let Ok(max_pow) = std::env::var("ORDERS") {
+        // D(x (x) 1) to every order on demand, against the full box.
+        let max_pow: u32 = max_pow.parse()?;
+        let d1 = |g: Gen| -> ext::koszul_lift::D1Terms {
+            let mut v = Vec::new();
+            source.terms(g, false, &mut |r, g2| v.push((r, g2)));
+            v.into()
+        };
+        let (cells, differ, touched, memo) = lift.check_orders(&d1, max_n, max_pow);
+        eprintln!(
+            "on demand mod tau^{}: {cells} cells with K = 0, {differ} differ; {touched} cells \
+             touched, {memo} D_m memoised; {:.1?}",
+            max_pow + 1,
+            start.elapsed()
+        );
+        return Ok(());
+    }
     let (exact, predicted, with_q) = lift.all_orders_transported(&source);
     eprintln!("all orders and transport: {:.1?}", start.elapsed());
     eprintln!("terms of D(x (x) 1) with a Q, by power of tau: {with_q:?}");
