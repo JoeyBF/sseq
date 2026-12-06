@@ -63,6 +63,7 @@ struct Hpl<'a> {
     ext: &'a ScaledExt,
     lift: &'a KoszulLift,
     source: &'a D1Source<'a, SavedBackbone>,
+    d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     orders: Orders<'a>,
     /// $D(x \otimes 1)$ for each classical generator.
     bases: FxHashMap<(i32, (i32, u32)), Arc<TElem>>,
@@ -72,11 +73,21 @@ struct Hpl<'a> {
     ws: FxHashMap<usize, SparseWorkspace>,
     /// Cells transported.
     transported: usize,
-    /// The last power of $\tau$ computed: the lift is truncated above it, so no page beyond.
-    max_pow: u32,
+    /// The power of $\tau$ `orders` and `bases` are exact to.
+    cap: u32,
 }
 
 impl Hpl<'_> {
+    /// Makes the lift exact to $\tau^{\mathtt{cap}}$. The tables of $\delta_e$ already made stay:
+    /// truncation above a power leaves the terms up to it exact.
+    fn raise(&mut self, cap: u32) {
+        if cap > self.cap {
+            self.orders = Orders::new(self.lift, self.d1, cap);
+            self.bases.clear();
+            self.cap = cap;
+        }
+    }
+
     /// The cochains of filtration `a`, weight `u`.
     fn space(&self, a: i32, u: i32) -> Arc<Space> {
         self.ext.space(self.q, self.bb, a, u)
@@ -212,12 +223,14 @@ impl Hpl<'_> {
     }
 
     /// The transferred differential on the class of tower `i` of `(a, u)` at level `k`: for
-    /// each power $e$, the towers of $(a + 2e + 1, u + e)$ at level $k - 2e$ it reaches.
-    fn transfer(&mut self, a: i32, u: i32, i: usize, k: i32) -> Vec<(u32, Vec<u32>)> {
+    /// each power $e$ up to `cap`, the towers of $(a + 2e + 1, u + e)$ at level $k - 2e$ it
+    /// reaches.
+    fn transfer(&mut self, a: i32, u: i32, i: usize, k: i32, cap: u32) -> Vec<(u32, Vec<u32>)> {
+        assert!(cap <= self.cap);
         let red = self.ext.reduced(a, u).unwrap();
         let mut us: Vec<Vec<u32>> = vec![red.generator(i).to_vec()];
         let mut out = Vec::new();
-        for e in 1..=self.max_pow {
+        for e in 1..=cap {
             let tk = k - 2 * e as i32;
             if tk < 0 {
                 break;
@@ -250,22 +263,47 @@ impl Hpl<'_> {
     }
 }
 
-/// Usage: `motivic_hpl <save copy> <max stem> <max power> <out dir>`. Writes
-/// `<out dir>/generators.csv` as `n,s,w,order` for stems up to `max stem` and filtrations up to
-/// `max stem + 1`, `order` empty for $\tau$-free or of order above `max power`, and the
-/// transferred complex beside it; with `HPL_COMPLEX=<dir>`, reads that complex from `<dir>`
-/// instead of computing it.
+/// Usage: `motivic_hpl <save copy> <max stem> <first power> <out dir>`. Computes the
+/// transferred differential to $\tau^{\mathtt{first\ power}}$ everywhere and, with
+/// `RANKS=<rank.csv>`, raises the power in each motivic degree whose classes of order above it
+/// outnumber classical Ext there, until none do. Writes `<out dir>/generators.csv` as
+/// `n,s,w,order` for stems up to `max stem` and filtrations up to `max stem + 1`, `order` empty
+/// for $\tau$-free, and the transferred complex beside it; with `HPL_COMPLEX=<dir>`, reads that
+/// complex from `<dir>` instead of computing it.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = std::path::PathBuf::from(&args[1]);
     let max_n: i32 = args[2].parse()?;
-    let max_pow: u32 = args[3].parse()?;
+    let first: u32 = args[3].parse()?;
     let out = std::path::PathBuf::from(&args[4]);
     std::fs::create_dir_all(&out)?;
     let begin = Instant::now();
+    let ranks: Option<FxHashMap<(i32, i32), usize>> = match std::env::var("RANKS") {
+        Ok(path) => {
+            let mut ranks = FxHashMap::default();
+            for l in std::fs::read_to_string(path)?.lines().skip(1) {
+                let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
+                ranks.insert((v[0], v[1]), v[2] as usize);
+            }
+            Some(ranks)
+        }
+        Err(_) => None,
+    };
     if let Ok(from) = std::env::var("HPL_COMPLEX") {
-        let (weight, hdeg, deg, delta) = load_complex(std::path::Path::new(&from))?;
-        return report(&out, max_n, max_pow, weight, hdeg, deg, delta, begin);
+        let (weight, hdeg, deg, delta, caps) = load_complex(std::path::Path::new(&from))?;
+        let caps = |t: i32| caps.get(&t).copied().unwrap_or(first);
+        let (bad, _) = report(
+            &out,
+            max_n,
+            &caps,
+            &weight,
+            &hdeg,
+            &deg,
+            &delta,
+            ranks.as_ref(),
+        )?;
+        eprintln!("{} bidegrees unresolved", bad.len());
+        return Ok(());
     }
     let n_e1 = max_n + 1;
     let max_s = max_n + 2;
@@ -310,12 +348,13 @@ fn main() -> anyhow::Result<()> {
         ext: &ext,
         lift: &lift,
         source: &source,
-        orders: Orders::new(&lift, &d1, max_pow),
+        d1: &d1,
+        orders: Orders::new(&lift, &d1, first),
         bases: FxHashMap::default(),
         transposed: FxHashMap::default(),
         ws: FxHashMap::default(),
         transported: 0,
-        max_pow,
+        cap: first,
     };
     eprintln!("lift setup: {:.1?}", begin.elapsed());
 
@@ -342,42 +381,111 @@ fn main() -> anyhow::Result<()> {
         }
     }
     eprintln!("E_1 elements: {}", elems.len());
-    let mut delta: Vec<(u32, u32, u32)> = Vec::new();
-    let mut by_power: std::collections::BTreeMap<u32, usize> = Default::default();
-    let mut last = Instant::now();
-    for (x, &(a, u, i, k)) in elems.iter().enumerate() {
-        if 2 * u - a < 1 {
-            continue;
-        }
-        for (e, class) in hpl.transfer(a, u, i as usize, k) {
-            let ta = a + 2 * e as i32 + 1;
-            let tu = u + e as i32;
-            let tk = k - 2 * e as i32;
-            for t in class {
-                if let Some(&y) = id.get(&(ta, tu, t, tk)) {
-                    delta.push((y, x as u32, e));
-                    *by_power.entry(e).or_default() += 1;
+    // The column of D on each element, as (y, e) for tau^e y.
+    let mut cols: Vec<Vec<(u32, u32)>> = vec![Vec::new(); elems.len()];
+    let transfer =
+        |hpl: &mut Hpl, cols: &mut Vec<Vec<(u32, u32)>>, xs: &[usize], cap: &dyn Fn(i32) -> u32| {
+            let mut last = Instant::now();
+            for (done, &x) in xs.iter().enumerate() {
+                let (a, u, i, k) = elems[x];
+                cols[x].clear();
+                if 2 * u - a < 1 {
+                    continue;
+                }
+                for (e, class) in hpl.transfer(a, u, i as usize, k, cap(deg[x])) {
+                    let ta = a + 2 * e as i32 + 1;
+                    let tu = u + e as i32;
+                    let tk = k - 2 * e as i32;
+                    for t in class {
+                        if let Some(&y) = id.get(&(ta, tu, t, tk)) {
+                            cols[x].push((y, e));
+                        }
+                    }
+                }
+                if last.elapsed().as_secs() >= 60 {
+                    last = Instant::now();
+                    eprintln!(
+                        "  {done} of {} elements, {:.1?}, {} cells transported",
+                        xs.len(),
+                        begin.elapsed(),
+                        hpl.transported
+                    );
                 }
             }
-        }
-        if last.elapsed().as_secs() >= 60 {
-            last = Instant::now();
-            eprintln!(
-                "  {x} of {} elements, {:.1?}, {} cells transported",
-                elems.len(),
-                begin.elapsed(),
-                hpl.transported
-            );
-        }
+        };
+    let all: Vec<usize> = (0..elems.len()).collect();
+    transfer(&mut hpl, &mut cols, &all, &|_| first);
+    // The power each motivic degree is exact to, where above `first`.
+    let mut caps: FxHashMap<i32, u32> = FxHashMap::default();
+    // Every power D can have at t: d_{2e+1} lowers the level, which is at least 0, by 2e.
+    let mut top: FxHashMap<i32, u32> = FxHashMap::default();
+    for (x, &(_, _, _, k)) in elems.iter().enumerate() {
+        let c = top.entry(deg[x]).or_default();
+        *c = (*c).max(k as u32 / 2);
     }
-    eprintln!(
-        "transferred differential: {:?} entries by power, {} cells transported, {:.1?}",
-        by_power,
-        hpl.transported,
-        begin.elapsed()
-    );
-    save_complex(&out, &weight, &hdeg, &deg, &delta)?;
-    report(&out, max_n, max_pow, weight, hdeg, deg, delta, begin)
+    for round in 0.. {
+        let delta: Vec<(u32, u32, u32)> = cols
+            .iter()
+            .enumerate()
+            .flat_map(|(x, c)| c.iter().map(move |&(y, e)| (y, x as u32, e)))
+            .collect();
+        let mut by_power: std::collections::BTreeMap<u32, usize> = Default::default();
+        for &(_, _, e) in &delta {
+            *by_power.entry(e).or_default() += 1;
+        }
+        eprintln!(
+            "round {round}: transferred differential {by_power:?} entries by power, {} cells \
+             transported, {:.1?}",
+            hpl.transported,
+            begin.elapsed()
+        );
+        let cap = |t: i32| caps.get(&t).copied().unwrap_or(first);
+        save_complex(&out, &weight, &hdeg, &deg, &delta, &caps)?;
+        let (bad, short) = report(
+            &out,
+            max_n,
+            &cap,
+            &weight,
+            &hdeg,
+            &deg,
+            &delta,
+            ranks.as_ref(),
+        )?;
+        anyhow::ensure!(
+            short.is_empty(),
+            "fewer classes free or of order above the power computed than classical Ext at \
+             {short:?}"
+        );
+        if bad.is_empty() {
+            break;
+        }
+        // Raise the power at each motivic degree t = n + s with an excess.
+        let mut raise: FxHashMap<i32, u32> = FxHashMap::default();
+        for &(n, s) in &bad {
+            let t = n + s;
+            let now = cap(t);
+            anyhow::ensure!(
+                now < top.get(&t).copied().unwrap_or(0),
+                "excess at ({n}, {s}) with every power of t = {t} computed"
+            );
+            raise.insert(t, now + 1);
+        }
+        let need = raise.values().copied().max().unwrap();
+        hpl.raise(need);
+        caps.extend(raise.iter().map(|(&t, &c)| (t, c)));
+        let xs: Vec<usize> = (0..elems.len())
+            .filter(|&x| raise.contains_key(&deg[x]))
+            .collect();
+        eprintln!(
+            "raising {} motivic degrees ({} elements), up to tau^{need}",
+            raise.len(),
+            xs.len()
+        );
+        let cap = |t: i32| caps.get(&t).copied().unwrap_or(first);
+        transfer(&mut hpl, &mut cols, &xs, &cap);
+    }
+    eprintln!("done, {:.1?}", begin.elapsed());
+    Ok(())
 }
 
 /// Writes the transferred complex to `<out>/cells.csv` (weight, filtration, motivic degree of
@@ -388,7 +496,12 @@ fn save_complex(
     hdeg: &[i32],
     deg: &[i32],
     delta: &[(u32, u32, u32)],
+    caps: &FxHashMap<i32, u32>,
 ) -> anyhow::Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("caps.csv"))?);
+    for (t, c) in caps {
+        writeln!(f, "{t},{c}")?;
+    }
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("cells.csv"))?);
     for i in 0..weight.len() {
         writeln!(f, "{},{},{}", weight[i], hdeg[i], deg[i])?;
@@ -404,7 +517,20 @@ fn save_complex(
 #[allow(clippy::type_complexity)]
 fn load_complex(
     dir: &std::path::Path,
-) -> anyhow::Result<(Vec<i32>, Vec<i32>, Vec<i32>, Vec<(u32, u32, u32)>)> {
+) -> anyhow::Result<(
+    Vec<i32>,
+    Vec<i32>,
+    Vec<i32>,
+    Vec<(u32, u32, u32)>,
+    FxHashMap<i32, u32>,
+)> {
+    let mut caps = FxHashMap::default();
+    if let Ok(text) = std::fs::read_to_string(dir.join("caps.csv")) {
+        for l in text.lines() {
+            let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
+            caps.insert(v[0], v[1] as u32);
+        }
+    }
     let (mut weight, mut hdeg, mut deg) = (Vec::new(), Vec::new(), Vec::new());
     for l in std::fs::read_to_string(dir.join("cells.csv"))?.lines() {
         let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
@@ -417,25 +543,34 @@ fn load_complex(
         let v: Vec<u32> = l.split(',').map(|x| x.parse().unwrap()).collect();
         delta.push((v[0], v[1], v[2]));
     }
-    Ok((weight, hdeg, deg, delta))
+    Ok((weight, hdeg, deg, delta, caps))
 }
 
-/// The $\mathbb{F}_2[\tau]$-module of the transferred complex modulo $\tau^{\mathtt{max\_pow} +
-/// 1}$: writes `<out>/generators.csv` and, with `RANKS`, compares the classes of order above
-/// `max_pow` with classical Ext.
-#[allow(clippy::too_many_arguments)]
+/// The $\mathbb{F}_2[\tau]$-module of the transferred complex, modulo $\tau^{P + 1}$ in motivic
+/// degree $t$ for $P$ = `cap(t)`: writes `<out>/generators.csv` and, given the classical ranks,
+/// returns the $(n, s)$ where the classes free or of order above $P$ outnumber them and those
+/// where they are fewer. Inverting $\tau$ gives classical Ext, so an excess is a differential
+/// beyond $\tau^P$ not computed, and a shortfall cannot happen.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn report(
     out: &std::path::Path,
     max_n: i32,
-    max_pow: u32,
-    weight: Vec<i32>,
-    hdeg: Vec<i32>,
-    deg: Vec<i32>,
-    delta: Vec<(u32, u32, u32)>,
-    begin: Instant,
-) -> anyhow::Result<()> {
+    cap: &(dyn Fn(i32) -> u32 + Sync),
+    weight: &[i32],
+    hdeg: &[i32],
+    deg: &[i32],
+    delta: &[(u32, u32, u32)],
+    ranks: Option<&FxHashMap<(i32, i32), usize>>,
+) -> anyhow::Result<(Vec<(i32, i32)>, Vec<(i32, i32)>)> {
     let max_s = max_n + 2;
-    let tau_ext = TauExt::from_complex_truncated(weight, hdeg, deg, delta, max_s, max_pow);
+    let tau_ext = TauExt::from_complex_truncated(
+        weight.to_vec(),
+        hdeg.to_vec(),
+        deg.to_vec(),
+        delta.iter().copied(),
+        max_s,
+        cap,
+    );
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("generators.csv"))?);
     writeln!(f, "n,s,w,order")?;
     let mut orders: std::collections::BTreeMap<Option<u32>, usize> = Default::default();
@@ -453,41 +588,25 @@ fn report(
             Some(o) => writeln!(f, "{},{},{},{o}", c.n(), c.h, c.w)?,
         }
     }
-    eprintln!(
-        "generators by order (None = tau-free): {orders:?}; total {:.1?}",
-        begin.elapsed()
-    );
-    // Whether a higher page is needed: inverting tau gives classical Ext, so the tau-free
-    // generators at (n, s) number the classical rank there unless a differential beyond the
-    // last power computed is missing. RANKS is the save's rank.csv.
-    if let Ok(path) = std::env::var("RANKS") {
-        let mut ranks: FxHashMap<(i32, i32), usize> = FxHashMap::default();
-        for l in std::fs::read_to_string(path)?.lines().skip(1) {
-            let v: Vec<i32> = l.split(',').map(|x| x.parse().unwrap()).collect();
-            ranks.insert((v[0], v[1]), v[2] as usize);
-        }
-        let mut bad = Vec::new();
+    eprintln!("generators by order (None = free or above the power computed): {orders:?}");
+    let (mut bad, mut short) = (Vec::new(), Vec::new());
+    if let Some(ranks) = ranks {
         for n in 0..=max_n {
             for s in 0..=max_n + 1 {
                 let want = ranks.get(&(n, s)).copied().unwrap_or(0);
                 let got = free.get(&(n, s)).copied().unwrap_or(0);
-                if got != want {
-                    bad.push((n, s, got, want));
+                if got > want {
+                    bad.push((n, s));
+                } else if got < want {
+                    short.push((n, s));
                 }
             }
         }
         eprintln!(
-            "tau-free against classical: {} bidegrees differ{}",
+            "against classical: excess at {} bidegrees {:?}",
             bad.len(),
-            if bad.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " (n, s, tau-free, classical): {:?}",
-                    &bad[..bad.len().min(20)]
-                )
-            }
+            &bad[..bad.len().min(20)]
         );
     }
-    Ok(())
+    Ok((bad, short))
 }

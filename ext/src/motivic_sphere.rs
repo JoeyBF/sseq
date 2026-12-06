@@ -236,12 +236,14 @@ impl TauExt {
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
     ) -> Self {
-        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, u32::MAX)
+        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, &|_| u32::MAX)
     }
 
-    /// [`Self::from_complex`] over $\mathbb{F}_2[\tau]/\tau^{\mathtt{max\_pow} + 1}$, for a
-    /// differential known only modulo that power: the orders up to `max_pow` are those of the
-    /// complex, and a class of order above it is reported $\tau$-free.
+    /// [`Self::from_complex`] in each motivic degree $t$ over
+    /// $\mathbb{F}_2[\tau]/\tau^{P + 1}$ for $P$ = `max_pow(t)`, for a differential known only
+    /// modulo that power there: the orders up to $P$ are those of the complex, and a class of
+    /// order above it is reported $\tau$-free. The differential preserves $t$, so each $t$ is
+    /// reduced on its own.
     ///
     /// # Panics
     ///
@@ -252,7 +254,7 @@ impl TauExt {
         deg: Vec<i32>,
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
-        max_pow: u32,
+        max_pow: &(dyn Fn(i32) -> u32 + Sync),
     ) -> Self {
         use maybe_rayon::prelude::*;
         let n = weight.len();
@@ -326,8 +328,8 @@ impl TauExt {
                     col.sort_unstable();
                     // The targets within tau^max_pow of c: next is sorted by decreasing weight.
                     let first = match next {
-                        Some(nb) if max_pow != u32::MAX => {
-                            let top = weight[c as usize] as i64 + max_pow as i64;
+                        Some(nb) if max_pow(t) != u32::MAX => {
+                            let top = weight[c as usize] as i64 + max_pow(t) as i64;
                             nb.cells
                                 .partition_point(|&g| weight[g as usize] as i64 > top)
                                 as u32
