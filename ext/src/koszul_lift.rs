@@ -33,6 +33,18 @@ pub struct Prepared {
     by_r: Vec<(PackedXi, Vec<(Gen, u32)>)>,
 }
 
+impl Prepared {
+    /// The number of terms kept.
+    pub fn len(&self) -> usize {
+        self.by_r.iter().map(|(_, v)| v.len()).sum()
+    }
+
+    /// Whether no term was kept.
+    pub fn is_empty(&self) -> bool {
+        self.by_r.is_empty()
+    }
+}
+
 /// Adds $\tau^e w$ to the coefficient of `g`.
 fn add_tau(e: &mut TElem, g: Gen, pow: u32, w: &FpVector) {
     let c = e.entry(g).or_default();

@@ -48,6 +48,17 @@ fn position(q: &QAlgebra, space: &Space, g: &Gen) -> u32 {
     space.pos(q, 0, g.1.0 as u16, g.1.1, &m)
 }
 
+/// The resident memory of this process, in GB.
+fn rss_gb() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages: f64 = s
+        .split_whitespace()
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0.0);
+    pages * 4096.0 / 1e9
+}
+
 /// Exclusive or of sorted position lists.
 fn xor(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut v: Vec<u32> = a.iter().chain(b).copied().collect();
@@ -390,7 +401,12 @@ fn main() -> anyhow::Result<()> {
     );
     q.clear_memo();
     let ext = ScaledExt::new(&q, &bb, &tables, Complex::sphere(), n_e1);
-    eprintln!("E_1: {} towers, {:.1?}", ext.num_towers(), begin.elapsed());
+    eprintln!(
+        "E_1: {} towers, {:.1?}, rss {:.1} GB",
+        ext.num_towers(),
+        begin.elapsed(),
+        rss_gb()
+    );
 
     let box_n = n_e1 + 3;
     let max_h = n_e1 + 2;
@@ -514,11 +530,22 @@ fn main() -> anyhow::Result<()> {
         for &(_, _, e) in &delta {
             *by_power.entry(e).or_default() += 1;
         }
+        let table_entries: usize = hpl
+            .transposed
+            .values()
+            .map(|t| t.values().map(|v| v.len()).sum::<usize>())
+            .sum();
+        let base_terms: usize = hpl.bases.values().map(|b| b.len()).sum();
         eprintln!(
             "round {round}: transferred differential {by_power:?} entries by power, {} cells \
-             transported, {:.1?}",
+             transported, {:.1?}, rss {:.1} GB ({} tables, {table_entries} entries; {} bases, \
+             {base_terms} terms; {} D_m memoised)",
             hpl.transported,
-            begin.elapsed()
+            begin.elapsed(),
+            rss_gb(),
+            hpl.transposed.len(),
+            hpl.bases.len(),
+            hpl.orders.memo_len()
         );
         let cap = |t: i32| caps.get(&t).copied().unwrap_or(first);
         save_complex(&out, &weight, &hdeg, &deg, &delta, &caps)?;
@@ -551,6 +578,9 @@ fn main() -> anyhow::Result<()> {
             );
             raise.insert(t, now + 1);
         }
+        // A table into (a, u) at level k serves only elements of motivic degree 2u + k.
+        hpl.transposed
+            .retain(|((_, u, k), _), _| raise.contains_key(&(2 * u + k)));
         let need = raise.values().copied().max().unwrap();
         hpl.raise(need);
         caps.extend(raise.iter().map(|(&t, &c)| (t, c)));
