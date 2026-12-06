@@ -27,6 +27,12 @@ pub type TauCoef = BTreeMap<u32, FpVector>;
 /// An element of the free $A_\mathbb{C}$-module on the generators.
 pub type TElem = FxHashMap<Gen, TauCoef>;
 
+/// The terms of a $D(x \otimes 1)$ that give constants on the cells over $x$, by
+/// [`KoszulLift::prepare_transport`].
+pub struct Prepared {
+    by_r: Vec<(PackedXi, Vec<(Gen, u32)>)>,
+}
+
 /// Adds $\tau^e w$ to the coefficient of `g`.
 fn add_tau(e: &mut TElem, g: Gen, pow: u32, w: &FpVector) {
     let c = e.entry(g).or_default();
@@ -788,6 +794,60 @@ impl KoszulLift {
             .collect();
         v.sort_unstable();
         v
+    }
+
+    /// The terms of `base` $= D(x \otimes 1)$ that [`Self::transport_prepared`] reads: those
+    /// without a $Q$ and with a power of $\tau$ at least `min_pow`, as $(g', e)$ grouped by
+    /// $R$ for $\tau^e P(R) g'$. `x` is the classical generator as `(a, (t, z))`.
+    pub fn prepare_transport(&self, base: &TElem, x: (i32, (i32, u32)), min_pow: u32) -> Prepared {
+        let t = gen_degree(&(x.0, x.1, Default::default()));
+        let mut by_r: FxHashMap<PackedXi, Vec<(Gen, u32)>> = FxHashMap::default();
+        for (g2, coef) in base {
+            let deg = t - gen_degree(g2);
+            for (&pow, v) in coef.range(min_pow..) {
+                for (i, _) in v.iter_nonzero() {
+                    let e = self.algebra.basis_element_from_index(deg, i);
+                    if e.q_part != 0 {
+                        continue;
+                    }
+                    let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
+                    by_r.entry(pack(&p)).or_default().push((*g2, pow));
+                }
+            }
+        }
+        let mut by_r: Vec<_> = by_r.into_iter().collect();
+        by_r.sort_unstable_by_key(|(r, _)| *r);
+        Prepared { by_r }
+    }
+
+    /// [`Self::transport`] of the terms `prep` kept.
+    pub fn transport_prepared<B: Backbone>(
+        &self,
+        source: &D1Source<B>,
+        prep: &Prepared,
+        g: Gen,
+    ) -> Vec<(Gen, u32)> {
+        let mut all: Vec<(Gen, u32)> = Vec::new();
+        for (r, terms) in &prep.by_r {
+            for &k2 in source.act(*r, g.2).iter() {
+                for &(g2, pow) in terms {
+                    let mut k = g2.2;
+                    let mut odd = true;
+                    for j in 0..k.len() {
+                        odd &= k[j] & k2[j] == 0;
+                        k[j] += k2[j];
+                    }
+                    if odd {
+                        all.push(((g2.0, g2.1, k), pow));
+                    }
+                }
+            }
+        }
+        all.sort_unstable();
+        all.chunk_by(|a, b| a == b)
+            .filter(|run| run.len() % 2 == 1)
+            .map(|run| run[0])
+            .collect()
     }
 
     /// Compares [`Orders`] with [`Self::all_orders`] on the cells with $K = 0$ and stem at most

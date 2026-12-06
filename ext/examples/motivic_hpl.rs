@@ -9,7 +9,7 @@ use ext::{
         Complex, NEVER, OpTables, Reduced, ScaledExt, Space, StreamedBackbone, cancel_pairs,
         needed_operations, pullback_column, set_keep_combos,
     },
-    koszul_lift::{ActFn, Build, D1Source, D1Terms, KoszulLift, Orders, TElem},
+    koszul_lift::{ActFn, Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
     motivic_sphere::{SavedBackbone, TauExt},
     save::ZarrSaveStore,
     tau_lift::Gen,
@@ -66,8 +66,8 @@ struct Hpl<'a> {
     d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     act: &'a ActFn<'a>,
     orders: Orders<'a>,
-    /// $D(x \otimes 1)$ for each classical generator.
-    bases: FxHashMap<(i32, (i32, u32)), Arc<TElem>>,
+    /// The terms of $D(x \otimes 1)$ with $\tau^e$, $e \ge 1$, for each classical generator.
+    bases: FxHashMap<(i32, (i32, u32)), Arc<Prepared>>,
     /// For a space at a level and a power $e$: source position to target positions of
     /// $\delta_e$ into that space.
     transposed: FxHashMap<(Key, u32), Arc<FxHashMap<u32, Vec<u32>>>>,
@@ -104,10 +104,13 @@ impl Hpl<'_> {
             .collect();
         need.sort_unstable();
         need.dedup();
-        let orders = &self.orders;
+        let (orders, lift) = (&self.orders, self.lift);
         let made: Vec<_> = need
             .into_maybe_par_iter()
-            .map(|(a, x)| ((a, x), Arc::new(orders.total((a, x, Default::default())))))
+            .map(|(a, x)| {
+                let base = orders.total((a, x, Default::default()));
+                ((a, x), Arc::new(lift.prepare_transport(&base, (a, x), 1)))
+            })
             .collect();
         self.bases.extend(made);
     }
@@ -133,7 +136,7 @@ impl Hpl<'_> {
             cells
                 .as_slice()
                 .into_maybe_par_iter()
-                .map(|g| lift.transport(source, &bases[&(g.0, g.1)], *g))
+                .map(|g| lift.transport_prepared(source, &bases[&(g.0, g.1)], *g))
                 .collect()
         };
         for (p, (g, terms)) in cells.iter().zip(moved).enumerate() {
