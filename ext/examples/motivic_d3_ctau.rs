@@ -56,6 +56,33 @@ fn cell(q: &QAlgebra, space: &Space, a: i32, pos: u32, k: u16) -> Gen {
     g
 }
 
+/// The inverse over $\mathbb{F}_2$ of a square matrix given by its rows, if it is invertible.
+fn invert(m: &[Vec<bool>]) -> Option<Vec<Vec<bool>>> {
+    let n = m.len();
+    let mut a: Vec<Vec<bool>> = m
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut row = r.clone();
+            row.extend((0..n).map(|j| j == i));
+            row
+        })
+        .collect();
+    for c in 0..n {
+        let p = (c..n).find(|&r| a[r][c])?;
+        a.swap(c, p);
+        for r in 0..n {
+            if r != c && a[r][c] {
+                let pivot = a[c].clone();
+                for (x, y) in a[r].iter_mut().zip(pivot) {
+                    *x ^= y;
+                }
+            }
+        }
+    }
+    Some(a.into_iter().map(|r| r[n..].to_vec()).collect())
+}
+
 /// The rank of a set of rows over $\mathbb{F}_2$.
 fn rank(rows: Vec<FpVector>) -> usize {
     let mut pivots: Vec<(usize, FpVector)> = Vec::new();
@@ -186,10 +213,19 @@ fn main() -> anyhow::Result<()> {
         .filter(|k| only.is_none_or(|o| o == *k))
         .collect();
     let reported = std::sync::atomic::AtomicI32::new(0);
+    // With DELTA_OUT=<file>, d_3 itself as `a,u,i,k,j`: tower i of (a, u) at level k to tower j
+    // of (a + 3, u + 1) at level k - 2.
+    let delta_out = match std::env::var("DELTA_OUT") {
+        Ok(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(
+            std::fs::File::create(p)?,
+        ))),
+        Err(_) => None,
+    };
     let per_key: Vec<(String, [usize; 6])> = keys
         .into_maybe_par_iter()
         .map(|(a, u)| {
             let mut out = String::new();
+            let mut delta_rows = String::new();
             let mut stats = [0usize; 6];
             let n = 2 * u - a;
             if n % 10 == 0 && reported.fetch_max(n, std::sync::atomic::Ordering::Relaxed) < n {
@@ -342,6 +378,66 @@ fn main() -> anyhow::Result<()> {
                 }
                 stats[1] = stats[1].max(counts[2]);
             }
+            // d_3 of each element, by h_0-linearity from its tower's generator: tower i at
+            // level k to the towers j of (a + 3, u + 1) at level k - 2.
+            if delta_out.is_some() {
+                // The functionals at a level are dual to the towers there only up to a
+                // unitriangular change of basis (one can see a lower-born tower's h_0-multiple), so
+                // the values of the functionals are turned into tower coordinates by the inverse
+                // of their matrix on the tower generators. Each functional is that of the tower
+                // whose reduced column has its own position as pivot.
+                let tred = ext
+                    .reduced(a + 3, u + 1)
+                    .expect("functionals without towers");
+                let tower: Vec<usize> = targets
+                    .iter()
+                    .map(|z| {
+                        let c = tred.echelon.pivot_column(z.psi()[0] as usize)?;
+                        Some(tred.tower_of(c)? as usize)
+                    })
+                    .collect::<Option<_>>()
+                    .expect("a functional without a tower");
+                let gens: Vec<rustc_hash::FxHashSet<u32>> = (0..tred.towers.len())
+                    .map(|t| tred.generator(t).iter().copied().collect())
+                    .collect();
+                let mut by_level: rustc_hash::FxHashMap<u16, (Vec<usize>, Vec<Vec<bool>>)> =
+                    Default::default();
+                for (i, &(b, d)) in towers.iter().enumerate() {
+                    for k in b.max(2)..d {
+                        let l = k - 2;
+                        let (js, inv) = by_level.entry(l).or_insert_with(|| {
+                            let js: Vec<usize> =
+                                (0..funcs.len()).filter(|&j| alive_f(j, l)).collect();
+                            let m: Vec<Vec<bool>> = js
+                                .iter()
+                                .map(|&j| {
+                                    js.iter()
+                                        .map(|&j2| {
+                                            targets[j]
+                                                .psi()
+                                                .iter()
+                                                .filter(|p| gens[tower[j2]].contains(p))
+                                                .count()
+                                                % 2
+                                                == 1
+                                        })
+                                        .collect()
+                                })
+                                .collect();
+                            (js, invert(&m).expect("functionals not dual to the towers"))
+                        });
+                        // f: the values of the functionals alive at l on d_3 of the element.
+                        let f: Vec<bool> = js.iter().map(|j| coef[i].contains(j)).collect();
+                        for (c, row) in inv.iter().enumerate() {
+                            let bit = row.iter().zip(&f).filter(|&(&r, &v)| r && v).count() % 2;
+                            if bit == 1 {
+                                let t = tower[js[c]];
+                                delta_rows.push_str(&format!("{a},{u},{i},{k},{t}\n"));
+                            }
+                        }
+                    }
+                }
+            }
             // The rank at each level, from the tower structure.
             let levels: std::collections::BTreeSet<u16> = towers
                 .iter()
@@ -370,6 +466,12 @@ fn main() -> anyhow::Result<()> {
                     .collect();
                 let r = rank(rows);
                 out.push_str(&format!("{n},{},{u},{},{r}\n", a + k as i32, xs.len()));
+            }
+            if let Some(f) = &delta_out {
+                f.lock()
+                    .unwrap()
+                    .write_all(delta_rows.as_bytes())
+                    .expect("writing DELTA_OUT");
             }
             (out, stats)
         })

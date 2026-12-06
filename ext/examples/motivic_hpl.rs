@@ -525,6 +525,29 @@ fn main() -> anyhow::Result<()> {
         }
         caps = saved;
         eprintln!("resumed from {from}: {} powers recorded", caps.len());
+    } else if let Ok(from) = std::env::var("HPL_D3") {
+        // delta_1 from motivic_d3_ctau's DELTA_OUT: tower i of (a, u) at level k to tower j of
+        // (a + 3, u + 1) at level k - 2.
+        let mut read = 0usize;
+        let mut missing = [0usize; 4];
+        for l in std::fs::read_to_string(&from)?.lines() {
+            let v: Vec<i32> = l.split(',').map(str::parse).collect::<Result<_, _>>()?;
+            let [a, u, i, k, j] = v[..] else {
+                anyhow::bail!("{from}: {l}");
+            };
+            let x = id.get(&(a, u, i as u32, k));
+            let y = id.get(&(a + 3, u + 1, j as u32, k - 2));
+            if let (Some(&x), Some(&y)) = (x, y) {
+                cols[x as usize].push((y, 1));
+                read += 1;
+            } else {
+                missing[usize::from(x.is_some()) + 2 * usize::from(y.is_some())] += 1;
+                if missing.iter().sum::<usize>() <= 5 {
+                    eprintln!("  not an element: {l} (source {x:?}, target {y:?})");
+                }
+            }
+        }
+        eprintln!("delta_1 from {from}: {read} entries, missing {missing:?}");
     } else {
         let all: Vec<usize> = (0..elems.len()).collect();
         transfer(&mut hpl, &mut cols, &all, &|_, _| first);
