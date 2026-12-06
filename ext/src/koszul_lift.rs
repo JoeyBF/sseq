@@ -1471,6 +1471,21 @@ impl<'r, B: Backbone> D1Source<'r, B> {
         if s == 0 {
             return vec![k];
         }
+        let direct = up_direct(s, &k);
+        if !*UP_CHECK {
+            return direct;
+        }
+        let mut want = self.up_by_blocks(s, k);
+        want.sort_unstable();
+        let mut got = direct.clone();
+        got.sort_unstable();
+        assert_eq!(got, want, "up_direct({s:#x}, {k:?})");
+        direct
+    }
+
+    /// [`Self::up`] by transposing the down-action over a whole bucket of monomials, cached per
+    /// bucket: the reference [`up_direct`] is checked against with `UP_CHECK=1`.
+    fn up_by_blocks(&self, s: PackedXi, k: QMono) -> Vec<QMono> {
         let key = (s, qmono_len(&k), qdeg(&k) + rdeg(s));
         let block = match self.blocks.get(&key) {
             Some(b) => Arc::clone(&b),
@@ -1738,6 +1753,95 @@ impl Pruned<'_> {
         self.d3.insert(g, d3.clone());
         d3
     }
+}
+
+/// Whether `UP_CHECK=1` asks [`D1Source::up`] to check [`up_direct`] against the blocks.
+static UP_CHECK: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("UP_CHECK").is_ok_and(|v| v == "1"));
+
+/// The monomials $K'$ with $\xi^S \otimes q^K$ of odd coefficient in $\psi(q^{K'})$, where
+/// $\psi(q_n) = \sum_i \xi_{n-i}^{2^i} \otimes q_i$.
+///
+/// A term of $\psi(q^{K'})$ sends $x_{m,i}$ of the factors $q_{i+m}$ to $q_i$, so it is a matrix
+/// with $\sum_i 2^i x_{m,i} = s_m$ for each $m \ge 1$ and column $i$ summing to $k_i$, the rest
+/// of the column on the diagonal. Row $n$ sums to $k'_n$, and the multinomial it contributes is
+/// odd exactly when its entries have disjoint binary digits.
+pub fn up_direct(s: PackedXi, k: &QMono) -> Vec<QMono> {
+    let sv = unpack(s);
+    let mut budget = *k;
+    // x[m][i]: how many q_{i+m} go to q_i.
+    let mut x = vec![[0u16; QDOWN_VARS]; sv.len() + 1];
+    let mut out: FxHashMap<QMono, u8> = FxHashMap::default();
+    up_fill(
+        &sv,
+        1,
+        0,
+        sv.first().copied().unwrap_or(0),
+        &mut budget,
+        &mut x,
+        &mut out,
+    );
+    out.into_iter()
+        .filter(|&(_, c)| c == 1)
+        .map(|(k2, _)| k2)
+        .collect()
+}
+
+/// One step of [`up_direct`]: choose `x[m][i..]` to make up `left` of $s_m$.
+fn up_fill(
+    sv: &[u32],
+    m: usize,
+    i: usize,
+    left: u32,
+    budget: &mut QMono,
+    x: &mut [[u16; QDOWN_VARS]],
+    out: &mut FxHashMap<QMono, u8>,
+) {
+    if m > sv.len() {
+        // Every s_m is made up: the diagonal takes the rest of each column.
+        let mut k2 = [0u16; QDOWN_VARS];
+        for n in 0..QDOWN_VARS {
+            let mut row = budget[n];
+            let mut seen = budget[n];
+            for (mm, xm) in x.iter().enumerate().skip(1) {
+                if mm > n {
+                    break;
+                }
+                let e = xm[n - mm];
+                if seen & e != 0 {
+                    return;
+                }
+                seen |= e;
+                row += e;
+            }
+            k2[n] = row;
+        }
+        *out.entry(k2).or_default() ^= 1;
+        return;
+    }
+    if left == 0 {
+        let next = sv.get(m).copied().unwrap_or(0);
+        up_fill(sv, m + 1, 0, next, budget, x, out);
+        return;
+    }
+    // q_{i+m} must exist, and 2^i x_{m,i} can only use what is left of s_m.
+    if i + m >= QDOWN_VARS || (left >> i) == 0 {
+        return;
+    }
+    // The bits of `left` below 2^{i+1} must come from x_{m,0..=i}, so x_{m,i} is fixed mod 2
+    // once the lower ones are chosen: `left` is a multiple of 2^i here.
+    let most = (left >> i).min(budget[i] as u32);
+    let bit = (left >> i) & 1;
+    let mut v = bit;
+    while v <= most {
+        x[m][i] = v as u16;
+        budget[i] -= v as u16;
+        let rest = left - (v << i);
+        up_fill(sv, m, i + 1, rest, budget, x, out);
+        budget[i] += v as u16;
+        v += 2;
+    }
+    x[m][i] = 0;
 }
 
 /// $D_1$, $\delta_0$ and the backbone's up-index, as [`KoszulLift::d3_by_cocycles`] reads them.
