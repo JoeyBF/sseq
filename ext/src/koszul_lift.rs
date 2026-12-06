@@ -11,8 +11,8 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     algebraic_novikov::{
-        ActMemo, Convention, PackedXi, QDOWN_VARS, QDown, QMono, chi_table_shared, monomials, pack,
-        qmono_len, unpack, v_degree,
+        ActMemo, Convention, PackedXi, QDOWN_VARS, QDown, QMono, XI_BITS, chi_table_shared,
+        monomials, pack, qmono_len, unpack, v_degree,
     },
     tau_lift::{Backbone, Gen},
 };
@@ -114,7 +114,14 @@ pub struct KoszulLift {
     /// Per degree, built when first asked for by [`Self::bases`]: $P(R) Q^E$ in the Milnor
     /// basis, by Milnor basis label, and the Milnor basis in the basis $P(R) Q^E$.
     bases: Vec<std::sync::OnceLock<(Vec<FpVector>, Vec<FpVector>)>>,
+    /// The Milnor indices of the $\tau^1$ part of each $P(R_1) P(R_2)$ asked for, shared by
+    /// every [`Pruned`] and cleared past [`TAU_PARTS_LIMIT`] entries.
+    tau_parts: dashmap::DashMap<(PackedXi, PackedXi), Arc<[usize]>>,
 }
+
+/// How many products [`KoszulLift::tau_parts`] holds before it is cleared: higher keeps more
+/// repeats cached, at the cost of memory.
+const TAU_PARTS_LIMIT: usize = 1 << 24;
 
 /// $D_1$ on the generators of a box by number: the generators in the order of
 /// [`LeanLift::gens`], and on each the terms $P(R') g'$ as the Milnor index of $P(R')$ and the
@@ -252,6 +259,7 @@ impl KoszulLift {
             d2: FxHashMap::default(),
             d3: FxHashMap::default(),
             bases: (0..=max_t).map(|_| std::sync::OnceLock::new()).collect(),
+            tau_parts: Default::default(),
         };
         if build != Build::Full {
             return lift;
@@ -1668,6 +1676,11 @@ impl Pruned<'_> {
         if let Some(v) = self.tau_part.get(&(r1, r2)) {
             return Arc::clone(v);
         }
+        if let Some(v) = self.lift.tau_parts.get(&(r1, r2)) {
+            let v = Arc::clone(&v);
+            self.tau_part.insert((r1, r2), Arc::clone(&v));
+            return v;
+        }
         let t = self.p_index(r1).0 + self.p_index(r2).0;
         let ppart = |r: PackedXi| {
             let v: Vec<_> = unpack(r).into_iter().map(|x| x as _).collect();
@@ -1679,6 +1692,10 @@ impl Pruned<'_> {
             .map(|z| engine.index_of(t, z).expect("a product lands in the basis"))
             .collect();
         self.tau_part.insert((r1, r2), Arc::clone(&v));
+        if self.lift.tau_parts.len() > TAU_PARTS_LIMIT {
+            self.lift.tau_parts.clear();
+        }
+        self.lift.tau_parts.insert((r1, r2), Arc::clone(&v));
         v
     }
 
@@ -1790,13 +1807,21 @@ static UP_CHECK: std::sync::LazyLock<bool> =
 /// of the column on the diagonal. Row $n$ sums to $k'_n$, and the multinomial it contributes is
 /// odd exactly when its entries have disjoint binary digits.
 pub fn up_direct(s: PackedXi, k: &QMono) -> Vec<QMono> {
-    let sv = unpack(s);
+    let mut sv = [0u32; QDOWN_VARS];
+    let mut len = 0;
+    let mut rest = s;
+    while rest != 0 {
+        sv[len] = (rest & ((1 << XI_BITS) - 1)) as u32;
+        rest >>= XI_BITS;
+        len += 1;
+    }
+    let sv = &sv[..len];
     let mut budget = *k;
     // x[m][i]: how many q_{i+m} go to q_i.
-    let mut x = vec![[0u16; QDOWN_VARS]; sv.len() + 1];
-    let mut out: FxHashMap<QMono, u8> = FxHashMap::default();
+    let mut x = [[0u16; QDOWN_VARS]; QDOWN_VARS + 1];
+    let mut out: Vec<QMono> = Vec::new();
     up_fill(
-        &sv,
+        sv,
         1,
         0,
         sv.first().copied().unwrap_or(0),
@@ -1804,10 +1829,15 @@ pub fn up_direct(s: PackedXi, k: &QMono) -> Vec<QMono> {
         &mut x,
         &mut out,
     );
-    out.into_iter()
-        .filter(|&(_, c)| c == 1)
-        .map(|(k2, _)| k2)
-        .collect()
+    // Different matrices can give the same K', so keep those reached an odd number of times.
+    out.sort_unstable();
+    let mut odd = Vec::with_capacity(out.len());
+    for run in out.chunk_by(|a, b| a == b) {
+        if run.len() % 2 == 1 {
+            odd.push(run[0]);
+        }
+    }
+    odd
 }
 
 /// One step of [`up_direct`]: choose `x[m][i..]` to make up `left` of $s_m$.
@@ -1818,7 +1848,7 @@ fn up_fill(
     left: u32,
     budget: &mut QMono,
     x: &mut [[u16; QDOWN_VARS]],
-    out: &mut FxHashMap<QMono, u8>,
+    out: &mut Vec<QMono>,
 ) {
     if m > sv.len() {
         // Every s_m is made up: the diagonal takes the rest of each column.
@@ -1839,7 +1869,7 @@ fn up_fill(
             }
             k2[n] = row;
         }
-        *out.entry(k2).or_default() ^= 1;
+        out.push(k2);
         return;
     }
     if left == 0 {
