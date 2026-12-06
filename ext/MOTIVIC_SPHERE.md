@@ -131,7 +131,8 @@ The one class of order 4 is at (92, 16) and (93, 15).
 |-----:|-------:|--------:|--:|--:|--:|--:|-----:|
 | 100 | 2,027 | 10,724 | 249 | 70 | 1 | 0 | 48 s (4 threads) |
 | 120 | 3,297 | 23,178 | 555 | 159 | 2 | 0 | 1,234 s (1 thread, before the parallel transfer) |
-| 140 | 5,484 | 45,661 | 1,075 | 322 | 4 | 2 | 5,799 s (12 threads, before the χ-memo fix) |
+| 140 | 5,484 | 45,661 | 1,075 | 322 | 4 | 2 | 1,167 s, 38 GB (12 threads) |
+| 160 | 8,304 | 83,265 | 1,915 | 582 | 12 | 2 | 16,221 s, 86 GB (12 threads, before the last four optimizations) |
 
 Each run, restricted to smaller stems, reproduces the smaller runs.
 
