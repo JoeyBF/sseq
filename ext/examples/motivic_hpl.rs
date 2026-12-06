@@ -70,7 +70,6 @@ struct Hpl<'a> {
     /// For a space at a level and a power $e$: source position to target positions of
     /// $\delta_e$ into that space.
     transposed: FxHashMap<(Key, u32), Arc<FxHashMap<u32, Vec<u32>>>>,
-    ws: FxHashMap<usize, SparseWorkspace>,
     /// Cells transported.
     transported: usize,
     /// The power of $\tau$ `orders` and `bases` are exact to.
@@ -164,10 +163,44 @@ impl Hpl<'_> {
             t.retain(|_, v| !v.is_empty());
             self.transposed.insert((key, f), Arc::new(t));
         }
-        self.transposed
-            .entry((key, e))
-            .or_insert_with(|| Arc::new(FxHashMap::default()));
+        for f in 1..=self.cap.max(e) {
+            self.transposed
+                .entry((key, f))
+                .or_insert_with(|| Arc::new(FxHashMap::default()));
+        }
         Arc::clone(&self.transposed[&(key, e)])
+    }
+
+    /// The spaces at a level the transfer of an element at `(a, u, k)` up to $\tau^{\mathtt{cap}}$
+    /// reads $\delta$ into, the $e$-th of them for $\delta_f$ with $f \le e$.
+    fn keys(&self, a: i32, u: i32, k: i32, cap: u32) -> Vec<Key> {
+        let mut out = Vec::new();
+        for e in 1..=cap {
+            let tk = k - 2 * e as i32;
+            if tk < 0 {
+                break;
+            }
+            let key = (a + 2 * e as i32 + 1, u + e as i32, tk);
+            if self.ext.reduced(key.0, key.1).is_none() {
+                break;
+            }
+            out.push(key);
+        }
+        out
+    }
+
+    /// Makes the tables of $\delta_f$ into `key` for $f \le e$, for each `(key, e)` of `need`.
+    /// A table made with the lift exact to a power is exact up to it, so one made for $e$ serves.
+    fn prepare(&mut self, need: impl IntoIterator<Item = (Key, u32)>) {
+        let mut need: Vec<(Key, u32)> = need
+            .into_iter()
+            .filter(|x| !self.transposed.contains_key(x))
+            .collect();
+        need.sort_unstable();
+        need.dedup();
+        for (key, e) in need {
+            self.transposed(key, e);
+        }
     }
 
     /// $\delta_0$ of a cochain of `key`, into filtration `a + 1`.
@@ -182,13 +215,14 @@ impl Hpl<'_> {
         out
     }
 
-    /// Reduces `v` by `red`: what is left, and the columns used.
-    fn reduce(&mut self, red: &Reduced, v: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    /// Reduces `v` by `red` with workspaces `ws`: what is left, and the columns used.
+    fn reduce(
+        ws: &mut FxHashMap<usize, SparseWorkspace>,
+        red: &Reduced,
+        v: Vec<u32>,
+    ) -> (Vec<u32>, Vec<u32>) {
         let rows = red.echelon.rows();
-        let ws = self
-            .ws
-            .entry(rows)
-            .or_insert_with(|| SparseWorkspace::new(rows));
+        let ws = ws.entry(rows).or_insert_with(|| SparseWorkspace::new(rows));
         let mut used = Vec::new();
         let rest = red.echelon.reduce(ws, v, Some(&mut used));
         (rest, used)
@@ -196,7 +230,12 @@ impl Hpl<'_> {
 
     /// The contraction at `key` of a cochain `w` there: its class, as towers alive at the
     /// level, and $h w$, a cochain of filtration `a - 1`.
-    fn split(&mut self, key: Key, w: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    fn split(
+        &self,
+        ws: &mut FxHashMap<usize, SparseWorkspace>,
+        key: Key,
+        w: Vec<u32>,
+    ) -> (Vec<u32>, Vec<u32>) {
         let (a, u, k) = key;
         let level = k as u16;
         // The part of w in the complement of the cocycles: z with delta_0 z = delta_0 w, from
@@ -209,7 +248,7 @@ impl Hpl<'_> {
                 .reduced(a + 1, u)
                 .unwrap_or_else(|| panic!("no reduction at {:?}", (a + 1, u)));
             assert!(out.has_combos());
-            let (rest, used) = self.reduce(out, dw);
+            let (rest, used) = Self::reduce(ws, out, dw);
             assert!(rest.is_empty(), "delta_0 w is no coboundary at {key:?}");
             for c in used {
                 let (_, death) = out.levels(c as usize);
@@ -225,7 +264,7 @@ impl Hpl<'_> {
             .reduced(a, u)
             .unwrap_or_else(|| panic!("no reduction at {:?}", (a, u)));
         assert!(red.has_combos());
-        let (rest, used) = self.reduce(red, w);
+        let (rest, used) = Self::reduce(ws, red, w);
         assert!(rest.is_empty(), "not a cocycle at {key:?}");
         let (mut class, mut y) = (Vec::new(), Vec::new());
         for c in used {
@@ -246,27 +285,25 @@ impl Hpl<'_> {
     /// The transferred differential on the class of tower `i` of `(a, u)` at level `k`: for
     /// each power $e$ up to `cap`, the towers of $(a + 2e + 1, u + e)$ at level $k - 2e$ it
     /// reaches.
-    fn transfer(&mut self, a: i32, u: i32, i: usize, k: i32, cap: u32) -> Vec<(u32, Vec<u32>)> {
+    /// The tables of [`Self::keys`] must have been made by [`Self::prepare`].
+    fn transfer(
+        &self,
+        ws: &mut FxHashMap<usize, SparseWorkspace>,
+        (a, u, i, k): (i32, i32, u32, i32),
+        cap: u32,
+    ) -> Vec<(u32, Vec<u32>)> {
         assert!(cap <= self.cap);
         let red = self.ext.reduced(a, u).unwrap();
-        let mut us: Vec<Vec<u32>> = vec![red.generator(i).to_vec()];
+        let mut us: Vec<Vec<u32>> = vec![red.generator(i as usize).to_vec()];
         let mut out = Vec::new();
-        for e in 1..=cap {
-            let tk = k - 2 * e as i32;
-            if tk < 0 {
-                break;
-            }
-            let key = (a + 2 * e as i32 + 1, u + e as i32, tk);
-            if self.ext.reduced(key.0, key.1).is_none() {
-                break;
-            }
+        for (key, e) in self.keys(a, u, k, cap).into_iter().zip(1..) {
             let mut w: Vec<u32> = Vec::new();
             for f in 1..=e {
                 let from = &us[(e - f) as usize];
                 if from.is_empty() {
                     continue;
                 }
-                let t = self.transposed(key, f);
+                let t = &self.transposed[&(key, f)];
                 for p in from {
                     if let Some(v) = t.get(p) {
                         w.extend_from_slice(v);
@@ -274,7 +311,7 @@ impl Hpl<'_> {
                 }
             }
             cancel_pairs(&mut w);
-            let (class, y) = self.split(key, w);
+            let (class, y) = self.split(ws, key, w);
             if !class.is_empty() {
                 out.push((e, class));
             }
@@ -373,7 +410,6 @@ fn main() -> anyhow::Result<()> {
         orders: Orders::new(&lift, &d1, first),
         bases: FxHashMap::default(),
         transposed: FxHashMap::default(),
-        ws: FxHashMap::default(),
         transported: 0,
         cap: first,
     };
@@ -404,36 +440,52 @@ fn main() -> anyhow::Result<()> {
     eprintln!("E_1 elements: {}", elems.len());
     // The column of D on each element, as (y, e) for tau^e y.
     let mut cols: Vec<Vec<(u32, u32)>> = vec![Vec::new(); elems.len()];
-    let transfer =
-        |hpl: &mut Hpl, cols: &mut Vec<Vec<(u32, u32)>>, xs: &[usize], cap: &dyn Fn(i32) -> u32| {
-            let mut last = Instant::now();
-            for (done, &x) in xs.iter().enumerate() {
-                let (a, u, i, k) = elems[x];
-                cols[x].clear();
-                if 2 * u - a < 1 {
-                    continue;
-                }
-                for (e, class) in hpl.transfer(a, u, i as usize, k, cap(deg[x])) {
-                    let ta = a + 2 * e as i32 + 1;
-                    let tu = u + e as i32;
+    let transfer = |hpl: &mut Hpl,
+                    cols: &mut Vec<Vec<(u32, u32)>>,
+                    xs: &[usize],
+                    cap: &(dyn Fn(i32) -> u32 + Sync)| {
+        use maybe_rayon::prelude::*;
+        let xs: Vec<usize> = xs
+            .iter()
+            .copied()
+            .filter(|&x| 2 * elems[x].1 - elems[x].0 >= 1)
+            .collect();
+        let keys: Vec<(Key, u32)> = xs
+            .iter()
+            .flat_map(|&x| {
+                let (a, u, _, k) = elems[x];
+                hpl.keys(a, u, k, cap(deg[x])).into_iter().zip(1..)
+            })
+            .collect();
+        hpl.prepare(keys);
+        eprintln!(
+            "  tables for {} elements: {} cells transported, {:.1?}",
+            xs.len(),
+            hpl.transported,
+            begin.elapsed()
+        );
+        let hpl: &Hpl = hpl;
+        let found: Vec<(usize, Vec<(u32, u32)>)> = xs
+            .into_maybe_par_iter()
+            .map_init(FxHashMap::default, |ws, x| {
+                let (a, u, _, k) = elems[x];
+                let mut col = Vec::new();
+                for (e, class) in hpl.transfer(ws, elems[x], cap(deg[x])) {
+                    let key = (a + 2 * e as i32 + 1, u + e as i32);
                     let tk = k - 2 * e as i32;
                     for t in class {
-                        if let Some(&y) = id.get(&(ta, tu, t, tk)) {
-                            cols[x].push((y, e));
+                        if let Some(&y) = id.get(&(key.0, key.1, t, tk)) {
+                            col.push((y, e));
                         }
                     }
                 }
-                if last.elapsed().as_secs() >= 60 {
-                    last = Instant::now();
-                    eprintln!(
-                        "  {done} of {} elements, {:.1?}, {} cells transported",
-                        xs.len(),
-                        begin.elapsed(),
-                        hpl.transported
-                    );
-                }
-            }
-        };
+                (x, col)
+            })
+            .collect();
+        for (x, col) in found {
+            cols[x] = col;
+        }
+    };
     let all: Vec<usize> = (0..elems.len()).collect();
     transfer(&mut hpl, &mut cols, &all, &|_| first);
     // The power each motivic degree is exact to, where above `first`.
