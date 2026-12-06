@@ -2127,6 +2127,13 @@ pub struct Orders<'a> {
     products: dashmap::DashMap<(i32, usize, i32), ProductRow, rustc_hash::FxBuildHasher>,
     /// The cells some $D_m$ was computed on.
     pub touched: dashmap::DashSet<Gen>,
+    /// [`Self::grouped`] by $(m, x)$.
+    #[allow(clippy::type_complexity)]
+    grouped: dashmap::DashMap<
+        (usize, Gen),
+        Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]>,
+        rustc_hash::FxBuildHasher,
+    >,
     /// With [`Self::with_transport`], $\chi(P(R))$ acting on $\gamma_K$, by which $D_m$ on a
     /// cell with $K \ne 0$ is [`Self::transported`] rather than recursed.
     act: Option<&'a ActFn<'a>>,
@@ -2134,6 +2141,20 @@ pub struct Orders<'a> {
 
 /// $\chi(P(R))$ acting on $\gamma_K$, as [`D1Source::act`].
 pub type ActFn<'b> = dyn Fn(PackedXi, QMono) -> Arc<[QMono]> + Sync + 'b;
+
+/// How many cells an element needs before [`Orders::left`] multiplies them in parallel: lower
+/// spreads small products over threads, at the cost of merging their partial sums.
+const LEFT_PAR: usize = 8;
+
+/// `a + b`, adding the smaller into the larger.
+fn merge(mut a: TElem, b: TElem) -> TElem {
+    for (g, c) in b {
+        for (pow, v) in c {
+            add_tau(&mut a, g, pow, &v);
+        }
+    }
+    a
+}
 
 /// The products of one basis element with each basis element of a degree, as asked for.
 type ProductRow = Arc<[std::sync::OnceLock<Box<[(usize, u32)]>>]>;
@@ -2153,6 +2174,7 @@ impl<'a> Orders<'a> {
             memo: Default::default(),
             products: Default::default(),
             touched: Default::default(),
+            grouped: Default::default(),
             act: None,
         }
     }
@@ -2167,54 +2189,80 @@ impl<'a> Orders<'a> {
 
     /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
     /// the elements `e(g')` of total degree that of $g'$.
-    fn left(&self, c: &TElem, t: i32, e: impl Fn(&Self, Gen) -> Arc<TElem>) -> TElem {
-        let mut out = TElem::default();
+    fn left(&self, c: &TElem, t: i32, e: impl Fn(&Self, Gen) -> Arc<TElem> + Sync) -> TElem {
+        use maybe_rayon::prelude::*;
+        let parts: Vec<(&Gen, &TauCoef)> = c.iter().collect();
+        if parts.len() < LEFT_PAR {
+            let mut out = TElem::default();
+            for (g2, cv) in parts {
+                self.left_one(&mut out, *g2, cv, t, &e(self, *g2));
+            }
+            return out;
+        }
+        parts
+            .into_maybe_par_iter()
+            .fold(TElem::default, |mut out, (g2, cv)| {
+                self.left_one(&mut out, *g2, cv, t, &e(self, *g2));
+                out
+            })
+            .reduce(TElem::default, |mut a, b| {
+                if a.len() < b.len() {
+                    return merge(b, a);
+                }
+                for (g, c) in b {
+                    for (pow, v) in c {
+                        add_tau(&mut a, g, pow, &v);
+                    }
+                }
+                a
+            })
+    }
+
+    /// Adds $c \cdot E$ to `out`, for `cv` the coefficient of the cell `g2` in an element of
+    /// total degree `t` and `eg` the element $E$ of total degree that of `g2`.
+    fn left_one(&self, out: &mut TElem, g2: Gen, cv: &TauCoef, t: i32, eg: &TElem) {
         let lift = self.lift;
         let max_pow = self.max_pow;
         let mut acc: Vec<Option<FpVector>> = Vec::new();
-        for (g2, cv) in c {
-            let dc = t - gen_degree(g2);
-            let eg = e(self, *g2);
-            let t2 = gen_degree(g2);
-            for (g3, w) in eg.iter() {
-                let dw = t2 - gen_degree(g3);
-                let dim = lift.algebra.dimension(dc + dw);
-                let dim2 = lift.algebra.dimension(dw);
-                acc.clear();
-                acc.resize(max_pow as usize + 1, None);
-                for (&p1, v1) in cv {
-                    for (i1, _) in v1.iter_nonzero() {
-                        let row: ProductRow =
-                            Arc::clone(&self.products.entry((dc, i1, dw)).or_insert_with(|| {
-                                (0..dim2).map(|_| std::sync::OnceLock::new()).collect()
-                            }));
-                        for (&p2, v2) in w {
-                            if p1 + p2 > max_pow {
-                                continue;
-                            }
-                            for (i2, _) in v2.iter_nonzero() {
-                                let terms =
-                                    row[i2].get_or_init(|| product(lift, max_pow, dc, i1, dw, i2));
-                                for &(idx, k) in terms.iter() {
-                                    let pow = p1 + p2 + k;
-                                    if pow <= max_pow {
-                                        acc[pow as usize]
-                                            .get_or_insert_with(|| FpVector::new(TWO, dim))
-                                            .add_basis_element(idx, 1);
-                                    }
+        let dc = t - gen_degree(&g2);
+        let t2 = gen_degree(&g2);
+        for (g3, w) in eg.iter() {
+            let dw = t2 - gen_degree(g3);
+            let dim = lift.algebra.dimension(dc + dw);
+            let dim2 = lift.algebra.dimension(dw);
+            acc.clear();
+            acc.resize(max_pow as usize + 1, None);
+            for (&p1, v1) in cv {
+                for (i1, _) in v1.iter_nonzero() {
+                    let row: ProductRow =
+                        Arc::clone(&self.products.entry((dc, i1, dw)).or_insert_with(|| {
+                            (0..dim2).map(|_| std::sync::OnceLock::new()).collect()
+                        }));
+                    for (&p2, v2) in w {
+                        if p1 + p2 > max_pow {
+                            continue;
+                        }
+                        for (i2, _) in v2.iter_nonzero() {
+                            let terms =
+                                row[i2].get_or_init(|| product(lift, max_pow, dc, i1, dw, i2));
+                            for &(idx, k) in terms.iter() {
+                                let pow = p1 + p2 + k;
+                                if pow <= max_pow {
+                                    acc[pow as usize]
+                                        .get_or_insert_with(|| FpVector::new(TWO, dim))
+                                        .add_basis_element(idx, 1);
                                 }
                             }
                         }
                     }
                 }
-                for (pow, v) in acc.iter().enumerate() {
-                    if let Some(v) = v {
-                        add_tau(&mut out, *g3, pow as u32, v);
-                    }
+            }
+            for (pow, v) in acc.iter().enumerate() {
+                if let Some(v) = v {
+                    add_tau(out, *g3, pow as u32, v);
                 }
             }
         }
-        out
     }
 
     /// $D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
@@ -2321,46 +2369,79 @@ impl<'a> Orders<'a> {
     /// $\chi(P(R_2)) \gamma_K$.
     pub fn transported(&self, act: &ActFn<'_>, m: usize, g: Gen) -> TElem {
         let algebra = &self.lift.algebra;
-        let base = self.d(m, (g.0, g.1, Default::default()));
-        let t0 = gen_degree(&(g.0, g.1, Default::default()));
+        let x = (g.0, g.1, Default::default());
+        let grouped = self.grouped(m, x);
         let t = gen_degree(&g);
         let mut out = TElem::default();
+        for (r, terms) in grouped.iter() {
+            for r1 in splits(*r) {
+                let ks = act(*r - r1, g.2);
+                if ks.is_empty() {
+                    continue;
+                }
+                let p1: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
+                for &(g2, pow, q) in terms.iter() {
+                    let mut c = MilnorBasisElement {
+                        q_part: q,
+                        p_part: PPart::from_slice(&p1),
+                        degree: 0,
+                    };
+                    algebra.compute_degree(&mut c);
+                    let idx = algebra.basis_element_to_index(&c);
+                    let dim = algebra.dimension(c.degree);
+                    for &k2 in ks.iter() {
+                        let mut k = g2.2;
+                        let mut odd = true;
+                        for j in 0..k.len() {
+                            odd &= k[j] & k2[j] == 0;
+                            k[j] += k2[j];
+                        }
+                        if !odd {
+                            continue;
+                        }
+                        let g3 = (g2.0, g2.1, k);
+                        debug_assert_eq!(c.degree, t - gen_degree(&g3));
+                        out.entry(g3)
+                            .or_default()
+                            .entry(pow)
+                            .or_insert_with(|| FpVector::new(TWO, dim))
+                            .add_basis_element(idx, 1);
+                    }
+                }
+            }
+        }
+        out.retain(|_, c| {
+            c.retain(|_, v| !v.is_zero());
+            !c.is_empty()
+        });
+        out
+    }
+
+    /// The terms of $D_m(x)$, for `x` a cell with $K = 0$, grouped by $R$: each
+    /// $\tau^e Q(E) P(R) g'$ as $(g', e, E)$.
+    fn grouped(&self, m: usize, x: Gen) -> Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]> {
+        if let Some(v) = self.grouped.get(&(m, x)) {
+            return Arc::clone(&v);
+        }
+        let algebra = &self.lift.algebra;
+        let base = self.d(m, x);
+        let t0 = gen_degree(&x);
+        let mut by_r: FxHashMap<PackedXi, Vec<(Gen, u32, u32)>> = FxHashMap::default();
         for (g2, coef) in base.iter() {
             let deg = t0 - gen_degree(g2);
             for (&pow, v) in coef {
                 for (i, _) in v.iter_nonzero() {
                     let e = algebra.basis_element_from_index(deg, i);
                     let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
-                    let r = pack(&p);
-                    for r1 in splits(r) {
-                        for &k2 in act(r - r1, g.2).iter() {
-                            let mut k = g2.2;
-                            let mut odd = true;
-                            for j in 0..k.len() {
-                                odd &= k[j] & k2[j] == 0;
-                                k[j] += k2[j];
-                            }
-                            if !odd {
-                                continue;
-                            }
-                            let g3 = (g2.0, g2.1, k);
-                            let p1: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
-                            let mut c = MilnorBasisElement {
-                                q_part: e.q_part,
-                                p_part: PPart::from_slice(&p1),
-                                degree: 0,
-                            };
-                            algebra.compute_degree(&mut c);
-                            assert_eq!(c.degree, t - gen_degree(&g3));
-                            let mut w = FpVector::new(TWO, algebra.dimension(c.degree));
-                            w.set_entry(algebra.basis_element_to_index(&c), 1);
-                            add_tau(&mut out, g3, pow, &w);
-                        }
-                    }
+                    by_r.entry(pack(&p)).or_default().push((*g2, pow, e.q_part));
                 }
             }
         }
-        out
+        let mut v: Vec<_> = by_r.into_iter().collect();
+        v.sort_unstable_by_key(|(r, _)| *r);
+        let v: Arc<[_]> = v.into();
+        self.grouped.insert((m, x), Arc::clone(&v));
+        v
     }
 
     /// Compares [`Self::transported`] with every memoised $D_m$ on a cell with $K \ne 0$: how
