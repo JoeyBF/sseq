@@ -341,7 +341,10 @@ impl Device {
             let key = (p.r_degree, p.r_idx);
             let bits = match last {
                 Some((k, b)) if k == key => b,
-                _ => algebra.basis_element_from_index(key.0, key.1 as usize).p_part.bits(),
+                _ => algebra
+                    .basis_element_from_index(key.0, key.1 as usize)
+                    .p_part
+                    .bits(),
             };
             last = Some((key, bits));
             r_bits.push(bits);
@@ -515,16 +518,15 @@ impl Launch<'_> {
             let p = &self.products[i];
             let local = a.prod_r.len() as u32;
             let base = self.tables.basis_start[p.s_degree as usize];
-            a.term_gei
-                .reserve(p.term_indices.len());
-            p.term_indices.for_each(|t| a.term_gei.push(base + t as u32));
+            a.term_gei.reserve(p.term_indices.len());
+            p.term_indices
+                .for_each(|t| a.term_gei.push(base + t as u32));
             a.term_prod
                 .extend(std::iter::repeat_n(local, p.term_indices.len()));
             a.prod_r.push(self.r_bits[i]);
             a.prod_row_base
                 .push(((p.row as usize - row0) * self.num_limbs) as u32);
-            a.prod_out_offset
-                .push(p.out_offset);
+            a.prod_out_offset.push(p.out_offset);
         }
         Ok(a)
     }
@@ -1008,6 +1010,17 @@ const SIGMA_MIN_PAIRS: usize = 1 << 14;
 /// Basis-element pairs per launch of a [`sigma_accumulate`].
 const SIGMA_CHUNK: usize = 1 << 24;
 
+/// The most device memory one [`sigma_batch`] spends on its output, both planes together, from
+/// `EXT_SIGMA_OUT_MIB` (default 1024). The targets are split into groups of rows that fit, so the
+/// output never outgrows a small card; larger groups mean fewer passes over the jobs.
+static SIGMA_OUT_BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("EXT_SIGMA_OUT_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024)
+        << 20
+});
+
 /// [`super::batch::gpu_sigma_accumulate`].
 pub(crate) fn sigma_accumulate(
     algebra: &MilnorAlgebra,
@@ -1038,7 +1051,12 @@ pub(crate) fn sigma_accumulate(
     let max_degree = degree.iter().flatten().copied().max().unwrap_or(0);
     let layout = PairLayout::new(algebra, max_degree);
     let num_rows = results.len();
-    let num_cols = degree.iter().flatten().map(|&d| layout.bits(d)).max().unwrap_or(0);
+    let num_cols = degree
+        .iter()
+        .flatten()
+        .map(|&d| layout.bits(d))
+        .max()
+        .unwrap_or(0);
     let num_limbs = num_limbs(num_cols);
 
     // The products land in fresh elements first, so that a failure leaves `results` untouched.
@@ -1046,41 +1064,66 @@ pub(crate) fn sigma_accumulate(
         .iter()
         .map(|d| algebra.new_pair_element(d.unwrap_or(0)))
         .collect();
-    // Coefficient 3 = -1: those jobs run apart and are negated (product terms only; Y is mod 2).
-    for negate in [false, true] {
-        let mut items = Vec::new();
-        let flush = |items: &mut Vec<SigmaItem>, fresh: &mut Vec<_>| -> anyhow::Result<()> {
-            if items.is_empty() {
-                return Ok(());
-            }
-            let (ones, twos) =
-                sigma_batch(algebra, &layout, PART_PRODUCT | PART_Y, items, num_rows, num_cols)?;
-            for (row, elt) in fresh.iter_mut().enumerate() {
-                let Some(d) = degree[row] else { continue };
-                add_row(algebra, &layout, elt, d, &ones, &twos, row * num_limbs, negate);
-            }
-            items.clear();
-            Ok(())
-        };
-        for j in jobs.iter().filter(|j| (j.coeff % 4 == 3) == negate) {
-            for (ri, _) in j.r.iter_nonzero() {
-                let r = algebra.basis_element_from_index(j.r_degree, ri).p_part;
-                for (si, _) in j.s.iter_nonzero() {
-                    let s = algebra.basis_element_from_index(j.s_degree, si).p_part;
-                    items.push(SigmaItem {
-                        r,
-                        s,
-                        degree: j.r_degree + j.s_degree,
-                        row: u32::try_from(j.target).context("too many targets")?,
-                        col: 0,
-                    });
-                    if items.len() == SIGMA_CHUNK {
-                        flush(&mut items, &mut fresh)?;
+    let group_rows = (*SIGMA_OUT_BYTES / (2 * 4 * num_limbs.max(1))).max(1);
+    for first in (0..num_rows).step_by(group_rows) {
+        let rows = first..(first + group_rows).min(num_rows);
+        // Coefficient 3 = -1: those jobs run apart and are negated (product terms only; Y is mod 2).
+        for negate in [false, true] {
+            let mut items = Vec::new();
+            let flush = |items: &mut Vec<SigmaItem>, fresh: &mut Vec<_>| -> anyhow::Result<()> {
+                if items.is_empty() {
+                    return Ok(());
+                }
+                let (ones, twos) = sigma_batch(
+                    algebra,
+                    &layout,
+                    PART_PRODUCT | PART_Y,
+                    items,
+                    rows.len(),
+                    num_cols,
+                )?;
+                for (row, elt) in fresh[rows.clone()].iter_mut().enumerate() {
+                    let Some(d) = degree[rows.start + row] else {
+                        continue;
+                    };
+                    add_row(
+                        algebra,
+                        &layout,
+                        elt,
+                        d,
+                        &ones,
+                        &twos,
+                        row * num_limbs,
+                        negate,
+                    );
+                }
+                items.clear();
+                Ok(())
+            };
+            for j in jobs
+                .iter()
+                .filter(|j| (j.coeff % 4 == 3) == negate && rows.contains(&j.target))
+            {
+                for (ri, _) in j.r.iter_nonzero() {
+                    let r = algebra.basis_element_from_index(j.r_degree, ri).p_part;
+                    for (si, _) in j.s.iter_nonzero() {
+                        let s = algebra.basis_element_from_index(j.s_degree, si).p_part;
+                        items.push(SigmaItem {
+                            r,
+                            s,
+                            degree: j.r_degree + j.s_degree,
+                            row: u32::try_from(j.target - rows.start)
+                                .context("too many targets")?,
+                            col: 0,
+                        });
+                        if items.len() == SIGMA_CHUNK {
+                            flush(&mut items, &mut fresh)?;
+                        }
                     }
                 }
             }
+            flush(&mut items, &mut fresh)?;
         }
-        flush(&mut items, &mut fresh)?;
     }
     for (elt, f) in results.iter_mut().zip(&fresh) {
         elt.add_assign(f);
@@ -1172,7 +1215,14 @@ pub(crate) fn sigma_walk_secs(
         })
         .collect();
     let start = std::time::Instant::now();
-    sigma_batch(algebra, &layout, PART_PRODUCT | PART_Y, &items, rows, num_cols)?;
+    sigma_batch(
+        algebra,
+        &layout,
+        PART_PRODUCT | PART_Y,
+        &items,
+        rows,
+        num_cols,
+    )?;
     Ok(start.elapsed().as_secs_f64())
 }
 
@@ -1382,11 +1432,22 @@ mod sigma_tests {
             let gpu_s = start.elapsed().as_secs_f64();
             let mut marginal_ns = f64::NAN;
             if repeat > 1 {
-                let many: Vec<SigmaItem> =
-                    items.iter().copied().cycle().take(records * repeat).collect();
+                let many: Vec<SigmaItem> = items
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(records * repeat)
+                    .collect();
                 let start = std::time::Instant::now();
-                sigma_batch(&algebra, &layout, PART_PRODUCT | PART_Y, &many, num_rows, row_bits)
-                    .unwrap();
+                sigma_batch(
+                    &algebra,
+                    &layout,
+                    PART_PRODUCT | PART_Y,
+                    &many,
+                    num_rows,
+                    row_bits,
+                )
+                .unwrap();
                 let extra = start.elapsed().as_secs_f64() - gpu_s;
                 marginal_ns = extra / ((repeat - 1) * records) as f64 * 1e9;
                 marginal_total += extra;
@@ -1586,7 +1647,11 @@ mod tests {
         let mut next = (0, 0);
         for &(r0, r1, p0, p1) in &blocks {
             assert_eq!((r0, p0), next);
-            assert!(products[p0..p1].iter().all(|p| (r0..r1).contains(&(p.row as usize))));
+            assert!(
+                products[p0..p1]
+                    .iter()
+                    .all(|p| (r0..r1).contains(&(p.row as usize)))
+            );
             next = (r1, p1);
         }
         assert_eq!(next, (40, products.len()));
