@@ -72,6 +72,8 @@ struct Hpl<'a> {
     ws: FxHashMap<usize, SparseWorkspace>,
     /// Cells transported.
     transported: usize,
+    /// The last power of $\tau$ computed: the lift is truncated above it, so no page beyond.
+    max_pow: u32,
 }
 
 impl Hpl<'_> {
@@ -215,7 +217,7 @@ impl Hpl<'_> {
         let red = self.ext.reduced(a, u).unwrap();
         let mut us: Vec<Vec<u32>> = vec![red.generator(i).to_vec()];
         let mut out = Vec::new();
-        for e in 1u32.. {
+        for e in 1..=self.max_pow {
             let tk = k - 2 * e as i32;
             if tk < 0 {
                 break;
@@ -307,6 +309,7 @@ fn main() -> anyhow::Result<()> {
         transposed: FxHashMap::default(),
         ws: FxHashMap::default(),
         transported: 0,
+        max_pow,
     };
     eprintln!("lift setup: {:.1?}", begin.elapsed());
 
