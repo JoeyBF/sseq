@@ -462,6 +462,9 @@ fn main() -> anyhow::Result<()> {
                 b as i32 + len as i32
             };
             for k in b as i32..end.min(max_s - a + 1) {
+                if !in_shard(2 * u + k) {
+                    continue;
+                }
                 id.insert((a, u, i as u32, k), elems.len() as u32);
                 elems.push((a, u, i as u32, k));
                 weight.push(u);
@@ -734,6 +737,22 @@ fn save_complex(
     Ok(())
 }
 
+/// `HPL_SHARD=i/k`: whether motivic degree `t` is this run's, `t` congruent to `i` mod `k`;
+/// every `t` without it. The transferred complex is a sum over `t`, so shards are independent and
+/// their generators together are those of one run.
+fn in_shard(t: i32) -> bool {
+    static SHARD: std::sync::LazyLock<Option<(i32, i32)>> = std::sync::LazyLock::new(|| {
+        std::env::var("HPL_SHARD").ok().map(|v| {
+            let (i, k) = v.split_once('/').expect("HPL_SHARD=i/k");
+            (
+                i.parse().expect("HPL_SHARD=i/k"),
+                k.parse().expect("HPL_SHARD=i/k"),
+            )
+        })
+    });
+    SHARD.is_none_or(|(i, k)| t.rem_euclid(k) == i)
+}
+
 /// The key of [`cap_of`] for a power that holds for every $h$ of a motivic degree.
 const ALL_H: i32 = i32::MIN;
 
@@ -868,7 +887,7 @@ fn report(
     let (mut bad, mut short) = (Vec::new(), Vec::new());
     if let Some(ranks) = ranks {
         for n in 0..=max_n {
-            for s in 0..=max_n + 1 {
+            for s in (0..=max_n + 1).filter(|&s| in_shard(n + s)) {
                 let want = ranks.get(&(n, s)).copied().unwrap_or(0);
                 let got = free.get(&(n, s)).copied().unwrap_or(0);
                 if got > want {
