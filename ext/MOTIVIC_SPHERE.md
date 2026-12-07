@@ -159,8 +159,11 @@ The one class of order 4 is at (92, 16) and (93, 15).
 | 120 | 3,297 | 23,178 | 555 | 159 | 2 | 0 | 1,234 s (1 thread, before the parallel transfer) |
 | 140 | 5,484 | 45,661 | 1,075 | 322 | 4 | 2 | 1,167 s, 38 GB (12 threads) |
 | 160 | 8,304 | 83,265 | 1,915 | 582 | 12 | 2 | 16,221 s, 86 GB (12 threads, before the last four optimizations) |
+| 180 | 11,889 | 143,157 | 3,156 | 971 | 28 | 2 | 8,735 s for `δ_1` (since replaced by `motivic_d3_ctau`), a τ^2 round, then 18,959 s and 183 GB resumed per `(h, t)` (12 threads) |
 
-Each run, restricted to smaller stems, reproduces the smaller runs.
+Each run, restricted to smaller stems, reproduces the smaller runs. The τ-free column counts the classes `free` or `>P` with `count=matches`: in each run only 5 are free by computation alone.
+
+At stem 180 the rounds resumed from τ^2 raised 77,887 elements to τ^3 (14,242 s), then 1,549 to τ^4 (4,343 s), then 87 to τ^5 (348 s). Leibniz: 377,491 products checked, none failing; `D^2 = 0` in all 6,036 components whose powers are all computed.
 
 The classes of order 5 come from two `d_11`, at (125, 21)/(126, 20) and (128, 21)/(129, 20).
 
