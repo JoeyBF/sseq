@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     algebraic_novikov::{
         ActMemo, Convention, PackedXi, QDOWN_VARS, QDown, QMono, XI_BITS, chi_table_shared,
-        monomials, pack, qmono_len, unpack, v_degree,
+        monomials, pack, packed_fits, qmono_len, unpack, v_degree,
     },
     tau_lift::{Backbone, Gen},
 };
@@ -839,9 +839,25 @@ impl KoszulLift {
         prep: &Prepared,
         g: Gen,
     ) -> Vec<(Gen, u32)> {
+        self.transport_prepared_less(source, prep, g, 0)
+    }
+
+    /// [`Self::transport_prepared`] for a cochain on a cell of a module: of each $P(R)$ with
+    /// $R \ge S$, the part $P(S)$ acts on the module cell (by the Cartan formula, through
+    /// $\chi(P(S))$, which the caller reads off the module) and $\chi(P(R - S))$ on $\gamma_K$.
+    pub fn transport_prepared_less<B: Backbone>(
+        &self,
+        source: &D1Source<B>,
+        prep: &Prepared,
+        g: Gen,
+        s: PackedXi,
+    ) -> Vec<(Gen, u32)> {
         let mut all: Vec<(Gen, u32)> = Vec::new();
         for (r, terms) in &prep.by_r {
-            for &k2 in source.act(*r, g.2).iter() {
+            if !packed_fits(s, *r) {
+                continue;
+            }
+            for &k2 in source.act(*r - s, g.2).iter() {
                 for &(g2, pow) in terms {
                     let mut k = g2.2;
                     let mut odd = true;
@@ -2096,31 +2112,26 @@ impl Pruned<'_> {
 }
 
 /// $a b$ in $A_\mathbb{C}$ for $a$, $b$ the basis elements `(d1, i1)`, `(d2, i2)` of $A/\tau$:
-/// the indices of the terms in degree `d1 + d2` and their powers of $\tau$, up to `max_pow`.
-fn product(
-    lift: &KoszulLift,
-    max_pow: u32,
-    d1: i32,
-    i1: usize,
-    d2: i32,
-    i2: usize,
-) -> Box<[(usize, u32)]> {
+/// the indices of the terms in degree `d1 + d2` and their powers of $\tau$, sorted by the power.
+fn product(lift: &KoszulLift, d1: i32, i1: usize, d2: i32, i2: usize) -> Box<[(usize, u32)]> {
     let monomial = |d: i32, i: usize| {
         let e = lift.algebra.basis_element_from_index(d, i);
         algebra::motivic::milnor::Monomial::new(e.q_part, e.p_part)
     };
-    algebra::motivic::milnor::product_via_classical(monomial(d1, i1), monomial(d2, i2))
-        .into_iter()
-        .filter(|&(_, k)| k <= max_pow)
-        .map(|(z, k)| {
-            let e = MilnorBasisElement {
-                q_part: z.0.q_part,
-                p_part: z.0.p_part,
-                degree: d1 + d2,
-            };
-            (lift.algebra.basis_element_to_index(&e), k)
-        })
-        .collect()
+    let mut out: Vec<(usize, u32)> =
+        algebra::motivic::milnor::product_via_classical(monomial(d1, i1), monomial(d2, i2))
+            .into_iter()
+            .map(|(z, k)| {
+                let e = MilnorBasisElement {
+                    q_part: z.0.q_part,
+                    p_part: z.0.p_part,
+                    degree: d1 + d2,
+                };
+                (lift.algebra.basis_element_to_index(&e), k)
+            })
+            .collect();
+    out.sort_unstable_by_key(|&(_, k)| k);
+    out.into()
 }
 
 /// The lifted differential to every order up to a power of $\tau$, computed only where it is
@@ -2129,11 +2140,17 @@ fn product(
 /// $A_\mathbb{C}$ by [`algebra::motivic::milnor::product_via_classical`] and every term above
 /// $\tau^{\mathtt{max\_pow}}$ dropped. Shared between threads: two asking for the same $D_m$ at
 /// once may both compute it.
+///
+/// Products in $A_\mathbb{C}$ only raise the power of $\tau$, so the part of $D_m(g)$ at
+/// $\tau^p$ depends only on the parts at $\tau^{p'}$, $p' \le p$. After [`Self::raise`], an entry
+/// exact to a lower power is completed by computing only the powers it lacks.
 pub struct Orders<'a> {
     lift: &'a KoszulLift,
     d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
     max_pow: u32,
-    memo: dashmap::DashMap<(usize, Gen), Arc<TElem>, rustc_hash::FxBuildHasher>,
+    /// $D_m(g)$ by $(m, g)$, with the power of $\tau$ it is exact to.
+    #[allow(clippy::type_complexity)]
+    memo: dashmap::DashMap<(usize, Gen), (Arc<TElem>, u32), rustc_hash::FxBuildHasher>,
     /// For `(d1, i1, d2)`, the product of basis element `(d1, i1)` with each basis element of
     /// degree `d2`, filled as asked for, as [`product`] gives it.
     products: dashmap::DashMap<(i32, usize, i32), ProductRow, rustc_hash::FxBuildHasher>,
@@ -2191,6 +2208,18 @@ impl<'a> Orders<'a> {
         }
     }
 
+    /// Makes the differential exact modulo $\tau^{\mathtt{cap} + 1}$, keeping what is computed:
+    /// each $D_m$ asked for again gains only its terms above the old power.
+    pub fn raise(&mut self, cap: u32) {
+        assert!(
+            cap >= self.max_pow,
+            "Orders::raise lowers {} to {cap}",
+            self.max_pow
+        );
+        self.max_pow = cap;
+        self.grouped.clear();
+    }
+
     /// Computes $D_m$ on the cells with $K \ne 0$ from $D_m$ on the cell with $K = 0$ by
     /// [`Self::transported`], with `act` the action of [`D1Source::act`], so that the
     /// recursion runs only over the classical generators.
@@ -2200,21 +2229,27 @@ impl<'a> Orders<'a> {
     }
 
     /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
-    /// the elements `e(g')` of total degree that of $g'$.
-    fn left(&self, c: &TElem, t: i32, e: impl Fn(&Self, Gen) -> Arc<TElem> + Sync) -> TElem {
+    /// the elements `e(g')` of total degree that of $g'$, at the powers of $\tau$ from `lowest`.
+    fn left(
+        &self,
+        c: &TElem,
+        t: i32,
+        lowest: u32,
+        e: impl Fn(&Self, Gen) -> Arc<TElem> + Sync,
+    ) -> TElem {
         use maybe_rayon::prelude::*;
         let parts: Vec<(&Gen, &TauCoef)> = c.iter().collect();
         if parts.len() < LEFT_PAR {
             let mut out = TElem::default();
             for (g2, cv) in parts {
-                self.left_one(&mut out, *g2, cv, t, &e(self, *g2));
+                self.left_one(&mut out, *g2, cv, t, lowest, &e(self, *g2));
             }
             return out;
         }
         parts
             .into_maybe_par_iter()
             .fold(TElem::default, |mut out, (g2, cv)| {
-                self.left_one(&mut out, *g2, cv, t, &e(self, *g2));
+                self.left_one(&mut out, *g2, cv, t, lowest, &e(self, *g2));
                 out
             })
             .reduce(TElem::default, |mut a, b| {
@@ -2230,9 +2265,10 @@ impl<'a> Orders<'a> {
             })
     }
 
-    /// Adds $c \cdot E$ to `out`, for `cv` the coefficient of the cell `g2` in an element of
-    /// total degree `t` and `eg` the element $E$ of total degree that of `g2`.
-    fn left_one(&self, out: &mut TElem, g2: Gen, cv: &TauCoef, t: i32, eg: &TElem) {
+    /// Adds $c \cdot E$ at the powers of $\tau$ from `lowest` to `out`, for `cv` the coefficient
+    /// of the cell `g2` in an element of total degree `t` and `eg` the element $E$ of total
+    /// degree that of `g2`.
+    fn left_one(&self, out: &mut TElem, g2: Gen, cv: &TauCoef, t: i32, lowest: u32, eg: &TElem) {
         let lift = self.lift;
         let max_pow = self.max_pow;
         let mut acc: Vec<Option<FpVector>> = Vec::new();
@@ -2254,16 +2290,18 @@ impl<'a> Orders<'a> {
                         if p1 + p2 > max_pow {
                             continue;
                         }
+                        let from = lowest.saturating_sub(p1 + p2);
                         for (i2, _) in v2.iter_nonzero() {
-                            let terms =
-                                row[i2].get_or_init(|| product(lift, max_pow, dc, i1, dw, i2));
-                            for &(idx, k) in terms.iter() {
+                            let terms = row[i2].get_or_init(|| product(lift, dc, i1, dw, i2));
+                            let start = terms.partition_point(|&(_, k)| k < from);
+                            for &(idx, k) in &terms[start..] {
                                 let pow = p1 + p2 + k;
-                                if pow <= max_pow {
-                                    acc[pow as usize]
-                                        .get_or_insert_with(|| FpVector::new(TWO, dim))
-                                        .add_basis_element(idx, 1);
+                                if pow > max_pow {
+                                    break;
                                 }
+                                acc[pow as usize]
+                                    .get_or_insert_with(|| FpVector::new(TWO, dim))
+                                    .add_basis_element(idx, 1);
                             }
                         }
                     }
@@ -2282,13 +2320,19 @@ impl<'a> Orders<'a> {
         if m == 0 || m > g.0 as usize || (m / 2) as u32 > self.max_pow {
             return Arc::default();
         }
-        if let Some(v) = self.memo.get(&(m, g)) {
-            return Arc::clone(&v);
+        let prev = self.memo.get(&(m, g)).map(|v| (Arc::clone(&v.0), v.1));
+        if let Some((v, exact)) = &prev {
+            if *exact == self.max_pow {
+                return Arc::clone(v);
+            }
         }
+        let lowest = prev.as_ref().map_or(0, |(_, exact)| exact + 1);
         self.touched.insert(g);
         let t = gen_degree(&g);
-        let out = if let Some(act) = self.act.filter(|_| m >= 2 && g.2.iter().any(|&x| x > 0)) {
-            self.transported(act, m, g)
+        let new = if let Some(act) = self.act.filter(|_| m >= 2 && g.2.iter().any(|&x| x > 0)) {
+            self.transported_from(act, m, g, lowest)
+        } else if m == 1 && lowest > 0 {
+            TElem::default()
         } else if m == 1 {
             let mut e = TElem::default();
             for &(r1, g1) in (self.d1)(g).iter() {
@@ -2302,7 +2346,7 @@ impl<'a> Orders<'a> {
             let mut arg = TElem::default();
             for i in 1..m {
                 let inner = self.d(m - i, g);
-                let term = self.left(&inner, t, |s, g2| s.d(i, g2));
+                let term = self.left(&inner, t, lowest, |s, g2| s.d(i, g2));
                 for (g3, c) in term {
                     for (pow, w) in c {
                         add_tau(&mut arg, g3, pow, &w);
@@ -2323,7 +2367,7 @@ impl<'a> Orders<'a> {
                 let one: TElem = [(gi, [(0u32, u)].into_iter().collect())]
                     .into_iter()
                     .collect();
-                let term = self.left(&one, t, |s, g2| s.d(m, g2));
+                let term = self.left(&one, t, lowest, |s, g2| s.d(m, g2));
                 for (g3, c) in term {
                     for (pow, w) in c {
                         add_tau(&mut arg, g3, pow, &w);
@@ -2348,8 +2392,20 @@ impl<'a> Orders<'a> {
             });
             out
         };
+        let out = match prev {
+            Some((old, _)) => {
+                let mut out = (*old).clone();
+                for (g2, c) in new {
+                    for (pow, w) in c {
+                        add_tau(&mut out, g2, pow, &w);
+                    }
+                }
+                out
+            }
+            None => new,
+        };
         let out = Arc::new(out);
-        self.memo.insert((m, g), Arc::clone(&out));
+        self.memo.insert((m, g), (Arc::clone(&out), self.max_pow));
         out
     }
 
@@ -2380,6 +2436,11 @@ impl<'a> Orders<'a> {
     /// \gamma_{K'})$ for each split $R = R_1 + R_2$ and each $\gamma_{K'}$ in
     /// $\chi(P(R_2)) \gamma_K$.
     pub fn transported(&self, act: &ActFn<'_>, m: usize, g: Gen) -> TElem {
+        self.transported_from(act, m, g, 0)
+    }
+
+    /// The terms of [`Self::transported`] at the powers of $\tau$ from `lowest`.
+    fn transported_from(&self, act: &ActFn<'_>, m: usize, g: Gen, lowest: u32) -> TElem {
         let algebra = &self.lift.algebra;
         let x = (g.0, g.1, Default::default());
         let grouped = self.grouped(m, x);
@@ -2392,7 +2453,7 @@ impl<'a> Orders<'a> {
                     continue;
                 }
                 let p1: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
-                for &(g2, pow, q) in terms.iter() {
+                for &(g2, pow, q) in terms.iter().filter(|x| x.1 >= lowest) {
                     let mut c = MilnorBasisElement {
                         q_part: q,
                         p_part: PPart::from_slice(&p1),
@@ -2510,10 +2571,10 @@ impl<'a> Orders<'a> {
         for e in self.memo.iter() {
             let ((m, g), v) = (e.key(), e.value());
             let len: u32 = g.2.iter().map(|&x| x as u32).sum();
-            let terms: usize = v
-                .values()
-                .map(|c| c.values().map(|w| w.iter_nonzero().count()).sum::<usize>())
-                .sum();
+            let terms: usize =
+                v.0.values()
+                    .map(|c| c.values().map(|w| w.iter_nonzero().count()).sum::<usize>())
+                    .sum();
             let x = out.entry((*m, len)).or_default();
             x.0 += 1;
             x.1 += terms;

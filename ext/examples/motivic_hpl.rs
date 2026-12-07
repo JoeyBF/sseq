@@ -9,7 +9,7 @@ use ext::{
         Complex, NEVER, OpTables, Reduced, ScaledExt, Space, StreamedBackbone, cancel_pairs,
         needed_operations, pullback_column, set_keep_combos,
     },
-    koszul_lift::{ActFn, Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
+    koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
     save::ZarrSaveStore,
     tau_lift::Gen,
@@ -18,15 +18,13 @@ use fp::matrix::SparseWorkspace;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
-/// The shifts `ctau_scale` builds its tables for; only the coboundary is read here.
-const SHIFTS: [u128; 1] = [0];
-
 /// A space of cochains read at one level: filtration, weight, level.
 type Key = (i32, i32, i32);
 
-/// The cell of the cochain at `pos` of `space` (filtration `a`) read at level `k`.
-fn cell(q: &QAlgebra, space: &Space, a: i32, pos: u32, k: i32) -> Gen {
-    let (_, t, i, m, level): (usize, u16, u32, CtauMono, u16) = space.decode(q, pos);
+/// The cell of the cochain at `pos` of `space` (filtration `a`) read at level `k`, and the cell
+/// of the complex it is on.
+fn cell(q: &QAlgebra, space: &Space, a: i32, pos: u32, k: i32) -> (Gen, usize) {
+    let (c, t, i, m, level): (usize, u16, u32, CtauMono, u16) = space.decode(q, pos);
     let mut g: Gen = (a, (t as i32, i), Default::default());
     g.2[0] = (k - level as i32) as u16;
     for (j, &e) in m.iter().enumerate() {
@@ -34,18 +32,19 @@ fn cell(q: &QAlgebra, space: &Space, a: i32, pos: u32, k: i32) -> Gen {
             g.2[j + 1] = e;
         }
     }
-    g
+    (g, c)
 }
 
-/// The position of a cell in `space`, if its $q_0$-free part is a monomial of it.
-fn position(q: &QAlgebra, space: &Space, g: &Gen) -> u32 {
+/// The position of a cell on cell `c` of the complex in `space`, if its $q_0$-free part is a
+/// monomial of it.
+fn position(q: &QAlgebra, space: &Space, g: &Gen, c: usize) -> u32 {
     let mut m: CtauMono = Default::default();
     for j in 1..g.2.len() {
         if g.2[j] > 0 {
             m[j - 1] = g.2[j];
         }
     }
-    space.pos(q, 0, g.1.0 as u16, g.1.1, &m)
+    space.pos(q, c, g.1.0 as u16, g.1.1, &m)
 }
 
 /// The resident memory of this process, in GB.
@@ -74,8 +73,6 @@ struct Hpl<'a> {
     ext: &'a ScaledExt,
     lift: &'a KoszulLift,
     source: &'a D1Source<'a, SavedBackbone>,
-    d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
-    act: &'a ActFn<'a>,
     orders: Orders<'a>,
     /// The terms of $D(x \otimes 1)$ with $\tau^e$, $e \ge 1$, for each classical generator.
     bases: FxHashMap<(i32, (i32, u32)), Arc<Prepared>>,
@@ -96,7 +93,7 @@ impl Hpl<'_> {
     /// truncation above a power leaves the terms up to it exact.
     fn raise(&mut self, cap: u32) {
         if cap > self.cap {
-            self.orders = Orders::new(self.lift, self.d1, cap).with_transport(self.act);
+            self.orders.raise(cap);
             self.bases.clear();
             self.cap = cap;
         }
@@ -139,28 +136,48 @@ impl Hpl<'_> {
         let tgt = self.space(a, u);
         let mut by_power: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
         let end = if k < 0 { 0 } else { tgt.level_end(k as usize) };
-        let cells: Vec<Gen> = (0..end as u32)
+        let placed: Vec<(Gen, usize)> = (0..end as u32)
             .map(|p| cell(self.q, &tgt, a, p, k))
             .collect();
+        let cells: Vec<Gen> = placed.iter().map(|x| x.0).collect();
         let clock = Instant::now();
         self.fill_bases(&cells);
         self.timers[0] += clock.elapsed();
         let clock = Instant::now();
         self.transported += cells.len();
-        let moved: Vec<Vec<(Gen, u32)>> = {
+        // A term of $D$ reaches the cochains on the same cell, and through each action of the
+        // complex into this cell, those on the cell it comes from.
+        let moved: Vec<Vec<((Gen, usize), u32)>> = {
             use maybe_rayon::prelude::*;
-            let (lift, source, bases) = (self.lift, self.source, &self.bases);
-            cells
+            let (lift, source, bases, cx) = (self.lift, self.source, &self.bases, &self.cx);
+            placed
                 .as_slice()
                 .into_maybe_par_iter()
-                .map(|g| lift.transport_prepared(source, &bases[&(g.0, g.1)], *g))
+                .map(|&(g, c)| {
+                    let prep = &bases[&(g.0, g.1)];
+                    let mut v: Vec<((Gen, usize), u32)> = lift
+                        .transport_prepared(source, prep, g)
+                        .into_iter()
+                        .map(|(g2, f)| ((g2, c), f))
+                        .collect();
+                    for &(r, c_from, c_to) in &cx.actions {
+                        if c_to == c {
+                            v.extend(
+                                lift.transport_prepared_less(source, prep, g, r)
+                                    .into_iter()
+                                    .map(|(g2, f)| ((g2, c_from), f)),
+                            );
+                        }
+                    }
+                    v
+                })
                 .collect()
         };
         self.timers[1] += clock.elapsed();
         let clock = Instant::now();
         for (p, (g, terms)) in cells.iter().zip(moved).enumerate() {
             let p = p as u32;
-            for (g2, f) in terms {
+            for ((g2, c2), f) in terms {
                 if f == 0 {
                     continue;
                 }
@@ -170,7 +187,7 @@ impl Hpl<'_> {
                     a - 2 * f as i32 - 1,
                     "delta_{f} of {g:?} reached {g2:?}"
                 );
-                let sp = position(self.q, &src, &g2);
+                let sp = position(self.q, &src, &g2, c2);
                 by_power
                     .entry(f)
                     .or_default()
@@ -400,6 +417,17 @@ fn main() -> anyhow::Result<()> {
     }
     let n_e1 = max_n + 1;
     let max_s = max_n + 2;
+    // HPL_CX=Ceta computes Ext of the cofiber of eta, on the resolution of the sphere tensored
+    // with it.
+    let cx = match std::env::var("HPL_CX").as_deref() {
+        Ok("Ceta") => Complex::hopf("Ceta", 0),
+        Ok(other) => anyhow::bail!("HPL_CX={other}: only Ceta is known"),
+        Err(_) => Complex::sphere(),
+    };
+    // The coboundary's operations, and each with a cell action taken off.
+    let shifts: Vec<u128> = std::iter::once(0)
+        .chain(cx.actions.iter().map(|x| x.0))
+        .collect();
 
     // E_1 with the source combination of every column.
     set_keep_combos(true);
@@ -415,12 +443,12 @@ fn main() -> anyhow::Result<()> {
         &q,
         Some(&needed_operations(
             bb.operations(ScaledExt::reach(n_e1)),
-            &SHIFTS,
+            &shifts,
         )),
         q_degree,
     );
     q.clear_memo();
-    let ext = ScaledExt::new(&q, &bb, &tables, Complex::sphere(), n_e1);
+    let ext = ScaledExt::new(&q, &bb, &tables, cx.clone(), n_e1);
     eprintln!(
         "E_1: {} towers, {:.1?}, rss {:.1} GB",
         ext.num_towers(),
@@ -443,12 +471,10 @@ fn main() -> anyhow::Result<()> {
     let mut hpl = Hpl {
         q: &q,
         bb: &bb,
-        cx: Complex::sphere(),
+        cx,
         ext: &ext,
         lift: &lift,
         source: &source,
-        d1: &d1,
-        act: &act,
         orders: Orders::new(&lift, &d1, first).with_transport(&act),
         bases: FxHashMap::default(),
         transposed: FxHashMap::default(),
