@@ -84,6 +84,9 @@ struct Hpl<'a> {
     transposed: FxHashMap<(Key, u32), Arc<FxHashMap<u32, Vec<u32>>>>,
     /// Cells transported.
     transported: usize,
+    /// Wall time in computing $D(x \otimes 1)$ for classical generators, in transporting it to
+    /// cells, and in sorting the transported terms into tables.
+    timers: [std::time::Duration; 3],
     /// The power of $\tau$ `orders` and `bases` are exact to.
     cap: u32,
 }
@@ -139,7 +142,10 @@ impl Hpl<'_> {
         let cells: Vec<Gen> = (0..end as u32)
             .map(|p| cell(self.q, &tgt, a, p, k))
             .collect();
+        let clock = Instant::now();
         self.fill_bases(&cells);
+        self.timers[0] += clock.elapsed();
+        let clock = Instant::now();
         self.transported += cells.len();
         let moved: Vec<Vec<(Gen, u32)>> = {
             use maybe_rayon::prelude::*;
@@ -150,6 +156,8 @@ impl Hpl<'_> {
                 .map(|g| lift.transport_prepared(source, &bases[&(g.0, g.1)], *g))
                 .collect()
         };
+        self.timers[1] += clock.elapsed();
+        let clock = Instant::now();
         for (p, (g, terms)) in cells.iter().zip(moved).enumerate() {
             let p = p as u32;
             for (g2, f) in terms {
@@ -178,6 +186,7 @@ impl Hpl<'_> {
             t.retain(|_, v| !v.is_empty());
             self.transposed.insert((key, f), Arc::new(t));
         }
+        self.timers[2] += clock.elapsed();
         for f in 1..=self.cap.max(e) {
             self.transposed
                 .entry((key, f))
@@ -444,6 +453,7 @@ fn main() -> anyhow::Result<()> {
         bases: FxHashMap::default(),
         transposed: FxHashMap::default(),
         transported: 0,
+        timers: Default::default(),
         cap: first,
     };
     eprintln!("lift setup: {:.1?}", begin.elapsed());
@@ -496,11 +506,12 @@ fn main() -> anyhow::Result<()> {
         hpl.prepare(keys);
         eprintln!(
             "  tables for {} elements: {} cells transported, chi actions (since cleared, \
-             clears) {:?}, {:.1?}",
+             clears) {:?}, {:.1?} (bases, transport, sorting: {:.1?})",
             xs.len(),
             hpl.transported,
             hpl.source.act_stats(),
-            begin.elapsed()
+            begin.elapsed(),
+            hpl.timers
         );
         let hpl: &Hpl = hpl;
         let found: Vec<(usize, Vec<(u32, u32)>)> = xs
