@@ -625,8 +625,10 @@ fn main() -> anyhow::Result<()> {
         // whose cocycles are known to be cocycles only to a power. Of those next to an excess,
         // the ones known to the least power get one power more: once the classes of low order
         // are found the classical count settles the rest, which would cost the lift at high
-        // powers to decide. A cell at weight w_c in the cocycle of a class at weight w enters it
-        // with tau^{w_c - w}, so it needs that much less, and none past the powers it can have.
+        // powers to decide. The cells raised are all those whose differentials entered the
+        // reduction of the cocycle, even if they cancelled from it, since the power it is known
+        // to is the least of theirs. A cell at weight w_c enters a class at weight w with
+        // tau^{w_c - w}, so it needs that much less, and none past the powers it can have.
         let mut open: FxHashMap<(i32, i32), Vec<&TauClass>> = FxHashMap::default();
         for c in &tau_ext.classes {
             if c.order.is_none() && c.known_out != u32::MAX {
@@ -651,7 +653,7 @@ fn main() -> anyhow::Result<()> {
             if c.order.is_some() || !chosen.contains(&(c.h, c.t, c.cell as i32)) {
                 continue;
             }
-            for &x in &c.rep {
+            for &x in &c.touched {
                 let x = x as usize;
                 let reach = ((deg[x] - 2 * weight[x]).max(0) / 2) as u32;
                 let need = (c.known_out + 1)

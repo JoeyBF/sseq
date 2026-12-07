@@ -120,6 +120,9 @@ pub struct TauClass {
     pub cell: u32,
     /// A cocycle: the cells of weight at least `w`, each with $\tau^{w(c) - w}$.
     pub rep: Vec<u32>,
+    /// For a class with no order, every cell whose differential entered the reduction of its
+    /// cocycle, cancelled or not: the powers [`Self::known_out`] is limited by are theirs.
+    pub touched: Vec<u32>,
 }
 
 impl TauClass {
@@ -312,7 +315,7 @@ impl TauExt {
             pairs: Vec<(u32, u32, Vec<u32>)>,
             /// Zero columns: (source position, cocycle as positions in (h, t), the power of tau
             /// above its weight through which it is known to be a cocycle).
-            zeros: Vec<(u32, Vec<u32>, u32)>,
+            zeros: Vec<(u32, Vec<u32>, u32, Vec<u32>)>,
         }
         let keys: Vec<(i32, i32)> = bidegrees.keys().copied().collect();
         let reduced: FxHashMap<(i32, i32), Reduced> = keys
@@ -324,6 +327,8 @@ impl TauExt {
                 let mut pivots: FxHashMap<u32, (Vec<u32>, u32, u32)> = FxHashMap::default();
                 // For zero columns, the additions made, to recover the cocycle.
                 let mut sources_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                // For the same columns, the union of the positions whose columns were added.
+                let mut touched_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
                 let mut out = Reduced {
                     pairs: Vec::new(),
                     zeros: Vec::new(),
@@ -350,14 +355,19 @@ impl TauExt {
                     let (col, added, first) = reduce(col, &pivots, true, first);
                     // The cocycle V_i = i + Σ V of the columns added.
                     let mut v = vec![i as u32];
+                    let mut touched = vec![i as u32];
                     for s in added {
                         v = xor_sorted(&v, &sources_of[&s]);
+                        touched.extend_from_slice(&touched_of[&s]);
                     }
+                    touched.sort_unstable();
+                    touched.dedup();
                     match col.last() {
                         Some(&low) => {
                             out.pairs.push((low, i as u32, col.clone()));
                             pivots.insert(low, (col, i as u32, first));
                             sources_of.insert(i as u32, v);
+                            touched_of.insert(i as u32, touched);
                         }
                         None => {
                             // Known through the weight below the first position not known.
@@ -373,7 +383,7 @@ impl TauExt {
                             // least 0.
                             let reach = ((t - 2 * weight[c as usize]).max(0) / 2) as u32;
                             let known = if known >= reach { u32::MAX } else { known };
-                            out.zeros.push((i as u32, v, known));
+                            out.zeros.push((i as u32, v, known, touched));
                         }
                     }
                 }
@@ -401,8 +411,8 @@ impl TauExt {
                         .unwrap_or_default();
                     p.zeros
                         .iter()
-                        .filter(|(pos, _, known)| *known != u32::MAX && !hit.contains(pos))
-                        .map(|(pos, _, known)| {
+                        .filter(|(pos, _, known, _)| *known != u32::MAX && !hit.contains(pos))
+                        .map(|(pos, _, known, _)| {
                             let w = weight[cells[*pos as usize] as usize];
                             (w, *known, ((t - 2 * w).max(0) / 2) as u32)
                         })
@@ -414,7 +424,7 @@ impl TauExt {
             for &(_, src, _) in &r.pairs {
                 b.fate[src as usize] = Some(Fate::Negative);
             }
-            for (pos, v, known_out) in &r.zeros {
+            for (pos, v, known_out, touched) in &r.zeros {
                 let c = b.cells[*pos as usize];
                 let w = weight[c as usize];
                 let (order, rep_pos) = match incoming.get(pos) {
@@ -453,6 +463,11 @@ impl TauExt {
                     },
                     cell: c,
                     rep,
+                    touched: if order == u32::MAX {
+                        touched.iter().map(|&p| b.cells[p as usize]).collect()
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
         }
