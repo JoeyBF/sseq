@@ -109,6 +109,13 @@ pub struct TauClass {
     pub w: i32,
     /// The $\tau$-torsion order, `None` for $\tau$-free.
     pub order: Option<u32>,
+    /// For a class with no order, the power of $\tau$ through which that is decided:
+    /// `u32::MAX` if it is $\tau$-free, else $P$ for a class that is $\tau$-free or of order
+    /// above $P$, the differentials out of it or into it being known only to $\tau^P$.
+    pub known: u32,
+    /// For a class with no order, the power of $\tau$ through which the differential out of
+    /// its cocycle is known to vanish, `u32::MAX` for every power it can have.
+    pub known_out: u32,
     /// The cell (generator number) at which the class is born.
     pub cell: u32,
     /// A cocycle: the cells of weight at least `w`, each with $\tau^{w(c) - w}$.
@@ -160,28 +167,30 @@ pub struct TauExt {
     deg: Vec<i32>,
 }
 
-/// Reduces a sparse column (sorted positions, pivot its largest) against `pivots`, dropping
-/// the positions below `first` after each addition; returns the reduced column and the columns
-/// added.
+/// Reduces a sparse column (sorted positions, pivot its largest), known at the positions from
+/// `first` on, against `pivots`, each known from its own first position: a sum is known where
+/// both terms are, and the positions not known are dropped after each addition. Returns the
+/// reduced column, the columns added and the first position it is known at.
 fn reduce(
     mut col: Vec<u32>,
-    pivots: &FxHashMap<u32, (Vec<u32>, u32)>,
+    pivots: &FxHashMap<u32, (Vec<u32>, u32, u32)>,
     track: bool,
-    first: u32,
-) -> (Vec<u32>, Vec<u32>) {
+    mut first: u32,
+) -> (Vec<u32>, Vec<u32>, u32) {
     let mut added = Vec::new();
     col.retain(|&p| p >= first);
     while let Some(&low) = col.last() {
-        let Some((other, src)) = pivots.get(&low) else {
+        let Some((other, src, other_first)) = pivots.get(&low) else {
             break;
         };
         col = xor_sorted(&col, other);
+        first = first.max(*other_first);
         col.retain(|&p| p >= first);
         if track {
             added.push(*src);
         }
     }
-    (col, added)
+    (col, added, first)
 }
 
 /// The symmetric difference of two sorted lists.
@@ -236,15 +245,15 @@ impl TauExt {
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
     ) -> Self {
-        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, &|_, _| u32::MAX)
+        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, &|_| u32::MAX)
     }
 
-    /// [`Self::from_complex`] with $\delta$ out of each $(h, t)$ known only modulo
-    /// $\tau^{P + 1}$ for $P$ = `max_pow(h, t)`: the reduction of $(h, t)$ keeps only the terms
-    /// within that power, so the classes of $(h + 1, t)$ it hits have their orders up to $P$,
-    /// one of order above it is reported $\tau$-free, and a cochain whose differential starts
-    /// above it is taken for a cocycle. The differential preserves $t$ and raises $h$ by one,
-    /// so each $(h, t)$ is reduced on its own.
+    /// [`Self::from_complex`] with $\delta$ of each cell `c` known only modulo $\tau^{P + 1}$
+    /// for $P$ = `max_pow(c)`. Every column carries the power it is known to: a sum of columns
+    /// is known to the lesser, the terms above it are dropped, and an order is read off only
+    /// where it is known. A cocycle not hit within the powers known has
+    /// [`TauClass::known`] below `u32::MAX`. The differential preserves $t$ and raises $h$ by
+    /// one, so each $(h, t)$ is reduced on its own.
     ///
     /// # Panics
     ///
@@ -255,7 +264,7 @@ impl TauExt {
         deg: Vec<i32>,
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
-        max_pow: &(dyn Fn(i32, i32) -> u32 + Sync),
+        max_pow: &(dyn Fn(u32) -> u32 + Sync),
     ) -> Self {
         use maybe_rayon::prelude::*;
         let n = weight.len();
@@ -301,8 +310,9 @@ impl TauExt {
         struct Reduced {
             /// (low position in (h+1, t), source position in (h, t), reduced column).
             pairs: Vec<(u32, u32, Vec<u32>)>,
-            /// Zero columns: (source position, cocycle as positions in (h, t)).
-            zeros: Vec<(u32, Vec<u32>)>,
+            /// Zero columns: (source position, cocycle as positions in (h, t), the power of tau
+            /// above its weight through which it is known to be a cocycle).
+            zeros: Vec<(u32, Vec<u32>, u32)>,
         }
         let keys: Vec<(i32, i32)> = bidegrees.keys().copied().collect();
         let reduced: FxHashMap<(i32, i32), Reduced> = keys
@@ -311,7 +321,7 @@ impl TauExt {
             .map(|(h, t)| {
                 let here = &bidegrees[&(h, t)];
                 let next = bidegrees.get(&(h + 1, t));
-                let mut pivots: FxHashMap<u32, (Vec<u32>, u32)> = FxHashMap::default();
+                let mut pivots: FxHashMap<u32, (Vec<u32>, u32, u32)> = FxHashMap::default();
                 // For zero columns, the additions made, to recover the cocycle.
                 let mut sources_of: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
                 let mut out = Reduced {
@@ -329,15 +339,15 @@ impl TauExt {
                     col.sort_unstable();
                     // The targets within tau^max_pow of c: next is sorted by decreasing weight.
                     let first = match next {
-                        Some(nb) if max_pow(h, t) != u32::MAX => {
-                            let top = weight[c as usize] as i64 + max_pow(h, t) as i64;
+                        Some(nb) if max_pow(c) != u32::MAX => {
+                            let top = weight[c as usize] as i64 + max_pow(c) as i64;
                             nb.cells
                                 .partition_point(|&g| weight[g as usize] as i64 > top)
                                 as u32
                         }
                         _ => 0,
                     };
-                    let (col, added) = reduce(col, &pivots, true, first);
+                    let (col, added, first) = reduce(col, &pivots, true, first);
                     // The cocycle V_i = i + Σ V of the columns added.
                     let mut v = vec![i as u32];
                     for s in added {
@@ -346,10 +356,25 @@ impl TauExt {
                     match col.last() {
                         Some(&low) => {
                             out.pairs.push((low, i as u32, col.clone()));
-                            pivots.insert(low, (col, i as u32));
+                            pivots.insert(low, (col, i as u32, first));
                             sources_of.insert(i as u32, v);
                         }
-                        None => out.zeros.push((i as u32, v)),
+                        None => {
+                            // Known through the weight below the first position not known.
+                            let known = match next {
+                                Some(nb) if first > 0 => {
+                                    (weight[nb.cells[first as usize - 1] as usize]
+                                        - weight[c as usize]
+                                        - 1) as u32
+                                }
+                                _ => u32::MAX,
+                            };
+                            // A differential of tau^e lowers the level t - 2w by 2e, to at
+                            // least 0.
+                            let reach = ((t - 2 * weight[c as usize]).max(0) / 2) as u32;
+                            let known = if known >= reach { u32::MAX } else { known };
+                            out.zeros.push((i as u32, v, known));
+                        }
                     }
                 }
                 ((h, t), out)
@@ -366,11 +391,30 @@ impl TauExt {
                 .map(|p| p.pairs.iter().map(|(l, s, c)| (*l, (*s, c))).collect())
                 .unwrap_or_default();
             let prev_cells: Option<Vec<u32>> = bidegrees.get(&(h - 1, t)).map(|b| b.cells.clone());
+            // The cocycles of (h - 1, t) not hit and known only to a power: (weight, power,
+            // reach). One may yet hit a cell of (h, t) above that power and within its reach.
+            let open: Vec<(i32, u32, u32)> = match (reduced.get(&(h - 1, t)), &prev_cells) {
+                (Some(p), Some(cells)) => {
+                    let hit: rustc_hash::FxHashSet<u32> = reduced
+                        .get(&(h - 2, t))
+                        .map(|q| q.pairs.iter().map(|(l, _, _)| *l).collect())
+                        .unwrap_or_default();
+                    p.zeros
+                        .iter()
+                        .filter(|(pos, _, known)| *known != u32::MAX && !hit.contains(pos))
+                        .map(|(pos, _, known)| {
+                            let w = weight[cells[*pos as usize] as usize];
+                            (w, *known, ((t - 2 * w).max(0) / 2) as u32)
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
             let b = bidegrees.get_mut(&(h, t)).unwrap();
             for &(_, src, _) in &r.pairs {
                 b.fate[src as usize] = Some(Fate::Negative);
             }
-            for (pos, v) in &r.zeros {
+            for (pos, v, known_out) in &r.zeros {
                 let c = b.cells[*pos as usize];
                 let w = weight[c as usize];
                 let (order, rep_pos) = match incoming.get(pos) {
@@ -386,11 +430,27 @@ impl TauExt {
                 }
                 let rep: Vec<u32> = rep_pos.iter().map(|&p| b.cells[p as usize]).collect();
                 b.fate[*pos as usize] = Some(Fate::Class(classes.len() as u32));
+                let mut known = u32::MAX;
+                if order == u32::MAX {
+                    known = *known_out;
+                    for &(w2, k2, reach) in &open {
+                        let e = w - w2;
+                        if e > k2 as i32 && e <= reach as i32 {
+                            known = known.min(k2);
+                        }
+                    }
+                }
                 classes.push(TauClass {
                     h,
                     t,
                     w,
                     order: (order != u32::MAX).then_some(order),
+                    known,
+                    known_out: if order == u32::MAX {
+                        *known_out
+                    } else {
+                        u32::MAX
+                    },
                     cell: c,
                     rep,
                 });
