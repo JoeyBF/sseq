@@ -249,7 +249,7 @@ fn lazy(
     // first, a few filtrations at a time, which holds them unfiltered.
     let from_monomials = quotient >= 2 || max_k.is_some();
     let start = Instant::now();
-    let tables = if from_monomials {
+    let mut tables = if from_monomials {
         OpTables::new(&q, None, q_degree)
     } else {
         let reach = ScaledExt::reach(max_n);
@@ -286,6 +286,14 @@ fn lazy(
         start.elapsed().as_secs_f64(),
         peak_gb()
     );
+    if transposed && ext::ctau_dual::by_levels() {
+        let start = Instant::now();
+        tables.reorder_by_drop(&q);
+        eprintln!(
+            "tables sorted by levels dropped: {:.1} s",
+            start.elapsed().as_secs_f64()
+        );
+    }
     if from_monomials {
         // nearly every term of the backbone acts on nothing held: tell before unpacking it
         let degree = source.max_operation_degree();

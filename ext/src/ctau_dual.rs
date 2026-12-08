@@ -204,6 +204,17 @@ static LEVELS_AHEAD: std::sync::LazyLock<u16> = std::sync::LazyLock::new(|| {
         .unwrap_or(0)
 });
 
+/// Whether a reduction level by level builds every row on its own level before the first level,
+/// `CTAU_OWN_FIRST` (1 by default): fewer visits of each block for no more entries.
+static OWN_FIRST: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("CTAU_OWN_FIRST").map_or(true, |v| v != "0"));
+
+/// Whether the export reduces level by level (`CTAU_BY_LEVELS=1`), and so needs its tables
+/// sorted by levels dropped ([`OpTables::reorder_by_drop`]).
+pub fn by_levels() -> bool {
+    *BY_LEVELS
+}
+
 /// The reduced rows of a coboundary, as functionals on its source space.
 enum Rows {
     /// Whole, with positions counted from the end of the source space.
@@ -498,6 +509,16 @@ impl Step<'_> {
                 .map(|p| p as u32)
                 .filter(|&p| !is_cleared(p))
         };
+        // Every row is read on its own level, and a block of the target has rows on many: so
+        // those are built at once, each block's terms walked once, and the levels then build
+        // only for the rows that go deeper.
+        if *OWN_FIRST {
+            needs.extend(
+                (0..src.levels().min(tgt.levels()))
+                    .flat_map(|level| joining(level).map(move |p| (p, level as u16))),
+            );
+            stats.built_entries += timed(Phase::Build, || lv.ensure(self, src, tgt, &mut needs));
+        }
         for level in 0..src.levels() {
             let l = level as u16;
             let mut now: Vec<(u32, Vec<u32>)> = joining(level).map(|p| (p, vec![p])).collect();
@@ -1107,11 +1128,10 @@ pub fn export(
         towers: FxHashMap::default(),
     };
     let cpu_start = cpu_secs();
-    if *BY_LEVELS {
-        let start = std::time::Instant::now();
-        tables.prepare_by_drop(q);
-        eprintln!("tables by drop: {:.1} s", start.elapsed().as_secs_f64());
-    }
+    anyhow::ensure!(
+        *BY_LEVELS == tables.is_by_drop(),
+        "the tables must be sorted by levels dropped exactly when CTAU_BY_LEVELS=1"
+    );
     let min_a = cx.min_a();
     // the lowest source filtration read at weight u
     let a_lo = |u: i32| (2 * u - max_n - 1).max(min_a);
