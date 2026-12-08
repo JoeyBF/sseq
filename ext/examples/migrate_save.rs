@@ -555,6 +555,7 @@ fn secondary(
 ) -> anyhow::Result<()> {
     let check = pass.check;
     let mut mismatches = vec![];
+    let mut stale = 0;
     let mut count = 0;
     pass.scan(zarr, SaveKind::SecondaryComposite, |c, data| {
         let g = BidegreeGenerator::n_s(c[0], c[1], c[2] as usize);
@@ -564,20 +565,6 @@ fn secondary(
         }
         if store.secondary_composite(g)?.as_deref() != Some(&data[..]) {
             mismatches.push(format!("secondary composite of {what} at {g}"));
-        }
-        Ok(())
-    })?;
-    pass.scan(zarr, SaveKind::SecondaryIntermediate, |c, data| {
-        let g = BidegreeGenerator::n_s(c[0], c[1], c[2] as usize);
-        let dims = dims.context("secondary intermediates need the module spec")?;
-        let dim = u64::from_le_bytes(data[..8].try_into()?) as usize;
-        let v = FpVector::from_bytes(dims.p, dim, &mut &data[8..])?;
-        count += 1;
-        if !check {
-            return store.write_secondary_intermediate(g, &v);
-        }
-        if store.secondary_intermediate(g)? != Some(v) {
-            mismatches.push(format!("secondary intermediate of {what} at {g}"));
         }
         Ok(())
     })?;
@@ -602,7 +589,28 @@ fn secondary(
         }
         Ok(())
     })?;
+    pass.scan(zarr, SaveKind::SecondaryIntermediate, |c, data| {
+        let g = BidegreeGenerator::n_s(c[0], c[1], c[2] as usize);
+        let dims = dims.context("secondary intermediates need the module spec")?;
+        let dim = u64::from_le_bytes(data[..8].try_into()?) as usize;
+        let v = FpVector::from_bytes(dims.p, dim, &mut &data[8..])?;
+        // An intermediate only matters until the homotopy at its bidegree is done; the store
+        // drops it then, so one left beside a finished homotopy is not converted.
+        if store.has_secondary_homotopy(g.degree())? {
+            stale += 1;
+            return Ok(());
+        }
+        count += 1;
+        if !check {
+            return store.write_secondary_intermediate(g, &v);
+        }
+        if store.secondary_intermediate(g)? != Some(v) {
+            mismatches.push(format!("secondary intermediate of {what} at {g}"));
+        }
+        Ok(())
+    })?;
     pass.count("secondary", count);
+    pass.count("stale_intermediates", stale);
     pass.mismatches.extend(mismatches);
     Ok(())
 }
