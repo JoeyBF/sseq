@@ -588,6 +588,23 @@ impl SaveStore {
         ))
     }
 
+    /// The generator count of every committed step of this complex.
+    pub fn generator_counts(&self) -> anyhow::Result<Vec<(Bidegree, usize)>> {
+        self.flush()?;
+        let rows = self.db.query(Stmt::new(
+            "SELECT n, s, num_gens FROM bidegrees WHERE complex = ?",
+            vec![Value::Int(self.complex()?.id)],
+        ))?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    Bidegree::n_s(r[0].int()? as i32, r[1].int()? as i32),
+                    r[2].int()? as usize,
+                ))
+            })
+            .collect()
+    }
+
     /// The number of generators the step at `b` added, if it is saved.
     pub fn step_done(&self, b: Bidegree) -> anyhow::Result<Option<usize>> {
         let key = self.bidegree_key(b)?;

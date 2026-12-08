@@ -39,7 +39,8 @@ use fp::{prime::ValidPrime, vector::FpVector};
 use serde::Deserialize;
 use sseq::coordinates::{Bidegree, BidegreeGenerator};
 
-const USAGE: &str = "usage: migrate_save <zarr_dir> <save.db> [--keep-qi] [--max-stem N] [--check]";
+const USAGE: &str = "usage: migrate_save <zarr_dir> <save.db> [--keep-qi] [--max-stem N] \
+                     [--check] [--maps-only] [--maps-tar FILE.tar.zst]";
 
 /// The top-level arrays and groups the converter knows.
 const KNOWN: &[&str] = &[
@@ -124,6 +125,10 @@ struct Pass {
     check: bool,
     /// Rows above this stem are dropped.
     max_stem: i32,
+    /// Convert only maps, taking generator counts from the SQLite save.
+    maps_only: bool,
+    /// Read the maps from this `products/` tarball instead of the zarr directory.
+    maps_tar: Option<PathBuf>,
     rows: BTreeMap<&'static str, usize>,
     mismatches: Vec<String>,
     skipped: Vec<String>,
@@ -165,10 +170,13 @@ fn main() -> anyhow::Result<()> {
     ext::utils::init_logging()?;
     let mut args = std::env::args().skip(1);
     let (mut keep_qi, mut check, mut max_stem, mut paths) = (false, false, i32::MAX, vec![]);
+    let (mut maps_only, mut maps_tar) = (false, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--keep-qi" => keep_qi = true,
             "--check" => check = true,
+            "--maps-only" => maps_only = true,
+            "--maps-tar" => maps_tar = Some(PathBuf::from(args.next().context(USAGE)?)),
             "--max-stem" => {
                 max_stem = args.next().context(USAGE)?.parse().context(USAGE)?;
             }
@@ -227,12 +235,19 @@ fn main() -> anyhow::Result<()> {
     }
 
     let p = ValidPrime::new(prime);
-    let passes: &[bool] = if check { &[false, true] } else { &[false] };
+    // A tarball is read once; its maps are checked as they are written.
+    let passes: &[bool] = if check && maps_tar.is_none() {
+        &[false, true]
+    } else {
+        &[false]
+    };
     let mut failed = false;
     for &check in passes {
         let mut pass = Pass {
             check,
             max_stem,
+            maps_only,
+            maps_tar: maps_tar.clone(),
             ..Default::default()
         };
         let start = std::time::Instant::now();
@@ -297,8 +312,21 @@ fn run(
     pass: &mut Pass,
 ) -> anyhow::Result<()> {
     let mut gens = HashMap::new();
-    steps(zarr, store, kind, p, &mut gens, pass)?;
+    if pass.maps_only {
+        for (b, n) in store.generator_counts()? {
+            gens.insert((b.s(), b.t()), n);
+        }
+        anyhow::ensure!(
+            !gens.is_empty(),
+            "--maps-only needs a save that holds the resolution"
+        );
+    } else {
+        steps(zarr, store, kind, p, &mut gens, pass)?;
+    }
     let dims = spec.map(|spec| dims(spec, prefix, p, gens)).transpose()?;
+    if pass.maps_only {
+        return maps(zarr, store, dims.as_ref(), pass);
+    }
 
     let (check, mut kernels, mut mismatches) = (pass.check, 0, vec![]);
     pass.scan(zarr, SaveKind::Kernel, |c, data| {
@@ -325,9 +353,23 @@ fn run(
         pass,
     )?;
 
+    maps(zarr, store, dims.as_ref(), pass)
+}
+
+/// Convert the maps and homotopies, from the zarr directory or from the tarball.
+fn maps(
+    zarr: &ZarrSaveStore,
+    store: &SaveStore,
+    dims: Option<&Dims>,
+    pass: &mut Pass,
+) -> anyhow::Result<()> {
+    if let Some(tar) = pass.maps_tar.clone() {
+        let dims = dims.context("maps need the module spec to split their rows")?;
+        return tar_maps(&tar, store, dims, pass);
+    }
     let mut shifts = HashMap::new();
-    for name in subgroups(&zarr.group_fs_path().join("products"))? {
-        match map(zarr, store, dims.as_ref(), &name, pass) {
+    for name in map_names(&zarr.group_fs_path().join("products"), "")? {
+        match map(zarr, store, dims, &name, pass) {
             Ok(Some(shift)) => {
                 shifts.insert(name, shift);
             }
@@ -336,7 +378,7 @@ fn run(
         }
     }
     for name in subgroups(&zarr.group_fs_path().join("homotopies"))? {
-        if let Err(e) = homotopy(zarr, store, dims.as_ref(), &name, &shifts, pass) {
+        if let Err(e) = homotopy(zarr, store, dims, &name, &shifts, pass) {
             pass.skipped.push(format!("homotopy {name}: {e:#}"));
         }
     }
@@ -675,6 +717,210 @@ fn put_values(
     Ok(())
 }
 
+/// Write (or check) the map `name` from its chain-map rows, returning its inferred shift and its
+/// handle, or `None` if it has no rows.
+fn put_map(
+    store: &SaveStore,
+    dims: &Dims,
+    name: &str,
+    rows: &BTreeMap<(i32, i32), Vec<u8>>,
+    pass: &mut Pass,
+) -> anyhow::Result<Option<(Bidegree, SaveStore)>> {
+    let Some(&(s, n)) = rows.keys().next() else {
+        return Ok(None);
+    };
+    // The lowest row maps onto the bottom generator of `F_0`.
+    let bottom = (dims.min_degree..)
+        .take(1024)
+        .find(|&t| dims.gens.get(&(0, t)).is_some_and(|&g| g > 0))
+        .context("no generators at s = 0")?;
+    let shift = Bidegree::s_t(s, Bidegree::n_s(n, s).t() - bottom);
+    if let Some(named) = name_shift(name) {
+        anyhow::ensure!(
+            named == shift,
+            "its rows start at shift {shift}, but its name says {named}"
+        );
+    }
+    let values = split_rows(dims, rows, |b| b - shift)?;
+    let map = store.map(name, Some(store), shift)?;
+    put_values(&map, dims, &values, |b| b - shift, name, pass)?;
+    Ok(Some((shift, map)))
+}
+
+/// The bidegree of a map named by a monomial, `lin_ring/x_(n, s, i).x_(n, s, i)...`.
+fn name_shift(name: &str) -> Option<Bidegree> {
+    let mut shift = Bidegree::n_s(0, 0);
+    for factor in name.strip_prefix("lin_ring/")?.split('.') {
+        let inner = factor.strip_prefix("x_(")?.strip_suffix(')')?;
+        let mut parts = inner.split(", ").map(str::parse::<i32>);
+        let (Some(Ok(n)), Some(Ok(s)), Some(Ok(_)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        shift = shift + Bidegree::n_s(n, s);
+    }
+    Some(shift)
+}
+
+/// The maps under `dir`: groups that hold a `chain_map`, named by their path below `dir`, so that
+/// `products/lin_ring/x` is the map `lin_ring/x`.
+fn map_names(dir: &Path, prefix: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for name in subgroups(dir)? {
+        let path = dir.join(&name);
+        let full = format!("{prefix}{name}");
+        if path.join("chain_map").exists() {
+            out.push(full);
+        } else {
+            out.extend(map_names(&path, &format!("{full}/"))?);
+        }
+    }
+    Ok(out)
+}
+
+/// The map a tarball is in the middle of: its name, its rows, and the first error in its shards.
+type TarMap = (String, BTreeMap<(i32, i32), Vec<u8>>, Option<String>);
+
+/// Decode one shard file of a chain-map array, at shard index `(a, b)`, into rows keyed by
+/// `(s, n)`.
+///
+/// The arrays index `(n - N_MIN, s)` with shards of 8 by 8 elements, each a single `vlen-bytes`
+/// element followed by its crc32c; the shard index (offset and length per element, `u64::MAX`
+/// when absent) and the index's crc32c end the file.
+fn decode_shard(
+    bytes: &[u8],
+    a: u64,
+    b: u64,
+    rows: &mut BTreeMap<(i32, i32), Vec<u8>>,
+) -> anyhow::Result<()> {
+    const SIDE: u64 = 8;
+    const N_MIN: i64 = -1024;
+    let index_len = (SIDE * SIDE * 16) as usize;
+    anyhow::ensure!(
+        bytes.len() >= index_len + 4,
+        "shard of {} bytes",
+        bytes.len()
+    );
+    let (body, index) = bytes.split_at(bytes.len() - index_len - 4);
+    let (index, crc) = index.split_at(index_len);
+    anyhow::ensure!(
+        crc32c::crc32c(index).to_le_bytes() == crc,
+        "shard index fails its checksum"
+    );
+    let u64_at = |x: &[u8], i: usize| u64::from_le_bytes(x[i..i + 8].try_into().unwrap());
+    for i in 0..(SIDE * SIDE) as usize {
+        let (offset, len) = (u64_at(index, 16 * i), u64_at(index, 16 * i + 8));
+        if offset == u64::MAX {
+            continue;
+        }
+        let chunk = body
+            .get(offset as usize..(offset + len) as usize)
+            .context("shard element past the end")?;
+        anyhow::ensure!(chunk.len() >= 12, "shard element of {} bytes", chunk.len());
+        let (chunk, crc) = chunk.split_at(chunk.len() - 4);
+        anyhow::ensure!(
+            crc32c::crc32c(chunk).to_le_bytes() == crc,
+            "shard element fails its checksum"
+        );
+        let u32_at = |i: usize| u32::from_le_bytes(chunk[i..i + 4].try_into().unwrap()) as usize;
+        anyhow::ensure!(u32_at(0) == 1, "shard element holds {} values", u32_at(0));
+        let data = chunk
+            .get(8..8 + u32_at(4))
+            .context("truncated shard element")?;
+        if data.is_empty() {
+            continue;
+        }
+        let n = (a * SIDE + i as u64 / SIDE) as i64 + N_MIN;
+        let s = b * SIDE + i as u64 % SIDE;
+        rows.insert((s as i32, n as i32), data.to_vec());
+    }
+    Ok(())
+}
+
+/// Write a map read from a tarball, then read it back and compare.
+fn finish_tar_map(store: &SaveStore, dims: &Dims, map: TarMap, pass: &mut Pass) {
+    let (name, rows, err) = map;
+    if let Some(e) = err {
+        pass.skipped.push(format!("map {name}: {e}"));
+        return;
+    }
+    let result = put_map(store, dims, &name, &rows, pass).and_then(|written| {
+        let Some((shift, map)) = written else {
+            return Ok(());
+        };
+        let values = split_rows(dims, &rows, |b| b - shift)?;
+        let before = pass.mismatches.len();
+        pass.check = true;
+        let checked = put_values(&map, dims, &values, |b| b - shift, &name, pass);
+        pass.check = false;
+        // The read-back went over the same rows as the write.
+        *pass.rows.entry("map_rows").or_default() -= values.len();
+        checked?;
+        anyhow::ensure!(pass.mismatches.len() == before, "reads back differently");
+        pass.count("maps", 1);
+        Ok(())
+    });
+    if let Err(e) = result {
+        pass.skipped.push(format!("map {name}: {e:#}"));
+    }
+}
+
+/// Convert every chain map in a `.tar.zst` of a save's `products/` directory, reading it once
+/// and checking each map against the store as soon as it is written.
+fn tar_maps(tar: &Path, store: &SaveStore, dims: &Dims, pass: &mut Pass) -> anyhow::Result<()> {
+    let file = std::io::BufReader::new(std::fs::File::open(tar)?);
+    let mut archive = ::tar::Archive::new(zstd::stream::read::Decoder::new(file)?);
+    let mut current: Option<TarMap> = None;
+    let start = std::time::Instant::now();
+    let mut done = 0usize;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type() != ::tar::EntryType::Regular {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let Some((name, shard)) = path
+            .trim_start_matches("./")
+            .strip_prefix("products/")
+            .and_then(|rest| rest.split_once("/chain_map/c/"))
+        else {
+            continue;
+        };
+        let Some((a, b)) = shard
+            .split_once('/')
+            .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        else {
+            continue;
+        };
+        if current.as_ref().is_none_or(|c| c.0 != name) {
+            if let Some(map) = current.take() {
+                finish_tar_map(store, dims, map, pass);
+                done += 1;
+                if done.is_multiple_of(1000) {
+                    eprintln!("{done} maps in {:.0?}", start.elapsed());
+                }
+            }
+            current = Some((name.to_owned(), BTreeMap::new(), None));
+        }
+        let (_, rows, err) = current.as_mut().unwrap();
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+        // An interrupted task can leave an empty shard; it holds nothing.
+        if bytes.is_empty() || err.is_some() {
+            continue;
+        }
+        if let Err(e) = decode_shard(&bytes, a, b, rows) {
+            *err = Some(format!("shard {a}/{b}: {e:#}"));
+        }
+        rows.retain(|&(_, n), _| n <= pass.max_stem);
+    }
+    if let Some(map) = current.take() {
+        finish_tar_map(store, dims, map, pass);
+    }
+    Ok(())
+}
+
 /// Convert the map `products/{name}`, returning its inferred shift.
 fn map(
     zarr: &ZarrSaveStore,
@@ -686,19 +932,9 @@ fn map(
     let dims = dims.context("maps need the module spec to split their rows")?;
     let sub = zarr.subgroup(&format!("products/{name}"))?;
     let rows = rows(&sub, SaveKind::ChainMap, pass)?;
-    let Some(&(s, n)) = rows.keys().next() else {
+    let Some((shift, map)) = put_map(store, dims, name, &rows, pass)? else {
         return Ok(None);
     };
-    // The lowest row maps onto the bottom generator of `F_0`.
-    let bottom = (dims.min_degree..)
-        .take(1024)
-        .find(|&t| dims.gens.get(&(0, t)).is_some_and(|&g| g > 0))
-        .context("no generators at s = 0")?;
-    let shift = Bidegree::s_t(s, Bidegree::n_s(n, s).t() - bottom);
-    let values = split_rows(dims, &rows, |b| b - shift)?;
-
-    let map = store.map(name, Some(store), shift)?;
-    put_values(&map, dims, &values, |b| b - shift, name, pass)?;
     secondary(
         &sub,
         &map,
