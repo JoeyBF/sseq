@@ -279,6 +279,11 @@ fn check_products(
     let (mut checked, mut wrong) = (0usize, 0usize);
     // (page, dim E_r, dim of the h_j-multiples) over the degrees whose t is known to page r.
     let mut economy = vec![(0usize, 0usize); max_r as usize + 1];
+    // HJ=<j,...>: the h_j the multiples are counted for (default h_0 .. h_4).
+    let economy_hs: Vec<u32> = std::env::var("HJ").map_or_else(
+        |_| (0..=4).collect(),
+        |v| v.split(',').filter_map(|x| x.parse().ok()).collect(),
+    );
     for &bc in &degrees {
         let b: MultiDegree<3> = bc.into();
         if bc[0] > max_h || dims[&(bc[0], bc[1], bc[2])] == 0 {
@@ -291,7 +296,7 @@ fn check_products(
             let q = page(b, r);
             // The h_j-multiples landing here, as coordinates over the generators of page r.
             let mut span = fp::matrix::Subspace::new(TWO, q.dimension().max(1));
-            for j in 0..=4u32 {
+            for j in economy_hs.iter().copied() {
                 let s = h_shift(j);
                 let sb = [bc[0] - s[0], bc[1] - s[1], bc[2] - s[2]];
                 if !dims.contains_key(&(sb[0], sb[1], sb[2])) {
