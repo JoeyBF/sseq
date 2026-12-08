@@ -254,11 +254,14 @@ fn main() -> anyhow::Result<()> {
     let reported = std::sync::atomic::AtomicI32::new(0);
     // With DELTA_OUT=<file>, d_3 itself as `a,u,i,k,j`: tower i of (a, u) at level k to tower j
     // of (a + 3, u + 1) at level k - 2.
-    let delta_out = match std::env::var("DELTA_OUT") {
-        Ok(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(
-            std::fs::File::create(p)?,
+    // Written to <file>.partial and renamed when complete, so that a run that dies leaves no
+    // file a later run could read as all of d_3.
+    let delta_path = std::env::var("DELTA_OUT").ok();
+    let delta_out = match &delta_path {
+        Some(p) => Some(std::sync::Mutex::new(std::io::BufWriter::new(
+            std::fs::File::create(format!("{p}.partial"))?,
         ))),
-        Err(_) => None,
+        None => None,
     };
     let per_key: Vec<(String, [usize; 6])> = keys
         .into_maybe_par_iter()
@@ -515,6 +518,14 @@ fn main() -> anyhow::Result<()> {
             (out, stats)
         })
         .collect();
+    if let (Some(f), Some(p)) = (delta_out, &delta_path) {
+        f.into_inner()
+            .expect("DELTA_OUT lock")
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_all()?;
+        std::fs::rename(format!("{p}.partial"), p)?;
+    }
     ext.clear_spaces();
     let mut f = std::io::BufWriter::new(std::fs::File::create(&args[3])?);
     writeln!(f, "n,s,w,e1,rank")?;
