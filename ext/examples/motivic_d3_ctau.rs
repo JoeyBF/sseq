@@ -149,6 +149,45 @@ fn main() -> anyhow::Result<()> {
         ext.num_towers(),
         peak_gb()
     );
+    // With PSI_STATS=<file>, the supports of the towers instead of d_3, as
+    // `side,a,u,i,birth,end,len,generators`: side `z` for the functional of tower i (its
+    // coordinates at every level, end its death), `x` for its cocycle (end its birth plus its
+    // length); generators are the classical generators `t:i` under the support, `;`-separated.
+    if let Ok(path) = std::env::var("PSI_STATS") {
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        use std::io::Write;
+        writeln!(w, "side,a,u,i,birth,end,len,generators")?;
+        let gens = |space: &Space, ps: &mut dyn Iterator<Item = u32>| -> (usize, String) {
+            let mut n = 0;
+            let mut g: Vec<(u16, u32)> = ps
+                .inspect(|_| n += 1)
+                .map(|p| {
+                    let (_, t, i, _, _) = space.decode(&q, p);
+                    (t, i)
+                })
+                .collect();
+            g.sort_unstable();
+            g.dedup();
+            let s: Vec<String> = g.iter().map(|(t, i)| format!("{t}:{i}")).collect();
+            (n, s.join(";"))
+        };
+        for &(a, u) in ext.keys() {
+            let space = ext.space(&q, &bb, a, u);
+            if let Some(red) = ext.reduced(a, u) {
+                for i in 0..red.towers.len() {
+                    let (b, len) = red.tower(i);
+                    let (n, g) = gens(&space, &mut red.generator(i).iter().copied());
+                    writeln!(w, "x,{a},{u},{i},{b},{},{n},{g}", b as u32 + len as u32)?;
+                }
+            }
+            for (j, z) in dual.towers_at(a, u).iter().enumerate() {
+                let (n, g) = gens(&space, &mut z.psi().iter().copied());
+                let birth = space.level(z.psi()[0]);
+                writeln!(w, "z,{a},{u},{j},{birth},{},{n},{g}", z.death())?;
+            }
+        }
+        return Ok(());
+    }
 
     // The first-order lift on demand.
     let start = Instant::now();
