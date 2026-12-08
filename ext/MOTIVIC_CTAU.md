@@ -948,13 +948,34 @@ So 91% to 96% of what is built lies beyond the pivot of its row, and the share t
 shrinks as the stem grows (about `N^-1.7`). The level of the row alone is the complex of
 `Q/q_0`, which is why `Cτ ∧ C(2)` as that quotient costs so little (section 12): the towers
 of `Cτ` are the Bockstein spectral sequence of `q_0` on it, and nearly all of the coboundary
-is read to compute differentials that turn out short. An export that builds each row level by
-level, as far as its pair and the rows that use it need, would build a twentieth of the
-entries at stem 240 and less beyond; one that builds every row of a space as deep as the
-longest tower there, which is simpler, a fifth. It needs the tables sorted by the number of
-levels dropped (a prefix of each list is then a depth), rows built again one at a time, and a
-reduction that knows how far each row is exact. It is the first thing to build next, and it
-is not started.
+is read to compute differentials that turn out short.
+
+**The reduction level by level** (`CTAU_BY_LEVELS=1`, `Step::reduce_levels`) builds each row
+only as far as it is read. A reduction adds rows by their pivot alone, so what is added to a
+row depends on its entries up to its pivot. The levels of the source are taken from the lowest;
+on each, every row that has no pivot yet is the sum over its functional `ψ` of the rows of the
+coboundary on that level, and is reduced by the rows whose pivot is there. A row added has its
+pivot on that level, so it is zero below and `ψ` accounts for it above: a reduced row is kept
+on its pivot's level only, and nothing has to be built again. The products are eliminated the
+same way, and the rows of the `h_j` are read as deep as their towers live. The tables are
+sorted by levels dropped, then by target (`OpTables::reorder_by_drop`), so the sources of the
+rows of a block at one depth are one run of one segment of each list (`pullback_bands`), and
+every row's own level is built first, in one pass over each block's terms.
+
+`Cτ` with `h_1..h_4`, 12 threads, CPU seconds of the export (not the tables), against the
+reduction of whole rows; the towers and products are the same files, byte for byte:
+
+| stem | entries built, coboundary | with the maps | CPU, whole rows | CPU, by levels | ratio |
+|---|---|---|---|---|---|
+| 240 | 1.9e9 → 8.8e7 | 1.9e9 → 1.3e8 | | | about 1 |
+| 280 | 1.0e10 → 4.0e8 | 1.05e10 → 6.6e8 | 402 | 189 | 2.1 |
+| 320 | 5.5e10 → 1.8e9 | 5.6e10 → 3.1e9 | 1979 | 772 | 2.6 |
+
+The entries fall by 16 to 18 times and the time by less: what is left is two cache misses per
+level, block and term (the start of a segment and the first entry read), where the reduction of
+whole rows streams each list once. That cost grows more slowly than the lists, so the ratio
+grows with the stem. Building more than one level at a time (`CTAU_LEVELS_AHEAD`) costs more
+than it saves. The peak is that of the whole rows, the tables.
 
 Three things stand between this and stem 800, in order:
 
