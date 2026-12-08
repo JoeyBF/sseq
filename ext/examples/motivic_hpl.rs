@@ -327,12 +327,25 @@ impl Hpl<'_> {
     /// $\delta_f^T$ of the chain with coordinates `chain` at `key`: the coordinates it reaches
     /// at filtration `a - 2f - 1`, weight `u - f`. Only the cells of the chain are lifted.
     fn push(&mut self, key: Key, chain: &[u32], f: u32) -> Vec<u32> {
+        self.fill_bases(&self.cells_of(key, chain));
+        self.push_ready(key, chain, f)
+    }
+
+    /// The classical generators under the coordinates `chain` of `key`.
+    fn cells_of(&self, (a, u, k): Key, chain: &[u32]) -> Vec<Gen> {
+        let tgt = self.space(a, u);
+        chain
+            .iter()
+            .map(|&p| cell(self.q, &tgt, a, p, k).0)
+            .collect()
+    }
+
+    /// [`Self::push`] once [`Self::fill_bases`] has had the cells of the chain.
+    fn push_ready(&self, key: Key, chain: &[u32], f: u32) -> Vec<u32> {
         let (a, u, k) = key;
         let tgt = self.space(a, u);
         let placed: Vec<(Gen, usize)> =
             chain.iter().map(|&p| cell(self.q, &tgt, a, p, k)).collect();
-        let cells: Vec<Gen> = placed.iter().map(|x| x.0).collect();
-        self.fill_bases(&cells);
         let src = self.space(a - 2 * f as i32 - 1, u - f as i32);
         let mut out = Vec::new();
         for &(g, c) in &placed {
@@ -1127,6 +1140,17 @@ fn chain_check(
     Ok(())
 }
 
+/// $h^T$ of the chain `v` given $h e_q$ for every basis cochain $e_q$: the coordinates $q$ with
+/// $\langle$ `v`, $h e_q \rangle = 1$.
+fn h_transpose_with(cols: &[Vec<u32>], v: &[u32]) -> Vec<u32> {
+    let vset: rustc_hash::FxHashSet<u32> = v.iter().copied().collect();
+    cols.iter()
+        .enumerate()
+        .filter(|(_, y)| y.iter().filter(|p| vset.contains(p)).count() % 2 == 1)
+        .map(|(q, _)| q as u32)
+        .collect()
+}
+
 /// What the chain side of the transfer keeps between elements.
 #[derive(Default)]
 struct ChainSide {
@@ -1162,6 +1186,29 @@ impl ChainSide {
         let start = Instant::now();
         let mut xs: Vec<usize> = xs.to_vec();
         xs.sort_unstable_by_key(|&x| (cap[x], elems[x]));
+        if std::env::var("HPL_CHAIN_SERIAL").is_err() {
+            // The sweeps of the elements needing each power, all at once.
+            let mut by_cap: std::collections::BTreeMap<u32, Vec<(Key, u32)>> = Default::default();
+            for &x in &xs {
+                let (a, u, _, k) = elems[x];
+                if 2 * u - a < 1 {
+                    continue;
+                }
+                let reach = hpl.keys(a, u, k, cap[x]).len() as u32;
+                for e in 2..=reach {
+                    by_cap.entry(cap[x]).or_default().push(((a, u, k), e));
+                }
+            }
+            for (c, mut need) in by_cap {
+                if c > hpl.cap {
+                    hpl.raise(c);
+                }
+                need.sort_unstable();
+                need.dedup();
+                need.retain(|ke| !self.swept.contains_key(ke));
+                self.sweep_all(hpl, dual, &need);
+            }
+        }
         for x in xs {
             let (a, u, i, k) = elems[x];
             cols[x].retain(|&(_, e)| e == 1);
@@ -1210,6 +1257,125 @@ impl ChainSide {
         );
     }
 
+    /// [`Self::sweep`] for every functional alive at the target of each `(key, e)` of `need`,
+    /// all at once: each step of the backward series is one parallel pass over the chains,
+    /// after the classical generators and homotopy columns it reads are made.
+    fn sweep_all(&mut self, hpl: &mut Hpl, dual: &Exported, need: &[(Key, u32)]) {
+        use maybe_rayon::prelude::*;
+        // A chain being swept: its (key, e), functional, and C_0 .. C_{e-1}.
+        struct Task {
+            ke: (Key, u32),
+            j: usize,
+            c: Vec<Vec<u32>>,
+        }
+        let mut tasks: Vec<Task> = Vec::new();
+        let mut first: Vec<(Key, Vec<u32>, u32)> = Vec::new();
+        for &((a, u, k), e) in need {
+            let e_ = e as i32;
+            let (ta, tu, tk) = (a + 2 * e_ + 1, u + e_, k - 2 * e_);
+            let tspace = hpl.space(ta, tu);
+            for (j, z) in dual.towers_at(ta, tu).iter().enumerate() {
+                let birth = tspace.level(z.psi()[0]) as i32;
+                if !(birth <= tk && tk < z.death() as i32) {
+                    continue;
+                }
+                let psi: Vec<u32> = z
+                    .psi()
+                    .iter()
+                    .copied()
+                    .filter(|&p| tspace.level(p) as i32 <= tk)
+                    .collect();
+                first.push(((ta, tu, tk), psi, e));
+                tasks.push(Task {
+                    ke: ((a, u, k), e),
+                    j,
+                    c: vec![Vec::new(); e as usize],
+                });
+            }
+        }
+        // Pushes every chain of `jobs` by delta_f^T, f = 1 ..= e, in parallel.
+        let push_all = |hpl: &mut Hpl, jobs: &[(Key, Vec<u32>, u32)]| -> Vec<Vec<Vec<u32>>> {
+            let cells: Vec<Gen> = (0..jobs.len())
+                .into_maybe_par_iter()
+                .map(|i| hpl.cells_of(jobs[i].0, &jobs[i].1))
+                .collect::<Vec<_>>()
+                .concat();
+            hpl.fill_bases(&cells);
+            let hpl = &*hpl;
+            (0..jobs.len())
+                .into_maybe_par_iter()
+                .map(|i| {
+                    let (key, v, m) = &jobs[i];
+                    (1..=*m).map(|f| hpl.push_ready(*key, v, f)).collect()
+                })
+                .collect()
+        };
+        let out = push_all(hpl, &first);
+        for (t, (job, vs)) in tasks.iter_mut().zip(first.iter().zip(out)) {
+            self.pushed += job.1.len() * vs.len();
+            let e = t.ke.1;
+            for (f, v) in (1..=e).zip(vs) {
+                let i = (e - f) as usize;
+                t.c[i] = xor(&t.c[i], &v);
+            }
+        }
+        let top = need.iter().map(|ke| ke.1).max().unwrap_or(0);
+        for m in (1..top).rev() {
+            let m_ = m as i32;
+            let live: Vec<usize> = (0..tasks.len())
+                .filter(|&i| tasks[i].ke.1 > m && !tasks[i].c[m as usize].is_empty())
+                .collect();
+            let hkey = |t: &Task| -> Key {
+                let (a, u, k) = t.ke.0;
+                (a + 2 * m_ + 1, u + m_, k - 2 * m_)
+            };
+            let mut hkeys: Vec<Key> = live
+                .iter()
+                .map(|&i| hkey(&tasks[i]))
+                .filter(|h| !self.homotopy.contains_key(h))
+                .collect();
+            hkeys.sort_unstable();
+            hkeys.dedup();
+            let made: Vec<(Key, Arc<Vec<Vec<u32>>>)> = hkeys
+                .into_maybe_par_iter()
+                .map(|h| (h, Arc::new(hpl.homotopy_columns(h))))
+                .collect();
+            self.homotopy.extend(made);
+            let homotopy = &self.homotopy;
+            let jobs: Vec<(Key, Vec<u32>, u32)> = live
+                .clone()
+                .into_maybe_par_iter()
+                .map(|i| {
+                    let h = hkey(&tasks[i]);
+                    (
+                        h,
+                        h_transpose_with(&homotopy[&h], &tasks[i].c[m as usize]),
+                        m,
+                    )
+                })
+                .collect();
+            self.transposed += jobs.iter().map(|j| j.1.len()).sum::<usize>();
+            let out = push_all(hpl, &jobs);
+            for (&i, (job, vs)) in live.iter().zip(jobs.iter().zip(out)) {
+                self.pushed += job.1.len() * vs.len();
+                for (f, v) in (1..=m).zip(vs) {
+                    let i2 = (m - f) as usize;
+                    tasks[i].c[i2] = xor(&tasks[i].c[i2], &v);
+                }
+            }
+        }
+        let mut swept: FxHashMap<(Key, u32), Vec<(usize, Vec<u32>)>> = FxHashMap::default();
+        for &ke in need {
+            swept.entry(ke).or_default();
+        }
+        for mut t in tasks {
+            let c0 = std::mem::take(&mut t.c[0]);
+            swept.get_mut(&t.ke).unwrap().push((t.j, c0));
+        }
+        self.swept
+            .extend(swept.into_iter().map(|(ke, v)| (ke, Arc::new(v))));
+    }
+
     /// $h^T$ at `key` of a chain of filtration `a - 1`: the coordinates $q$ of `key` with
     /// $\langle$ `v`, $h e_q \rangle = 1$.
     fn h_transpose(&mut self, hpl: &Hpl, key: Key, v: &[u32]) -> Vec<u32> {
@@ -1218,13 +1384,7 @@ impl ChainSide {
                 .entry(key)
                 .or_insert_with(|| Arc::new(hpl.homotopy_columns(key))),
         );
-        let vset: rustc_hash::FxHashSet<u32> = v.iter().copied().collect();
-        let out: Vec<u32> = cols
-            .iter()
-            .enumerate()
-            .filter(|(_, y)| y.iter().filter(|p| vset.contains(p)).count() % 2 == 1)
-            .map(|(q, _)| q as u32)
-            .collect();
+        let out = h_transpose_with(&cols, v);
         self.transposed += out.len();
         out
     }
