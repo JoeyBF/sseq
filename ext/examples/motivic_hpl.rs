@@ -486,7 +486,8 @@ fn main() -> anyhow::Result<()> {
         .chain(cx.actions.iter().map(|x| x.0))
         .collect();
     // The functionals of HPL_CHAIN are exported with the products, which read these.
-    if std::env::var("HPL_CHAIN").is_ok() {
+    let chain_side = std::env::var("HPL_CHAIN_SIDE").is_ok_and(|v| v == "1");
+    if std::env::var("HPL_CHAIN").is_ok() || chain_side {
         shifts.extend([1, 2, 3, 4, 5, 6, 8, 9, 10, 12]);
     }
 
@@ -586,6 +587,32 @@ fn main() -> anyhow::Result<()> {
             begin,
         );
     }
+    // With HPL_CHAIN_SIDE=1, the raises compute the transferred differential on the chain side
+    // (see chain_check), from the functionals of the towers.
+    let dual = if chain_side {
+        let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
+        let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
+        let scratch =
+            std::env::temp_dir().join(format!("motivic_hpl_chain_{}", std::process::id()));
+        std::fs::create_dir_all(&scratch)?;
+        let (dual, _) = ext::ctau_dual::export(
+            &q,
+            &bsource,
+            &tables,
+            &hpl.cx,
+            n_e1,
+            &Maps::Products,
+            &|_| true,
+            &scratch,
+            &DualOptions { in_flight: 8 },
+        )?;
+        std::fs::remove_dir_all(&scratch)?;
+        eprintln!("functionals: {:.1?}", begin.elapsed());
+        Some(dual)
+    } else {
+        None
+    };
+    let mut chains = ChainSide::default();
     // The column of D on each element, as (y, e) for tau^e y.
     let mut cols: Vec<Vec<(u32, u32)>> = vec![Vec::new(); elems.len()];
     let transfer = |hpl: &mut Hpl,
@@ -793,7 +820,9 @@ fn main() -> anyhow::Result<()> {
         hpl.transposed
             .retain(|((_, u, k), _), _| raised_t.contains(&(2 * u + k)));
         let need = xs.iter().map(|&x| ecap[x]).max().unwrap();
-        hpl.raise(need);
+        if dual.is_none() {
+            hpl.raise(need);
+        }
         let ht: rustc_hash::FxHashSet<(i32, i32)> = xs.iter().map(|&x| (hdeg[x], deg[x])).collect();
         eprintln!(
             "raising {} elements in {} (h, t), {} motivic degrees, up to tau^{need}",
@@ -802,7 +831,11 @@ fn main() -> anyhow::Result<()> {
             raised_t.len()
         );
         let powers = ecap.clone();
-        transfer(&mut hpl, &mut cols, &xs, &|x| powers[x]);
+        if let Some(dual) = &dual {
+            chains.transfer(&mut hpl, dual, &elems, &id, n_e1, &xs, &powers, &mut cols);
+        } else {
+            transfer(&mut hpl, &mut cols, &xs, &|x| powers[x]);
+        }
     }
     eprintln!("done, {:.1?}", begin.elapsed());
     Ok(())
@@ -1112,6 +1145,71 @@ struct ChainSide {
 }
 
 impl ChainSide {
+    /// The columns of D on the elements `xs` to the powers `cap`: their $\delta_1$ kept, the
+    /// powers from 2 on computed by [`Self::values`], raising the lift as the powers need.
+    #[allow(clippy::too_many_arguments)]
+    fn transfer(
+        &mut self,
+        hpl: &mut Hpl,
+        dual: &Exported,
+        elems: &[(i32, i32, u32, i32)],
+        id: &FxHashMap<(i32, i32, u32, i32), u32>,
+        n_e1: i32,
+        xs: &[usize],
+        cap: &[u32],
+        cols: &mut [Vec<(u32, u32)>],
+    ) {
+        let start = Instant::now();
+        let mut xs: Vec<usize> = xs.to_vec();
+        xs.sort_unstable_by_key(|&x| (cap[x], elems[x]));
+        for x in xs {
+            let (a, u, i, k) = elems[x];
+            cols[x].retain(|&(_, e)| e == 1);
+            if 2 * u - a < 1 {
+                continue;
+            }
+            if cap[x] > hpl.cap {
+                hpl.raise(cap[x]);
+            }
+            let reach = hpl.keys(a, u, k, cap[x]).len() as u32;
+            let u0: rustc_hash::FxHashSet<u32> = hpl
+                .ext
+                .reduced(a, u)
+                .unwrap()
+                .generator(i as usize)
+                .iter()
+                .copied()
+                .collect();
+            for e in 2..=reach {
+                let (tk, ta, tu) = (k - 2 * e as i32, a + 2 * e as i32 + 1, u + e as i32);
+                let vals = self.values(hpl, dual, (a, u, k), e, &u0);
+                for t in self.towers(hpl, dual, (ta, tu, tk), &vals) {
+                    match id.get(&(ta, tu, t as u32, tk)) {
+                        Some(&y) => cols[x].push((y, e)),
+                        // As in the transfer, targets above the filtrations kept are left out.
+                        None => assert!(
+                            ta + tk > n_e1 + 1,
+                            "delta_{e} of {:?} reached tower {t} of {:?} at level {tk}, not an \
+                             element",
+                            elems[x],
+                            (ta, tu)
+                        ),
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "  chain side: {:.1?}; {} chains swept, {} coordinates pushed, h^T on {} \
+             coordinates over {} homotopy spaces, lift exact to tau^{}",
+            start.elapsed(),
+            self.swept.len(),
+            self.pushed,
+            self.transposed,
+            self.homotopy.len(),
+            hpl.cap
+        );
+    }
+
     /// $h^T$ at `key` of a chain of filtration `a - 1`: the coordinates $q$ of `key` with
     /// $\langle$ `v`, $h e_q \rangle = 1$.
     fn h_transpose(&mut self, hpl: &Hpl, key: Key, v: &[u32]) -> Vec<u32> {
