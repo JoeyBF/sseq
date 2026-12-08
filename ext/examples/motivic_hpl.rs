@@ -1268,13 +1268,15 @@ impl ChainSide {
         }
         eprintln!(
             "  chain side: {:.1?}; {} chains swept, {} coordinates pushed, h^T on {} \
-             coordinates over {} homotopy spaces, lift exact to tau^{}",
+             coordinates over {} homotopy spaces, lift exact to tau^{}; act: {:?} computed (since \
+             cleared, clears)",
             start.elapsed(),
             self.swept.len(),
             self.pushed,
             self.transposed,
             self.homotopy.len(),
-            hpl.cap
+            hpl.cap,
+            hpl.source.act_stats()
         );
     }
 

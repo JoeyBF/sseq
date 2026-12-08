@@ -2446,9 +2446,12 @@ impl<'a> Orders<'a> {
         let grouped = self.grouped(m, x);
         let t = gen_degree(&g);
         let mut out = TElem::default();
+        // Many splits share R - R_1: each is looked up in the shared memo of `act` once.
+        let mut acted: FxHashMap<PackedXi, Arc<[QMono]>> = FxHashMap::default();
         for (r, terms) in grouped.iter() {
             for r1 in splits(*r) {
-                let ks = act(*r - r1, g.2);
+                let r2 = *r - r1;
+                let ks = Arc::clone(acted.entry(r2).or_insert_with(|| act(r2, g.2)));
                 if ks.is_empty() {
                     continue;
                 }
