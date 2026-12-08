@@ -904,6 +904,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     eprintln!("done, {:.1?}", begin.elapsed());
+    // HPL_MEMO_DUMP=<file>: every memoised D_m, by Orders::memo_dump.
+    if let Ok(p) = std::env::var("HPL_MEMO_DUMP") {
+        hpl.orders.memo_dump(std::path::Path::new(&p))?;
+    }
     Ok(())
 }
 

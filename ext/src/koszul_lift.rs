@@ -2168,6 +2168,11 @@ pub struct Orders<'a> {
     act: Option<&'a ActFn<'a>>,
 }
 
+/// Whether [`Orders::d`] transports $D_m$ onto cells with $K \ne 0$ on every call instead of
+/// memoising it: less memory, more transport.
+static RECOMPUTE_K: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("ORDERS_RECOMPUTE_K").is_ok_and(|v| v == "1"));
+
 /// $\chi(P(R))$ acting on $\gamma_K$, as [`D1Source::act`].
 pub type ActFn<'b> = dyn Fn(PackedXi, QMono) -> Arc<[QMono]> + Sync + 'b;
 
@@ -2320,6 +2325,13 @@ impl<'a> Orders<'a> {
         if m == 0 || m > g.0 as usize || (m / 2) as u32 > self.max_pow {
             return Arc::default();
         }
+        // ORDERS_RECOMPUTE_K=1: D_m on a cell with K != 0 is transported afresh each time it is
+        // asked for rather than memoised, keeping only the classical generators' D_m.
+        if *RECOMPUTE_K && m >= 2 && g.2.iter().any(|&x| x > 0) {
+            if let Some(act) = self.act {
+                return Arc::new(self.transported_from(act, m, g, 0));
+            }
+        }
         let prev = self.memo.get(&(m, g)).map(|v| (Arc::clone(&v.0), v.1));
         if let Some((v, exact)) = &prev {
             if *exact == self.max_pow {
@@ -2424,6 +2436,29 @@ impl<'a> Orders<'a> {
             !c.is_empty()
         });
         out
+    }
+
+    /// Writes one line `m,a,degree,weight,koszul,terms,exact` per memoised $D_m(g)$: the
+    /// filtration, degree and weight of $g$, the length of its Koszul part, the number of
+    /// (cell, power) terms of $D_m(g)$, and the power it is exact to.
+    pub fn memo_dump(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+        writeln!(f, "m,a,degree,weight,koszul,terms,exact")?;
+        for e in self.memo.iter() {
+            let (m, g) = *e.key();
+            let (v, exact) = e.value();
+            let terms: usize = v.values().map(|c| c.len()).sum();
+            writeln!(
+                f,
+                "{m},{},{},{},{},{terms},{exact}",
+                g.0,
+                gen_degree(&g),
+                gen_weight(&g),
+                qmono_len(&g.2)
+            )?;
+        }
+        Ok(())
     }
 
     /// How many entries of $D$ are memoised.
