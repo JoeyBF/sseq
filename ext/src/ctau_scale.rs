@@ -595,6 +595,22 @@ pub struct OpTables {
     /// `pairs` in each degree from there on.
     ranges: Vec<(u16, Vec<(u32, u32)>)>,
     entries: usize,
+    /// The lists again, by levels dropped, for [`pullback_bands`]; built when first asked for.
+    by_drop: std::sync::OnceLock<ByDrop>,
+}
+
+/// [`OpTables`] with each list sorted by the number of levels from $m'$ up to $m$, then by
+/// $m'$, then by $m$: the sources of every row at one depth below it are one run of one
+/// segment.
+struct ByDrop {
+    /// Laid out as `OpTables::pairs`, each list reordered in place.
+    pairs: Vec<Vec<[u16; 2]>>,
+    /// For each degree, the segments of the lists: for the list at `lo` in `pairs`, its
+    /// segments start at `starts[e][at[e][&lo]]` and on, one more than it has drops.
+    starts: Vec<Vec<u32>>,
+    at: Vec<FxHashMap<u32, (u32, u16)>>,
+    /// `at` laid out as `OpTables::ranges`: by operation, then degree from its first.
+    seg: Vec<Vec<(u32, u16)>>,
 }
 
 impl OpTables {
@@ -663,7 +679,92 @@ impl OpTables {
             ids,
             ranges,
             entries,
+            by_drop: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Sorts the lists by levels dropped for [`pullback_bands`], if not done yet.
+    pub fn prepare_by_drop(&self, q: &QAlgebra) {
+        self.by_drop.get_or_init(|| self.build_by_drop(q));
+    }
+
+    /// The list of [`Self::at`] by levels dropped, and the start of each drop's segment in it
+    /// (one more than there are drops).
+    pub fn at_by_drop(&self, q: &QAlgebra, e: i32, id: u32) -> (&[[u16; 2]], &[u32]) {
+        let by_drop = self.by_drop.get_or_init(|| self.build_by_drop(q));
+        let (first, list) = &self.ranges[id as usize];
+        match usize::try_from(e - *first as i32)
+            .ok()
+            .and_then(|i| list.get(i))
+        {
+            Some(&(lo, hi)) if lo < hi => {
+                let (from, n) = by_drop.at[e as usize][&lo];
+                (
+                    &by_drop.pairs[e as usize][lo as usize..hi as usize],
+                    &by_drop.starts[e as usize][from as usize..from as usize + n as usize],
+                )
+            }
+            _ => (&[], &[]),
+        }
+    }
+
+    /// Sorts every list by levels dropped, for [`Self::at_by_drop`].
+    fn build_by_drop(&self, q: &QAlgebra) -> ByDrop {
+        use maybe_rayon::prelude::*;
+        let per_degree: Vec<(Vec<[u16; 2]>, Vec<u32>, FxHashMap<u32, (u32, u16)>)> =
+            (0..self.pairs.len())
+                .into_maybe_par_iter()
+                .map(|e| {
+                    let mut pairs = self.pairs[e].clone();
+                    let mut starts = Vec::new();
+                    let mut at = FxHashMap::default();
+                    let mut ops: Vec<(PackedXi, (u32, u32))> =
+                        self.index[e].iter().map(|(&r, &x)| (r, x)).collect();
+                    ops.sort_unstable_by_key(|x| x.1);
+                    for (r, (lo, hi)) in ops {
+                        let e2 = e as i32 - xi_degree(r);
+                        let drop = |x: &[u16; 2]| {
+                            let d = q.len_at(e as i32, x[0] as u32) as i32
+                                - q.len_at(e2, x[1] as u32) as i32;
+                            assert!(d >= 0, "an operation shortens a monomial");
+                            d as u16
+                        };
+                        let list = &mut pairs[lo as usize..hi as usize];
+                        list.sort_unstable_by_key(|x| (drop(x), x[1], x[0]));
+                        let top = list.last().map_or(0, |x| drop(x));
+                        at.insert(lo, (starts.len() as u32, top + 2));
+                        for d in 0..=top + 1 {
+                            starts.push(list.partition_point(|x| drop(x) < d) as u32);
+                        }
+                    }
+                    (pairs, starts, at)
+                })
+                .collect();
+        let mut by_drop = ByDrop {
+            pairs: Vec::new(),
+            starts: Vec::new(),
+            at: Vec::new(),
+            seg: Vec::new(),
+        };
+        for (pairs, starts, at) in per_degree {
+            by_drop.pairs.push(pairs);
+            by_drop.starts.push(starts);
+            by_drop.at.push(at);
+        }
+        by_drop.seg = self
+            .ranges
+            .iter()
+            .map(|(first, list)| {
+                list.iter()
+                    .enumerate()
+                    .map(|(k, &(lo, hi))| {
+                        let e = *first as usize + k;
+                        if lo < hi { by_drop.at[e][&lo] } else { (0, 0) }
+                    })
+                    .collect()
+            })
+            .collect();
+        by_drop
     }
 
     /// The nonzero $P(R) \cdot m \ni m'$ for the monomials $m$ of degree `e`, as positions of
@@ -898,6 +999,16 @@ impl Space {
     /// The level of a position.
     pub fn level(&self, pos: u32) -> u16 {
         (self.level_start.partition_point(|&s| s <= pos) - 1) as u16
+    }
+
+    /// The number of levels.
+    pub fn levels(&self) -> usize {
+        self.level_start.len() - 1
+    }
+
+    /// The first position of `level`.
+    pub fn level_begin(&self, level: usize) -> usize {
+        self.level_start[level.min(self.level_start.len() - 1)] as usize
     }
 
     /// The number of positions of level at most `level`.
@@ -1260,6 +1371,214 @@ pub fn pullback_rows(
         }
     }
     (rows, count)
+}
+
+/// A term of the differential of a generator, resolved for [`pullback_bands`]: the list of
+/// [`OpTables::at_by_drop`] it reads, by degree and range, its segments, and the block of the
+/// source it lands on.
+#[derive(Clone, Copy)]
+struct BandTerm {
+    e: u16,
+    lo: u32,
+    hi: u32,
+    /// The segment starts, at `starts[from..from + drops + 1]` of the degree.
+    from: u32,
+    drops: u16,
+    sb: u32,
+    dk: i16,
+}
+
+/// The terms of [`pullback_bands`] for each block of a target space, resolved the first time
+/// the block is read: a reduction level by level reads a block once for each level.
+pub struct BandCache(Vec<std::sync::OnceLock<Box<[BandTerm]>>>);
+
+impl BandCache {
+    /// Nothing resolved, for the blocks of `tgt`.
+    pub fn new(tgt: &Space) -> Self {
+        Self(
+            (0..tgt.blocks.len())
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        )
+    }
+}
+
+/// The terms of the map of [`pullback_bands`] into block `b` of `tgt` that act, resolved.
+#[allow(clippy::too_many_arguments)]
+fn band_terms(
+    q: &QAlgebra,
+    plans: &FxHashMap<PackedXi, Resolved>,
+    tables: &OpTables,
+    cx: &Complex,
+    src: &Space,
+    tgt: &Space,
+    shift: PackedXi,
+    b: usize,
+) -> Box<[BandTerm]> {
+    let by_drop = tables.by_drop.get_or_init(|| tables.build_by_drop(q));
+    let block = tgt.blocks[b];
+    let (e2, cell2) = (block.e as i32, block.cell as usize);
+    let mut moves = vec![(shift, cell2)];
+    for &(r, c, c2) in &cx.actions {
+        if c2 == cell2 {
+            moves.push((shift + r, c));
+        }
+    }
+    let mut out = Vec::new();
+    for &(s, cell) in &moves {
+        let terms = plans[&s]
+            .get(&(block.t, block.i))
+            .map_or(&[][..], |v| &v[..]);
+        for &(id, degree, t, i) in terms {
+            let e = e2 + degree as i32;
+            let (first, list) = &tables.ranges[id as usize];
+            let Some(k) = usize::try_from(e - *first as i32)
+                .ok()
+                .filter(|&k| k < list.len())
+            else {
+                continue;
+            };
+            let (lo, hi) = list[k];
+            if lo == hi {
+                continue;
+            }
+            let Some(&sb) = src.block_id.get(&(cell as u8, t, i)) else {
+                continue;
+            };
+            let (from, n) = by_drop.seg[id as usize][k];
+            out.push(BandTerm {
+                e: e as u16,
+                lo,
+                hi,
+                from,
+                drops: n - 1,
+                sb,
+                dk: src.dk[cell] as i16,
+            });
+        }
+    }
+    out.into_boxed_slice()
+}
+
+/// The rows of the map of [`pullback_rows`] (the coboundary for `shift` zero, the cup product
+/// with $h_j$ for $(2^j)$) into the positions of `tgt` that `requests` names, each restricted
+/// to the sources of level from its `lo` to before its `hi`: for each request, the positions of
+/// `src` (not counted from the end, unlike [`pullback_rows`]), sorted. Also returns the entries
+/// built. `cache` holds the terms of this map and these spaces.
+///
+/// The lists are read by levels dropped ([`OpTables::at_by_drop`]), where the sources of a row
+/// at one depth are a run of one segment and the rows of a block are sought in order, so a
+/// band costs its own entries and a short search forward per term.
+#[allow(clippy::too_many_arguments)]
+pub fn pullback_bands(
+    q: &QAlgebra,
+    plans: &FxHashMap<PackedXi, Resolved>,
+    tables: &OpTables,
+    cx: &Complex,
+    src: &Space,
+    tgt: &Space,
+    shift: PackedXi,
+    cache: &BandCache,
+    requests: &[(u32, u16, u16)],
+) -> (Vec<Vec<u32>>, usize) {
+    use maybe_rayon::prelude::*;
+    assert!(cx.attach.is_empty(), "rows of an attaching term");
+    // (block, monomial index, lo, hi, request)
+    let mut sought: Vec<(u32, u16, u16, u16, u32)> = requests
+        .iter()
+        .enumerate()
+        .map(|(k, &(pos, lo, hi))| {
+            let (b, idx) = tgt.locate(q, pos);
+            (b as u32, idx as u16, lo, hi, k as u32)
+        })
+        .collect();
+    sought.sort_unstable();
+    let groups: Vec<&[(u32, u16, u16, u16, u32)]> = sought.chunk_by(|x, y| x.0 == y.0).collect();
+    let by_drop = tables.by_drop.get_or_init(|| tables.build_by_drop(q));
+    let built: Vec<(Vec<(u32, Vec<u32>)>, usize)> = groups
+        .into_maybe_par_iter()
+        .map(|group| {
+            let b = group[0].0 as usize;
+            let e2 = tgt.blocks[b].e as i32;
+            let terms =
+                cache.0[b].get_or_init(|| band_terms(q, plans, tables, cx, src, tgt, shift, b));
+            // the length of each row's monomial
+            let lens: Vec<i32> = group
+                .iter()
+                .map(|x| q.len_at(e2, x.1 as u32) as i32)
+                .collect();
+            let mut local: Vec<Vec<u32>> = vec![Vec::new(); group.len()];
+            let mut cursor: Vec<u32> = Vec::new();
+            let mut stamp: Vec<u32> = Vec::new();
+            let mut stamp_now = 0u32;
+            for term in terms.iter() {
+                let e = term.e as usize;
+                let list = &by_drop.pairs[e][term.lo as usize..term.hi as usize];
+                let starts = &by_drop.starts[e]
+                    [term.from as usize..term.from as usize + term.drops as usize + 1];
+                // the next unread entry of each segment, valid where `stamp` is this term's:
+                // the rows are sought in order
+                stamp_now += 1;
+                if cursor.len() < term.drops as usize {
+                    cursor.resize(term.drops as usize, 0);
+                    stamp.resize(term.drops as usize, 0);
+                }
+                for (k, &(_, g, lo, hi, _)) in group.iter().enumerate() {
+                    let base = lens[k] + term.dk as i32;
+                    let d_lo = (lo as i32 - base).max(0) as usize;
+                    let d_hi = ((hi as i32 - base).max(0) as usize).min(term.drops as usize);
+                    for d in d_lo..d_hi {
+                        let end = starts[d + 1] as usize;
+                        if stamp[d] != stamp_now {
+                            stamp[d] = stamp_now;
+                            cursor[d] = starts[d];
+                        }
+                        let mut to = gallop(list, cursor[d] as usize, end, g);
+                        while to < end && list[to][1] == g {
+                            let x = list[to][0] as u32;
+                            let len = q.len_at(e as i32, x);
+                            local[k].push(src.pos_in(q, term.sb as usize, x, len));
+                            to += 1;
+                        }
+                        cursor[d] = to as u32;
+                    }
+                }
+            }
+            let count = local.iter().map(Vec::len).sum();
+            let rows = group
+                .iter()
+                .zip(local)
+                .map(|(s, mut row)| {
+                    cancel_pairs(&mut row);
+                    (s.4, row)
+                })
+                .collect();
+            (rows, count)
+        })
+        .collect();
+    let mut rows = vec![Vec::new(); requests.len()];
+    let mut count = 0;
+    for (group, n) in built {
+        count += n;
+        for (k, row) in group {
+            rows[k as usize] = row;
+        }
+    }
+    (rows, count)
+}
+
+/// The first index from `from` to `end` of `list`, sorted by target there, whose target is at
+/// least `g`: searched forward from `from` in doubling steps, as the next row sought is
+/// usually near.
+fn gallop(list: &[[u16; 2]], from: usize, end: usize, g: u16) -> usize {
+    let mut lo = from;
+    let mut step = 1;
+    while lo + step < end && list[lo + step - 1][1] < g {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(end);
+    lo + list[lo..hi].partition_point(|x| x[1] < g)
 }
 
 /// Marks a column that generates no tower.
