@@ -131,6 +131,131 @@ fn conjugates(max: usize) -> Vec<FxHashSet<PackedXi>> {
     chi
 }
 
+/// The monomials $m$ with $m'$ in $\chi(P(R)) \cdot m$, each with its drop $|m| - |m'|$, for
+/// drops in `drops`; a monomial listed twice cancels.
+///
+/// With $q_n \leftrightarrow \xi_n$ the coaction on $Q$ is the coproduct of $P_*$ followed by
+/// $\chi$ on the left factor, so the coefficient of $m'$ in $\chi(P(R)) \cdot m$ is that of $P(m)$
+/// in the Milnor product $P(R) P(m')$. Its Milnor matrices $x$ have row $i \geq 1$ summing to
+/// $r_i$ with weights $2^j$ and column $j \geq 1$ summing to $m'_j$; the diagonal $i + j = n$
+/// sums to the exponent of $q_n$ in $m$, with coefficient 1 when its entries have disjoint binary
+/// digits, so that the sum is their union. The drop is the sum of column 0, which is what $q_0$
+/// absorbs.
+pub fn milnor_sources(
+    r: PackedXi,
+    g: &QMono,
+    drops: std::ops::Range<u32>,
+    out: &mut Vec<(QMono, u32)>,
+) {
+    let mut search = MilnorSearch {
+        rows: [0; Q_VARS + 2],
+        rows_n: 0,
+        col: [0; Q_VARS + 1],
+        diag: [0; Q_VARS + 1],
+        floor: [0; Q_VARS + 2],
+        ceil: [0; Q_VARS + 2],
+        drops,
+        out,
+    };
+    let mut rest = r;
+    while rest != 0 {
+        if search.rows_n == Q_VARS {
+            return;
+        }
+        search.rows_n += 1;
+        search.rows[search.rows_n] = (rest & ((1 << XI_BITS) - 1)) as u32;
+        rest >>= XI_BITS;
+    }
+    for j in 1..=Q_VARS {
+        search.col[j] = g[j - 1] as u32;
+    }
+    for i in (1..=search.rows_n).rev() {
+        let room: u64 = (1..=Q_VARS - i).map(|j| (search.col[j] as u64) << j).sum();
+        let least = (search.rows[i] as u64).saturating_sub(room) as u32;
+        search.floor[i] = search.floor[i + 1] + least;
+        search.ceil[i] = search.ceil[i + 1] + search.rows[i];
+    }
+    if search.floor[1] >= search.drops.end || search.ceil[1] < search.drops.start {
+        return;
+    }
+    search.row(1, 0);
+}
+
+/// The state of [`milnor_sources`]: the matrix is filled row by row, each row from its last
+/// column down, and column 0 takes what is left of the row.
+struct MilnorSearch<'a> {
+    /// $r_i$ at index $i$.
+    rows: [u32; Q_VARS + 2],
+    rows_n: usize,
+    /// What is left of each column $j \geq 1$, which row 0 takes at the end.
+    col: [u32; Q_VARS + 1],
+    /// The union of the entries placed on each diagonal.
+    diag: [u32; Q_VARS + 1],
+    /// The least and most the rows from $i$ on can add to the drop.
+    floor: [u32; Q_VARS + 2],
+    ceil: [u32; Q_VARS + 2],
+    drops: std::ops::Range<u32>,
+    out: &'a mut Vec<(QMono, u32)>,
+}
+
+impl MilnorSearch<'_> {
+    /// Starts row `i` with the drop so far, or ends the matrix with row 0.
+    fn row(&mut self, i: usize, drop: u32) {
+        if i > self.rows_n {
+            let mut m = [0u16; Q_VARS];
+            for n in 1..=Q_VARS {
+                if self.col[n] & self.diag[n] != 0 {
+                    return;
+                }
+                m[n - 1] = (self.col[n] | self.diag[n]) as u16;
+            }
+            self.out.push((m, drop));
+            return;
+        }
+        self.place(i, Q_VARS - i, self.rows[i], drop);
+    }
+
+    /// Places the entries of row `i` from column `j` down, with `rem` of the row left.
+    fn place(&mut self, i: usize, j: usize, rem: u32, drop: u32) {
+        let mut j = j;
+        while j >= 1 && (self.col[j] == 0 || rem >> j == 0) {
+            j -= 1;
+        }
+        if j == 0 {
+            let drop = drop + rem;
+            if rem & self.diag[i] != 0
+                || drop + self.floor[i + 1] >= self.drops.end
+                || drop + self.ceil[i + 1] < self.drops.start
+            {
+                return;
+            }
+            self.diag[i] |= rem;
+            self.row(i + 1, drop);
+            self.diag[i] &= !rem;
+            return;
+        }
+        // column 0 takes at least what the columns from `j` down cannot
+        let room: u64 = (1..=j).map(|k| (self.col[k] as u64) << k).sum();
+        if drop as u64 + (rem as u64).saturating_sub(room) + self.floor[i + 1] as u64
+            >= self.drops.end as u64
+        {
+            return;
+        }
+        let n = i + j;
+        let top = (rem >> j).min(self.col[j]);
+        for v in 0..=top {
+            if v & self.diag[n] != 0 {
+                continue;
+            }
+            self.diag[n] |= v;
+            self.col[j] -= v;
+            self.place(i, j - 1, rem - (v << j), drop);
+            self.col[j] += v;
+            self.diag[n] &= !v;
+        }
+    }
+}
+
 /// $Q = \mathbb{F}_2[q_0, q_1, \dots]$ as an algebra over the Steenrod algebra, in halved degrees.
 ///
 /// $\mathrm{Ext}_{E(\tau_0, \tau_1, \dots)}(\mathbb{F}_2, \mathbb{F}_2) = Q$ with $q_i$ dual to
@@ -206,6 +331,32 @@ impl QAlgebra {
     /// The monomials of degree at most `max_degree` and length at most `max_len`.
     pub fn new(max_degree: i32, max_len: u32) -> Self {
         Self::quotient(max_degree, max_len, 0)
+    }
+
+    /// This algebra with $\chi(P(R))$ acting as $P(R)$ did: the coaction without the conjugate,
+    /// $q_n \mapsto \sum_i \xi_{n-i}^{2^i} \otimes q_i$, under which the transpose of an
+    /// operation is a Milnor product ([`milnor_sources`]).
+    pub fn unconjugated(mut self) -> Self {
+        for (m, f) in self.factors.iter_mut().enumerate() {
+            // the quotient keeps the same $q_i$
+            let mut kept: Vec<usize> = f.iter().map(|x| x.1).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            *f = kept
+                .into_iter()
+                .map(|i| {
+                    let x = if m == i {
+                        0
+                    } else {
+                        1u128 << ((m - i - 1) as u32 * XI_BITS)
+                    };
+                    (x << i, i)
+                })
+                .collect();
+        }
+        self.powers.clear();
+        self.memo.clear();
+        self
     }
 
     /// [`Self::new`] for the quotient $Q / (q_0, \dots, q_{n-1})$, for `n > 0`: the monomials
@@ -311,6 +462,11 @@ impl QAlgebra {
         self.index[m] as usize
     }
 
+    /// The position of a monomial in its degree, if it is one of these.
+    pub fn try_index(&self, m: &QMono) -> Option<u32> {
+        self.index.get(m).copied()
+    }
+
     /// The number of monomials of degree `d` of length less than `l`.
     pub fn shorter(&self, d: i32, l: u32) -> usize {
         let row = &self.shorter[d as usize];
@@ -374,31 +530,63 @@ impl QAlgebra {
         m: &QMono,
         keep: impl Fn(PackedXi) -> bool,
     ) -> Vec<(PackedXi, QMono)> {
-        let mut factors: Vec<Arc<Vec<(PackedXi, QMono)>>> = m
+        self.coaction_shallow(m, keep, u32::MAX)
+    }
+
+    /// [`Self::coaction_filtered`] with only the terms $\xi^R \otimes m'$ that drop at most
+    /// `max_drop`, $|m| - |m'| \leq$ `max_drop`. The drop of a product of terms is the sum of
+    /// theirs, so a partial product that drops too far is discarded as soon as it is formed.
+    pub fn coaction_shallow(
+        &self,
+        m: &QMono,
+        keep: impl Fn(PackedXi) -> bool,
+        max_drop: u32,
+    ) -> Vec<(PackedXi, QMono)> {
+        // each factor with its terms that drop at most `max_drop`, and its length
+        let mut factors: Vec<(Vec<(PackedXi, QMono)>, u32)> = m
             .iter()
             .enumerate()
             .filter(|x| *x.1 > 0)
-            .map(|(n, &e)| self.power_coaction(n, e))
+            .map(|(n, &e)| {
+                let terms = self.power_coaction(n, e);
+                let terms = if max_drop == u32::MAX {
+                    terms.to_vec()
+                } else {
+                    terms
+                        .iter()
+                        .filter(|t| e as u32 - mono_len(&t.1) <= max_drop)
+                        .copied()
+                        .collect()
+                };
+                (terms, e as u32)
+            })
             .collect();
-        factors.sort_by_key(|f| f.len());
-        let Some(last) = factors.pop() else {
+        factors.sort_by_key(|f| f.0.len());
+        let Some((last, last_len)) = factors.pop() else {
             return if keep(0) { vec![(0, *m)] } else { Vec::new() };
         };
         let mut acc: Vec<(PackedXi, QMono)> = vec![(0, [0; Q_VARS])];
-        for f in &factors {
+        let mut len = 0;
+        for (f, f_len) in &factors {
+            len += f_len;
             let mut next: FxHashSet<(PackedXi, QMono)> = FxHashSet::default();
             for &(r, x) in &acc {
                 for &(s, y) in f.iter() {
-                    toggle(&mut next, (r + s, mono_mul(&x, &y)));
+                    let z = mono_mul(&x, &y);
+                    if len - mono_len(&z) <= max_drop {
+                        toggle(&mut next, (r + s, z));
+                    }
                 }
             }
             acc = next.into_iter().collect();
         }
+        len += last_len;
         let mut out: FxHashSet<(PackedXi, QMono)> = FxHashSet::default();
         for &(r, x) in &acc {
             for &(s, y) in last.iter() {
-                if keep(r + s) {
-                    toggle(&mut out, (r + s, mono_mul(&x, &y)));
+                let z = mono_mul(&x, &y);
+                if keep(r + s) && len - mono_len(&z) <= max_drop {
+                    toggle(&mut out, (r + s, z));
                 }
             }
         }
@@ -1571,6 +1759,92 @@ mod tests {
         (0..algebra.dimension(d))
             .map(|i| pack(algebra.basis_element_from_index(d, i).p_part.iter()))
             .collect()
+    }
+
+    /// [`milnor_sources`] inverts the action of $\chi(P(S))$, the sum of the $P(R)$ over the
+    /// expansion of [`crate::algebraic_novikov::chi_table`], at every drop.
+    #[test]
+    fn milnor_sources_invert_the_coaction() {
+        let max = 60;
+        let q = QAlgebra::new(max, 12);
+        let chi = crate::algebraic_novikov::chi_table(max);
+        // forward[(R, m')] is the set of m with m' in P(R) m
+        let mut forward: FxHashMap<(PackedXi, QMono), FxHashSet<QMono>> = FxHashMap::default();
+        for d in 0..=max {
+            for m in q.monomials(d) {
+                for (r, g) in q.coaction_filtered(m, |_| true) {
+                    forward.entry((r, g)).or_default().insert(*m);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut checked = 0;
+        for d in 0..=max {
+            for g in q.monomials(d) {
+                for (&s, rs) in &chi {
+                    if d + xi_degree(s) > max {
+                        continue;
+                    }
+                    // chi(P(S)) m' as the sum of the P(R) m' over R in chi[S]
+                    let mut want: FxHashSet<QMono> = FxHashSet::default();
+                    for &r in rs {
+                        if let Some(ms) = forward.get(&(r, *g)) {
+                            for &m in ms {
+                                toggle(&mut want, m);
+                            }
+                        }
+                    }
+                    out.clear();
+                    milnor_sources(s, g, 0..u32::MAX, &mut out);
+                    let mut got: FxHashSet<QMono> = FxHashSet::default();
+                    for &(m, drop) in &out {
+                        assert_eq!(mono_len(&m), mono_len(g) + drop);
+                        if mono_len(&m) <= 12 {
+                            toggle(&mut got, m);
+                        }
+                    }
+                    assert_eq!(want, got, "S = {:?}, m' = {g:?}", unpack(s));
+                    checked += want.len();
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
+
+    /// The unconjugated algebra has $\chi(P(R))$ acting as $P(R)$ did: its tables are those
+    /// of the conjugated algebra summed over the expansion of $\chi(P(R))$.
+    #[test]
+    fn unconjugated_is_the_chi_basis() {
+        let max = 40;
+        let q = QAlgebra::new(max, 10);
+        let p = QAlgebra::new(max, 10).unconjugated();
+        let chi = crate::algebraic_novikov::chi_table(max);
+        let mut out = Vec::new();
+        for d in 0..=max {
+            for m in q.monomials(d) {
+                let fwd = q.coaction_filtered(m, |_| true);
+                let mut want: FxHashSet<(PackedXi, QMono)> = FxHashSet::default();
+                for (s, rs) in &chi {
+                    for &r in rs {
+                        for &(r2, g) in &fwd {
+                            if r2 == r {
+                                toggle(&mut want, (*s, g));
+                            }
+                        }
+                    }
+                }
+                let got: FxHashSet<(PackedXi, QMono)> =
+                    p.coaction_filtered(m, |_| true).into_iter().collect();
+                assert_eq!(want, got, "{m:?}");
+                // and the Milnor product inverts it
+                for &(s, g) in &got {
+                    out.clear();
+                    milnor_sources(s, &g, 0..u32::MAX, &mut out);
+                    let n = out.iter().filter(|x| x.0 == *m).count();
+                    assert_eq!(n % 2, 1);
+                }
+            }
+        }
     }
 
     /// $P(R)(P(S) m) = (P(R) P(S)) m$, with the product taken in the Milnor basis.

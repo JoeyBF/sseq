@@ -977,12 +977,44 @@ whole rows streams each list once. That cost grows more slowly than the lists, s
 grows with the stem. Building more than one level at a time (`CTAU_LEVELS_AHEAD`) costs more
 than it saves. The peak is that of the whole rows, the tables.
 
+**Tables in the basis `χ(P(R))`, held only a few levels deep** (`CTAU_CHI=1`,
+`CTAU_TABLE_DROP=d`). The reads are shallow and the tables are not. At stem 280, 99% of the
+entries the level reduction reads drop at most 7 levels, against 36% of the entries the tables
+hold; 14% sit in lists never read. Building only to some depth and filling in a list's deeper
+segments needs the transpose of an operation: the `m` with `m'` in `P(R) m`. With `q_n ↔ ξ_n`
+the coaction on `Q` is the coproduct of `P_*` with `χ` on the left factor, so the coefficient
+of `m'` in `χ(P(R)) m` is that of `P(m)` in the Milnor product `P(R) P(m')`, whose Milnor
+matrices give the drop as the sum of their column 0 (`milnor_sources`, checked against the
+coaction in tests). So the backbone is read in the basis `χ(P(T))` (`set_unconjugated`: the
+Steenrod algebra is cocommutative, so the shifts of the `h_j` read the same), the tables come
+from the coaction without the conjugate (`QAlgebra::unconjugated`: `n + 1` terms for `q_n`
+where `χ(ξ_k)` has many), and `pullback_bands` takes the levels below `d` as Milnor products.
+The backbone has 1.5 to 2 times as many terms in that basis (stem 280); the tables, every
+operation through degree 142, half the entries and a third of the time (1.96e9 in 545 s
+against 9.9e8 in 188 s).
+
+`Cτ` with `h_1..h_4`, 12 threads, level reduction; towers and products byte for byte the same
+as the Milnor basis at stems 200, 240 and 280 for every `d` tried (0, 1, 3, 7):
+
+| stem 280 | table entries | tables, wall | export, CPU | total, wall | peak |
+|---|---|---|---|---|---|
+| Milnor basis, whole tables | 7.6e8 | 206 s | 290 s | 250 s | 4.5 GB |
+| `χ` basis, whole tables | 5.5e8 | 112 s | 388 s | 159 s | 4.3 GB |
+| `χ` basis, `d = 7` | 2.0e8 | 42 s | 450 s | 95 s | 2.7 GB |
+| `χ` basis, `d = 3` | 9.4e7 | 22 s | 576 s | 90 s | 2.2 GB |
+| `χ` basis, `d = 1` | 4.0e7 | 12 s | 807 s | 104 s | 2.0 GB |
+
+A Milnor product costs 0.15 to 1.5 µs per source against a few cache misses for a table
+entry, so `d` trades the tables against the export; at stem 200 even `d = 0` costs only 40%
+more export.
+
 Three things stand between this and stem 800, in order:
 
-1. **Tables.** They are global, `N^9`, and every filtration reads every degree. Past stem
-   400 they have to be built per degree when a block needs them and dropped, or replaced by
-   the coaction computed per block. The row builder reads them in the same pattern as the
-   column builder, so either works for both.
+1. **Tables.** With `d` small they are a few percent of the reads and no longer the largest
+   part of a run at stem 280, but they are still global and grow like the lists do. Past
+   stem 400 the shallow lists have to be built per degree when a block needs them and
+   dropped, or replaced entirely by Milnor products, which needs those to cost about a table
+   read.
 2. **Memory of one coboundary.** The reduced rows of a weight in flight are as large as its
    matrix: 1 GB at stem 350, 5 GB at 400, terabytes at 800. Four rows in five are never
    changed, and a row is needed again only when a later row or a product lands on its pivot:

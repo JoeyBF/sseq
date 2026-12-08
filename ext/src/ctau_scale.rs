@@ -17,7 +17,8 @@ use sseq::coordinates::Bidegree;
 
 use crate::{
     ctau::{
-        BarCocycle, OpTable, PackedXi, QAlgebra, QMono, fits, mono_degree, mono_len, xi_degree,
+        BarCocycle, OpTable, PackedXi, QAlgebra, QMono, fits, milnor_sources, mono_degree,
+        mono_len, xi_degree,
     },
     save::{SaveKind, ZarrSaveStore},
 };
@@ -180,6 +181,9 @@ pub struct BackboneSource<'a> {
     max_t: Box<dyn Fn(i32) -> i32 + Sync + 'a>,
     /// The operations worth reading, if only some are.
     filter: Option<OpFilter>,
+    /// With [`Self::set_unconjugated`], the largest degree of an operation kept and the
+    /// conjugates of the operations through it (see [`crate::algebraic_novikov::chi_table`]).
+    chi: Option<(i32, Arc<FxHashMap<PackedXi, Vec<PackedXi>>>)>,
 }
 
 /// The operations that act on some monomial of a set of tables, or do so with a shift taken
@@ -267,6 +271,7 @@ impl<'a> BackboneSource<'a> {
             gens: gens.into_iter().collect::<anyhow::Result<_>>()?,
             max_t: Box::new(max_t),
             filter: None,
+            chi: None,
         })
     }
 
@@ -274,6 +279,22 @@ impl<'a> BackboneSource<'a> {
     /// reader passes still applies to those.
     pub fn set_filter(&mut self, filter: OpFilter) {
         self.filter = Some(filter);
+    }
+
+    /// Reads every differential in the basis $\chi(P(R))$ from now on, which is how a
+    /// [`QAlgebra::unconjugated`] takes its operations, keeping the terms of degree at most
+    /// `max_degree`. The filter of [`Self::set_filter`] is then not used, since it names
+    /// operations of the Milnor basis.
+    ///
+    /// As $\chi$ is an involution, $\sum_R c_R P(R) = \sum_T c'_T \chi(P(T))$ with $c'_T$ the
+    /// sum of the $c_R$ with $P(T)$ in $\chi(P(R))$. The Steenrod algebra is cocommutative, so
+    /// $\chi(P(T))$ has the coproduct $\sum_S \chi(P(T - S)) \otimes \chi(P(S))$ and the
+    /// shifts of [`Self::resolved`] read the same in either basis.
+    pub fn set_unconjugated(&mut self, max_degree: i32) {
+        self.chi = Some((
+            max_degree,
+            crate::algebraic_novikov::chi_table_shared(max_degree),
+        ));
     }
 
     /// The largest degree of an operation in a differential read.
@@ -411,6 +432,33 @@ impl<'a> BackboneSource<'a> {
                     );
                     for l in 0..n {
                         let v = FpVector::from_bytes(TWO, dim, &mut cursor)?;
+                        if let Some((max_degree, chi)) = &self.chi {
+                            let mut by_x: FxHashMap<(u16, u32), FxHashSet<PackedXi>> =
+                                FxHashMap::default();
+                            for (idx, _) in v.iter_nonzero() {
+                                let og = target.index_to_op_gen(t, idx);
+                                if og.operation_degree > *max_degree {
+                                    continue;
+                                }
+                                let op = self.ops.pack(og.operation_degree, og.operation_index);
+                                let set = by_x
+                                    .entry((og.generator_degree as u16, og.generator_index as u32))
+                                    .or_default();
+                                for &s in &chi[&op] {
+                                    if !set.remove(&s) {
+                                        set.insert(s);
+                                    }
+                                }
+                            }
+                            let mut terms: Vec<(u16, u32, PackedXi)> = by_x
+                                .into_iter()
+                                .flat_map(|(x, set)| set.into_iter().map(move |s| (x.0, x.1, s)))
+                                .filter(|x| keep(x.2))
+                                .collect();
+                            terms.sort_unstable();
+                            out.extend(terms.into_iter().map(|(tx, i, s)| (l as u32, s, tx, i)));
+                            continue;
+                        }
                         for (idx, _) in v.iter_nonzero() {
                             let og = target.index_to_op_gen(t, idx);
                             if self.filter.as_ref().is_some_and(|f| {
@@ -597,6 +645,9 @@ pub struct OpTables {
     entries: usize,
     /// The segments of the lists when they are sorted by levels dropped.
     by_drop: Option<ByDrop>,
+    /// With [`Self::new_shallow`], the deepest drop the lists hold, and each operation by its
+    /// number.
+    shallow: Option<(u32, Vec<PackedXi>)>,
 }
 
 /// Where the segments of the lists of [`OpTables`] sorted by levels dropped start: the sources
@@ -620,6 +671,29 @@ impl OpTables {
     /// Without `needed`, every operation that acts is kept: the tables then depend on the
     /// monomials alone, which is the cheaper side when they are few (a quotient of $Q$).
     pub fn new(q: &QAlgebra, needed: Option<&FxHashMap<PackedXi, i32>>, max_degree: i32) -> Self {
+        Self::build(q, needed, max_degree, None)
+    }
+
+    /// [`Self::new`] holding only the entries $P(R) \cdot m \ni m'$ with $|m| - |m'|$ at most
+    /// `max_drop`, for a [`QAlgebra::unconjugated`], where [`pullback_bands`] finds the deeper
+    /// sources as Milnor products ([`milnor_sources`]). Every operation of `needed` is
+    /// numbered in every degree it is kept in, whether or not it has shallow entries there.
+    pub fn new_shallow(
+        q: &QAlgebra,
+        needed: &FxHashMap<PackedXi, i32>,
+        max_degree: i32,
+        max_drop: u32,
+    ) -> Self {
+        Self::build(q, Some(needed), max_degree, Some(max_drop))
+    }
+
+    /// [`Self::new`] or [`Self::new_shallow`].
+    fn build(
+        q: &QAlgebra,
+        needed: Option<&FxHashMap<PackedXi, i32>>,
+        max_degree: i32,
+        max_drop: Option<u32>,
+    ) -> Self {
         use maybe_rayon::prelude::*;
         let mut index = Vec::new();
         let mut pairs = Vec::new();
@@ -630,9 +704,11 @@ impl OpTables {
             let rows: Vec<Vec<(PackedXi, u16)>> = (0..monos.len())
                 .into_maybe_par_iter()
                 .map(|idx| {
-                    q.coaction_filtered(&monos[idx], |r| {
-                        needed.is_none_or(|n| n.get(&r).is_some_and(|&reach| e <= reach))
-                    })
+                    q.coaction_shallow(
+                        &monos[idx],
+                        |r| needed.is_none_or(|n| n.get(&r).is_some_and(|&reach| e <= reach)),
+                        max_drop.unwrap_or(u32::MAX),
+                    )
                     .into_iter()
                     .map(|(r, g)| (r, q.index(&g) as u16))
                     .collect()
@@ -651,6 +727,14 @@ impl OpTables {
                 table.insert(run[0].0, (lo, lo + run.len() as u32));
                 lo += run.len() as u32;
             }
+            if let (Some(_), Some(needed)) = (max_drop, needed) {
+                // deeper entries may exist where no shallow one does
+                for (&r, &reach) in needed {
+                    if xi_degree(r) <= e && e <= reach {
+                        table.entry(r).or_insert((lo, lo));
+                    }
+                }
+            }
             index.push(table);
             pairs.push(all.into_iter().map(|x| [x.2, x.1]).collect());
         }
@@ -668,6 +752,13 @@ impl OpTables {
                 list.push(range);
             }
         }
+        let shallow = max_drop.map(|d| {
+            let mut ops = vec![0; ids.len()];
+            for (&r, &id) in &ids {
+                ops[id as usize] = r;
+            }
+            (d, ops)
+        });
         Self {
             index,
             pairs,
@@ -676,6 +767,7 @@ impl OpTables {
             ranges,
             entries,
             by_drop: None,
+            shallow,
         }
     }
 
@@ -705,6 +797,9 @@ impl OpTables {
                 let mut at = FxHashMap::default();
                 let mut keys: Vec<(u16, u16, u16)> = Vec::new();
                 for (&r, &(lo, hi)) in &index[e] {
+                    if lo == hi {
+                        continue;
+                    }
                     let e2 = (e as i32 - xi_degree(r)) as usize;
                     let list = &mut pairs[lo as usize..hi as usize];
                     keys.clear();
@@ -1383,6 +1478,8 @@ struct BandTerm {
     drops: u16,
     sb: u32,
     dk: i16,
+    /// The number of the operation.
+    id: u32,
 }
 
 /// The terms of [`pullback_bands`] for each block of a target space, resolved the first time
@@ -1438,7 +1535,7 @@ fn band_terms(
                 continue;
             };
             let (lo, hi) = list[k];
-            if lo == hi {
+            if lo == hi && tables.shallow.is_none() {
                 continue;
             }
             let Some(&sb) = src.block_id.get(&(cell as u8, t, i)) else {
@@ -1450,9 +1547,10 @@ fn band_terms(
                 lo,
                 hi,
                 from,
-                drops: n - 1,
+                drops: n.saturating_sub(1),
                 sb,
                 dk: src.dk[cell] as i16,
+                id,
             });
         }
     }
@@ -1510,11 +1608,35 @@ pub fn pullback_bands(
                 .map(|x| q.len_at(e2, x.1 as u32) as i32)
                 .collect();
             let mut local: Vec<Vec<u32>> = vec![Vec::new(); group.len()];
+            let mut deep: Vec<(QMono, u32)> = Vec::new();
             let mut cursor: Vec<u32> = Vec::new();
             let mut stamp: Vec<u32> = Vec::new();
             let mut stamp_now = 0u32;
             for term in terms.iter() {
                 let e = term.e as usize;
+                if let Some((max_drop, ops)) = &tables.shallow {
+                    // the sources deeper than the list holds, as a Milnor product
+                    let r = ops[term.id as usize];
+                    let monos = q.monomials(e2);
+                    for (k, &(_, g, lo, hi, _)) in group.iter().enumerate() {
+                        let base = lens[k] + term.dk as i32;
+                        let d_lo = ((lo as i32 - base).max(0) as u32).max(max_drop + 1);
+                        let d_hi = (hi as i32 - base).max(0) as u32;
+                        if d_lo >= d_hi {
+                            continue;
+                        }
+                        deep.clear();
+                        milnor_sources(r, &monos[g as usize], d_lo..d_hi, &mut deep);
+                        for (m, _) in &deep {
+                            let x = q.try_index(m).expect("a source monomial");
+                            let len = mono_len(m) as u16;
+                            local[k].push(src.pos_in(q, term.sb as usize, x, len));
+                        }
+                    }
+                }
+                if term.lo == term.hi {
+                    continue;
+                }
                 let list = &tables.pairs[e][term.lo as usize..term.hi as usize];
                 let starts = &by_drop.starts[e]
                     [term.from as usize..term.from as usize + term.drops as usize + 1];

@@ -242,6 +242,15 @@ fn lazy(
     let q_degree = max_n / 2 + 2;
     // with a bound on the Chow degree, only the monomials that short exist
     let q = QAlgebra::quotient(q_degree, max_k.unwrap_or(q_degree as u32), quotient);
+    // CTAU_CHI=1 takes the operations in the basis chi(P(R)), whose tables are cheaper and whose
+    // transposes are Milnor products; the Hopf cofibers' cell actions are in the Milnor basis
+    let q = if std::env::var("CTAU_CHI").is_ok_and(|v| v == "1") {
+        anyhow::ensure!(specs == "-", "CTAU_CHI=1 takes Ctau alone");
+        source.set_unconjugated(q_degree + 8);
+        q.unconjugated()
+    } else {
+        q
+    };
     // The tables hold the operations that both occur in the backbone and act on a monomial.
     // In a quotient by q_1 and more, or with a bound on the Chow degree, the monomials are few
     // and their coactions short, so the tables are built from them alone and the backbone is
@@ -278,7 +287,24 @@ fn lazy(
             begin.elapsed().as_secs_f64(),
             peak_gb()
         );
-        OpTables::new(&q, Some(&needed_operations(operations, &SHIFTS)), q_degree)
+        let needed = needed_operations(operations, &SHIFTS);
+        // CTAU_TABLE_DROP=d holds only the entries dropping at most d levels; the reduction by
+        // levels finds the deeper ones as Milnor products, in the basis of CTAU_CHI=1
+        match std::env::var("CTAU_TABLE_DROP")
+            .ok()
+            .map(|d| d.parse::<u32>())
+        {
+            Some(d) => {
+                anyhow::ensure!(
+                    transposed
+                        && ext::ctau_dual::by_levels()
+                        && std::env::var("CTAU_CHI").is_ok_and(|v| v == "1"),
+                    "CTAU_TABLE_DROP needs CTAU_CHI=1, CTAU_BY_LEVELS=1 and the transposed export"
+                );
+                OpTables::new_shallow(&q, &needed, q_degree, d?)
+            }
+            None => OpTables::new(&q, Some(&needed), q_degree),
+        }
     };
     eprintln!(
         "operation tables: {} entries: {:.1} s, peak {:.1} GB",
