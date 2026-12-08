@@ -28,7 +28,7 @@ use std::{
 use algebra::Algebra;
 use anyhow::Context;
 use ext::{
-    chain_complex::{ChainComplex, FreeChainComplex},
+    chain_complex::{AugmentedChainComplex, ChainComplex, FreeChainComplex},
     save::{
         ComplexKind, QiKind, SaveStore, StepWrite,
         zarr::{NassauCommand, SaveKind, ZarrSaveStore},
@@ -369,10 +369,23 @@ fn dims(
     let max_t = gens.keys().map(|&(_, t)| t).max().unwrap_or(0) + 1;
     let config: Config = (spec.clone(), prefix).try_into()?;
     let res = ext::utils::construct_standard::<false, _, _>(config, None)?;
-    res.compute_through_bidegree(Bidegree::s_t(0, max_t));
+    // Generators at `s = 0` lie in the degrees of the module, so a bounded module needs resolving
+    // only through its top degree; resolving `s = 0` to `max_t` reduces matrices the size of the
+    // algebra.
+    let top = res
+        .target()
+        .module(0)
+        .max_degree()
+        .map_or(max_t, |d| d.min(max_t));
+    res.compute_through_bidegree(Bidegree::s_t(0, top));
     let min_degree = res.min_degree();
     for t in min_degree..=max_t {
-        gens.insert((0, t), res.number_of_gens_in_bidegree(Bidegree::s_t(0, t)));
+        let n = if t <= top {
+            res.number_of_gens_in_bidegree(Bidegree::s_t(0, t))
+        } else {
+            0
+        };
+        gens.insert((0, t), n);
     }
     let algebra = res.algebra();
     algebra.compute_basis(max_t - min_degree + 1);
