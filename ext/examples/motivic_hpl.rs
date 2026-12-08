@@ -117,14 +117,35 @@ impl Hpl<'_> {
         need.sort_unstable();
         need.dedup();
         let (orders, lift) = (&self.orders, self.lift);
+        let start = Instant::now();
+        let n = need.len();
         let made: Vec<_> = need
             .into_maybe_par_iter()
             .map(|(a, x)| {
+                let t = Instant::now();
                 let base = orders.total((a, x, Default::default()));
-                ((a, x), Arc::new(lift.prepare_transport(&base, (a, x), 1)))
+                let made = Arc::new(lift.prepare_transport(&base, (a, x), 1));
+                ((a, x), made, t.elapsed())
             })
             .collect();
-        self.bases.extend(made);
+        // HPL_LIFT_TIMES=1: the slowest lifts of each call, against the call's wall time.
+        if std::env::var("HPL_LIFT_TIMES").is_ok() && n > 0 {
+            let mut times: Vec<_> = made.iter().map(|(g, _, t)| (*t, *g)).collect();
+            times.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            let total: std::time::Duration = times.iter().map(|t| t.0).sum();
+            eprintln!(
+                "  lifts: {n} generators to tau^{} in {:.1?} wall, {:.1?} summed; slowest {:?}",
+                self.cap,
+                start.elapsed(),
+                total,
+                times
+                    .iter()
+                    .take(5)
+                    .map(|(t, g)| format!("{g:?} {t:.1?}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        self.bases.extend(made.into_iter().map(|(g, b, _)| (g, b)));
     }
 
     /// $\delta_e$ into the space `key`, transposed: for each position of the source space
