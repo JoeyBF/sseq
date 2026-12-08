@@ -60,20 +60,21 @@ fn xor_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// A complex saved by `motivic_hpl`: the weight, homological degree and motivic degree of each
 /// cell, the terms $(y, x, e)$ of $\delta$ ($\tau^e y$ in $\delta x$), and the power of $\tau$
 /// the differential out of each $(h, t)$ was computed to beyond the first ($h$ = [`ALL_H`] for
-/// every $h$ of $t$).
+/// every $h$ of $t$), and that of each cell computed further than its $(h, t)$.
 struct Complex {
     weight: Vec<i32>,
     hdeg: Vec<i32>,
     deg: Vec<i32>,
     delta: Vec<(u32, u32, u32)>,
     caps: FxHashMap<(i32, i32), u32>,
+    cell_caps: FxHashMap<u32, u32>,
 }
 
 /// The `h` of a power in [`Complex::caps`] that holds for every $h$ of a motivic degree.
 const ALL_H: i32 = i32::MIN;
 
 impl Complex {
-    /// Reads `cells.csv`, `delta.csv` and `caps.csv` from `dir`.
+    /// Reads `cells.csv`, `delta.csv`, `caps.csv` and `cell_caps.csv` from `dir`.
     fn read(dir: &std::path::Path) -> anyhow::Result<Self> {
         let rows = |name: &str| -> anyhow::Result<Vec<Vec<i64>>> {
             let text = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
@@ -98,7 +99,17 @@ impl Complex {
                     _ => ((ALL_H, r[0] as i32), r[1] as u32),
                 })
                 .collect(),
+            cell_caps: rows("cell_caps.csv")?
+                .iter()
+                .map(|r| (r[0] as u32, r[1] as u32))
+                .collect(),
         })
+    }
+
+    /// The power the differential out of cell `x` is exact to.
+    fn cell_cap(&self, first: u32, x: u32) -> u32 {
+        let c = self.cap(first, self.hdeg[x as usize], self.deg[x as usize]);
+        self.cell_caps.get(&x).map_or(c, |&o| o.max(c))
     }
 
     /// The power the differential out of `(h, t)` is exact to, `first` where none is recorded.
@@ -443,27 +454,32 @@ fn main() -> anyhow::Result<()> {
             .enumerate()
             .map(|(i, &g)| (g, i as u32))
             .collect();
-        let cap = c.cap(first, h, t);
-        let mut pivots: FxHashMap<u32, (Vec<u32>, Vec<u32>)> = FxHashMap::default();
+        // A combination of cells has its coboundary exact up to the least weight its cells'
+        // are exact to, `top`: entries above it are dropped, and a pivot carries its own.
+        let mut pivots: FxHashMap<u32, (Vec<u32>, Vec<u32>, i64)> = FxHashMap::default();
         for &g in here {
             let wg = c.weight[g as usize];
-            let top = wg as i64 + cap as i64;
-            let first_pos = next.partition_point(|&y| c.weight[y as usize] as i64 > top) as u32;
+            let mut top = wg as i64 + c.cell_cap(first, g) as i64;
+            let first_pos =
+                |top: i64| next.partition_point(|&y| c.weight[y as usize] as i64 > top) as u32;
             let mut col: Vec<u32> = cols[g as usize]
                 .iter()
                 .filter_map(|y| pos.get(y).copied())
-                .filter(|&p| p >= first_pos)
+                .filter(|&p| p >= first_pos(top))
                 .collect();
             col.sort_unstable();
             let mut v = vec![g];
             while let Some(&low) = col.last() {
-                let Some((pc, pv)) = pivots.get(&low) else {
+                let Some((pc, pv, ptop)) = pivots.get(&low) else {
                     break;
                 };
+                top = top.min(*ptop);
                 col = xor_sorted(&col, pc);
-                col.retain(|&p| p >= first_pos);
+                let from = first_pos(top);
+                col.retain(|&p| p >= from);
                 v = xor_sorted(&v, pv);
             }
+            let cap = (top - wg as i64) as u32;
             let Some(&low) = col.last() else {
                 // A cycle through the power computed: d_r of its leading part is zero for every
                 // r up to it, which the pages need to evaluate d_r on any class.
@@ -517,7 +533,7 @@ fn main() -> anyhow::Result<()> {
             let _ = tgt_b;
             sseq.add_differential(r, &MultiDegreeElement::new(src_b, src), tgt.as_slice());
             added += 1;
-            pivots.insert(low, (col, v));
+            pivots.insert(low, (col, v, top));
         }
     }
     sseq.update();
