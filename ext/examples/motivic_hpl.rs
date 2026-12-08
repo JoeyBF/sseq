@@ -59,6 +59,19 @@ fn rss_gb() -> f64 {
     pages * 4096.0 / 1e9
 }
 
+/// CPU seconds this process has used, user and system, from `/proc/self/stat`.
+fn cpu_secs() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The fields after the command name, which is in parentheses and may hold spaces.
+    let rest = stat.rsplit_once(')').map_or("", |x| x.1);
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let ticks: f64 = [11, 12]
+        .iter()
+        .filter_map(|&i| f.get(i)?.parse::<f64>().ok())
+        .sum();
+    ticks / 100.0
+}
+
 /// Exclusive or of sorted position lists.
 fn xor(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut v: Vec<u32> = a.iter().chain(b).copied().collect();
@@ -77,6 +90,8 @@ struct Hpl<'a> {
     orders: Orders<'a>,
     /// The terms of $D(x \otimes 1)$ with $\tau^e$, $e \ge 1$, for each classical generator.
     bases: FxHashMap<(i32, (i32, u32)), Arc<Prepared>>,
+    /// As `bases`, filled by [`Self::base`] from threads sharing the lift.
+    live: dashmap::DashMap<(i32, (i32, u32)), Arc<Prepared>, rustc_hash::FxBuildHasher>,
     /// For a space at a level and a power $e$: source position to target positions of
     /// $\delta_e$ into that space.
     transposed: FxHashMap<(Key, u32), Arc<FxHashMap<u32, Vec<u32>>>>,
@@ -96,6 +111,7 @@ impl Hpl<'_> {
         if cap > self.cap {
             self.orders.raise(cap);
             self.bases.clear();
+            self.live.clear();
             self.cap = cap;
         }
     }
@@ -352,6 +368,21 @@ impl Hpl<'_> {
         self.push_ready(key, chain, f)
     }
 
+    /// $D(x \otimes 1)$ for the classical generator `x`, from `bases` or computed into `live`.
+    /// No lock is held while it is computed, so two threads may both compute it.
+    fn base(&self, x: (i32, (i32, u32))) -> Arc<Prepared> {
+        if let Some(b) = self.bases.get(&x) {
+            return Arc::clone(b);
+        }
+        if let Some(b) = self.live.get(&x) {
+            return Arc::clone(&b);
+        }
+        let total = self.orders.total((x.0, x.1, Default::default()));
+        let b = Arc::new(self.lift.prepare_transport(&total, x, 1));
+        self.live.insert(x, Arc::clone(&b));
+        b
+    }
+
     /// The classical generators under the coordinates `chain` of `key`.
     fn cells_of(&self, (a, u, k): Key, chain: &[u32]) -> Vec<Gen> {
         let tgt = self.space(a, u);
@@ -361,7 +392,7 @@ impl Hpl<'_> {
             .collect()
     }
 
-    /// [`Self::push`] once [`Self::fill_bases`] has had the cells of the chain.
+    /// [`Self::push`], lifting by [`Self::base`] what [`Self::fill_bases`] has not.
     fn push_ready(&self, key: Key, chain: &[u32], f: u32) -> Vec<u32> {
         let (a, u, k) = key;
         let tgt = self.space(a, u);
@@ -370,7 +401,7 @@ impl Hpl<'_> {
         let src = self.space(a - 2 * f as i32 - 1, u - f as i32);
         let mut out = Vec::new();
         for &(g, c) in &placed {
-            let prep = &self.bases[&(g.0, g.1)];
+            let prep = &*self.base((g.0, g.1));
             let mut terms: Vec<((Gen, usize), u32)> = self
                 .lift
                 .transport_prepared(self.source, prep, g)
@@ -573,6 +604,7 @@ fn main() -> anyhow::Result<()> {
         source: &source,
         orders: Orders::new(&lift, &d1, first).with_transport(&act),
         bases: FxHashMap::default(),
+        live: Default::default(),
         transposed: FxHashMap::default(),
         transported: 0,
         timers: Default::default(),
@@ -1205,6 +1237,7 @@ impl ChainSide {
         cols: &mut [Vec<(u32, u32)>],
     ) {
         let start = Instant::now();
+        let cpu = cpu_secs();
         let mut xs: Vec<usize> = xs.to_vec();
         xs.sort_unstable_by_key(|&x| (cap[x], elems[x]));
         if std::env::var("HPL_CHAIN_SERIAL").is_err() {
@@ -1267,10 +1300,11 @@ impl ChainSide {
             }
         }
         eprintln!(
-            "  chain side: {:.1?}; {} chains swept, {} coordinates pushed, h^T on {} \
+            "  chain side: {:.1?}, {:.0} s CPU; {} chains swept, {} coordinates pushed, h^T on {} \
              coordinates over {} homotopy spaces, lift exact to tau^{}; act: {:?} computed (since \
              cleared, clears)",
             start.elapsed(),
+            cpu_secs() - cpu,
             self.swept.len(),
             self.pushed,
             self.transposed,
@@ -1281,18 +1315,12 @@ impl ChainSide {
     }
 
     /// [`Self::sweep`] for every functional alive at the target of each `(key, e)` of `need`,
-    /// all at once: each step of the backward series is one parallel pass over the chains,
-    /// after the classical generators and homotopy columns it reads are made.
-    fn sweep_all(&mut self, hpl: &mut Hpl, dual: &Exported, need: &[(Key, u32)]) {
+    /// each chain a task of its own that lifts the classical generators it reaches as it reaches
+    /// them, so that no chain waits on another's lifts.
+    fn sweep_all(&mut self, hpl: &Hpl, dual: &Exported, need: &[(Key, u32)]) {
         use maybe_rayon::prelude::*;
-        // A chain being swept: its (key, e), functional, and C_0 .. C_{e-1}.
-        struct Task {
-            ke: (Key, u32),
-            j: usize,
-            c: Vec<Vec<u32>>,
-        }
-        let mut tasks: Vec<Task> = Vec::new();
-        let mut first: Vec<(Key, Vec<u32>, u32)> = Vec::new();
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let mut jobs: Vec<((Key, u32), usize, Vec<u32>)> = Vec::new();
         for &((a, u, k), e) in need {
             let e_ = e as i32;
             let (ta, tu, tk) = (a + 2 * e_ + 1, u + e_, k - 2 * e_);
@@ -1308,92 +1336,58 @@ impl ChainSide {
                     .copied()
                     .filter(|&p| tspace.level(p) as i32 <= tk)
                     .collect();
-                first.push(((ta, tu, tk), psi, e));
-                tasks.push(Task {
-                    ke: ((a, u, k), e),
-                    j,
-                    c: vec![Vec::new(); e as usize],
-                });
+                jobs.push((((a, u, k), e), j, psi));
             }
         }
-        // Pushes every chain of `jobs` by delta_f^T, f = 1 ..= e, in parallel.
-        let push_all = |hpl: &mut Hpl, jobs: &[(Key, Vec<u32>, u32)]| -> Vec<Vec<Vec<u32>>> {
-            let cells: Vec<Gen> = (0..jobs.len())
-                .into_maybe_par_iter()
-                .map(|i| hpl.cells_of(jobs[i].0, &jobs[i].1))
-                .collect::<Vec<_>>()
-                .concat();
-            hpl.fill_bases(&cells);
-            let hpl = &*hpl;
-            (0..jobs.len())
-                .into_maybe_par_iter()
-                .map(|i| {
-                    let (key, v, m) = &jobs[i];
-                    (1..=*m).map(|f| hpl.push_ready(*key, v, f)).collect()
-                })
-                .collect()
-        };
-        let out = push_all(hpl, &first);
-        for (t, (job, vs)) in tasks.iter_mut().zip(first.iter().zip(out)) {
-            self.pushed += job.1.len() * vs.len();
-            let e = t.ke.1;
-            for (f, v) in (1..=e).zip(vs) {
-                let i = (e - f) as usize;
-                t.c[i] = xor(&t.c[i], &v);
-            }
-        }
-        let top = need.iter().map(|ke| ke.1).max().unwrap_or(0);
-        for m in (1..top).rev() {
-            let m_ = m as i32;
-            let live: Vec<usize> = (0..tasks.len())
-                .filter(|&i| tasks[i].ke.1 > m && !tasks[i].c[m as usize].is_empty())
-                .collect();
-            let hkey = |t: &Task| -> Key {
-                let (a, u, k) = t.ke.0;
-                (a + 2 * m_ + 1, u + m_, k - 2 * m_)
-            };
-            let mut hkeys: Vec<Key> = live
-                .iter()
-                .map(|&i| hkey(&tasks[i]))
-                .filter(|h| !self.homotopy.contains_key(h))
-                .collect();
-            hkeys.sort_unstable();
-            hkeys.dedup();
-            let made: Vec<(Key, Arc<Vec<Vec<u32>>>)> = hkeys
-                .into_maybe_par_iter()
-                .map(|h| (h, Arc::new(hpl.homotopy_columns(h))))
-                .collect();
-            self.homotopy.extend(made);
-            let homotopy = &self.homotopy;
-            let jobs: Vec<(Key, Vec<u32>, u32)> = live
-                .clone()
-                .into_maybe_par_iter()
-                .map(|i| {
-                    let h = hkey(&tasks[i]);
-                    (
-                        h,
-                        h_transpose_with(&homotopy[&h], &tasks[i].c[m as usize]),
-                        m,
-                    )
-                })
-                .collect();
-            self.transposed += jobs.iter().map(|j| j.1.len()).sum::<usize>();
-            let out = push_all(hpl, &jobs);
-            for (&i, (job, vs)) in live.iter().zip(jobs.iter().zip(out)) {
-                self.pushed += job.1.len() * vs.len();
-                for (f, v) in (1..=m).zip(vs) {
-                    let i2 = (m - f) as usize;
-                    tasks[i].c[i2] = xor(&tasks[i].c[i2], &v);
+        let homotopy: dashmap::DashMap<Key, Arc<Vec<Vec<u32>>>, rustc_hash::FxBuildHasher> =
+            std::mem::take(&mut self.homotopy).into_iter().collect();
+        let (pushed, transposed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let done: Vec<((Key, u32), usize, Vec<u32>)> = jobs
+            .into_maybe_par_iter()
+            .map(|(ke, j, psi)| {
+                let ((a, u, k), e) = ke;
+                let e_ = e as i32;
+                let tkey: Key = (a + 2 * e_ + 1, u + e_, k - 2 * e_);
+                let mut c: Vec<Vec<u32>> = vec![Vec::new(); e as usize];
+                for f in 1..=e {
+                    let v = hpl.push_ready(tkey, &psi, f);
+                    pushed.fetch_add(psi.len(), Relaxed);
+                    c[(e - f) as usize] = xor(&c[(e - f) as usize], &v);
                 }
-            }
-        }
+                for m in (1..e).rev() {
+                    if c[m as usize].is_empty() {
+                        continue;
+                    }
+                    let m_ = m as i32;
+                    let hkey: Key = (a + 2 * m_ + 1, u + m_, k - 2 * m_);
+                    let cols = match homotopy.get(&hkey) {
+                        Some(c) => Arc::clone(&c),
+                        None => {
+                            let made = Arc::new(hpl.homotopy_columns(hkey));
+                            homotopy.insert(hkey, Arc::clone(&made));
+                            made
+                        }
+                    };
+                    let hv = h_transpose_with(&cols, &c[m as usize]);
+                    transposed.fetch_add(hv.len(), Relaxed);
+                    for f in 1..=m {
+                        let v = hpl.push_ready(hkey, &hv, f);
+                        pushed.fetch_add(hv.len(), Relaxed);
+                        c[(m - f) as usize] = xor(&c[(m - f) as usize], &v);
+                    }
+                }
+                (ke, j, std::mem::take(&mut c[0]))
+            })
+            .collect();
+        self.homotopy = homotopy.into_iter().collect();
+        self.pushed += pushed.into_inner();
+        self.transposed += transposed.into_inner();
         let mut swept: FxHashMap<(Key, u32), Vec<(usize, Vec<u32>)>> = FxHashMap::default();
         for &ke in need {
             swept.entry(ke).or_default();
         }
-        for mut t in tasks {
-            let c0 = std::mem::take(&mut t.c[0]);
-            swept.get_mut(&t.ke).unwrap().push((t.j, c0));
+        for (ke, j, c0) in done {
+            swept.get_mut(&ke).unwrap().push((j, c0));
         }
         self.swept
             .extend(swept.into_iter().map(|(ke, v)| (ke, Arc::new(v))));
