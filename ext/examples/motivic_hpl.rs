@@ -1011,11 +1011,21 @@ fn chain_check(
         }
     }
     let mut xs: Vec<usize> = (0..elems.len()).filter(|&x| ecap[x] >= 2).collect();
-    xs.sort_unstable_by_key(|&x| elems[x]);
+    // By the power each needs, so that the lift is raised only for the elements that need it.
+    xs.sort_unstable_by_key(|&x| (ecap[x], elems[x]));
     for x in xs {
         let (a, u, i, k) = elems[x];
         if 2 * u - a < 1 {
             continue;
+        }
+        if ecap[x] > hpl.cap {
+            eprintln!(
+                "  raising the lift to tau^{} after {:.1?}: {} classical generators so far",
+                ecap[x],
+                start.elapsed(),
+                hpl.bases.len()
+            );
+            hpl.raise(ecap[x]);
         }
         let cap = ecap[x].min(hpl.cap);
         let reach = hpl.keys(a, u, k, cap).len() as u32;
