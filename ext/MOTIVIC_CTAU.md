@@ -1008,6 +1008,21 @@ A Milnor product costs 0.15 to 1.5 µs per source against a few cache misses for
 entry, so `d` trades the tables against the export; at stem 200 even `d = 0` costs only 40%
 more export.
 
+Growth with `d = 7` (same node, shared; stem 320 byte for byte the Milnor basis at `d` 3 and 7,
+which took 16 minutes and 14 GB there):
+
+| stem | table entries | tables, wall | export, CPU | total, wall | peak |
+|---|---|---|---|---|---|
+| 280 | 2.0e8 | 42 s | 450 s | 1.6 min | 2.7 GB |
+| 320 | 6.0e8 | 118 s | 2017 s | 5.6 min | 6.9 GB |
+| 360 | 1.6e9 | 369 s | 6424 s | 17 min | 16.5 GB |
+
+About 3 times per 40 stems in everything. At stem 320 the export is 42% the join of each
+block's rows with its terms' lists (2.8e10 pairs, 94% of them empty), 13% Milnor products and
+10% resolving the terms of a block; a filter of the targets of each list halved the searches
+and saved 2% of the time, so the cost is visiting the pairs, which the `χ` basis makes 1.5 to
+2 times as many.
+
 Three things stand between this and stem 800, in order:
 
 1. **Tables.** With `d` small they are a few percent of the reads and no longer the largest
