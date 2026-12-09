@@ -733,6 +733,15 @@ alone: `c_0` (5 words) 50, `Ph_1` (3) 38, `d_0` (28) 97, `f_0` (12) 73, `c_1` (2
 `e_0` (61) 227 CPU seconds. It goes with the number of words times their length; a sparser `Γ`
 (adding a coboundary of the cobar complex) is the lever for the long ones.
 
+Through stem 400 with the six products (`c_0`, `Ph_1`, `d_0`, `e_0`, `f_0`, `c_1`; 40 threads on a
+node of its own, slurm job 43636232): 4.8 hours, 508172 CPU seconds against 22856 for the export
+alone, and 125 GB at the peak against 37. The maps built 6.8e11 entries, which is nearly all
+the time. The towers and `h_j` are byte for byte those of the export alone, the 58250007 rows
+of `Ctau_products.csv` commute pairwise with each other and with `h_1..h_4` as above, and the
+whole is archived as `/rs/rs_grp_csht/resolutions/ctau_e2/products_n400.tar.zst` (with the
+`.gamma` files). The factor over the export grows with the stem (13 at 200, 22 at 400), so at
+stem 512 the products want a sparser `Γ` or more sharing between words first.
+
 ### Measured
 
 The export with `h_1..h_4` and the cell maps, 24 threads, 12 weights in flight through stem
