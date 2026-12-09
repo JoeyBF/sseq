@@ -1067,15 +1067,23 @@ which took 16 minutes and 14 GB there):
 | 320 | 6.0e8 | 118 s | 2017 s | 5.6 min | 6.9 GB |
 | 360 | 1.6e9 | 369 s | 6424 s | 17 min | 16.5 GB |
 | 400 | 4.1e9 | 912 s | 22856 s | 53 min | 37.3 GB (tables 29.9) |
+| 512 | 3.7e10 | 8634 s | 755866 s | 10.6 h | 329 GB (tables 236) |
 
 Stem 400 has 17782254 towers; through stem 360 they are those of the run to 360, ids
 included, and so are the products by `h_j` landing through stem 340. Archived as
 `/rs/rs_grp_csht/resolutions/ctau_e2/transposed_n400.tar.zst`.
 
-About 3 times per 40 stems in everything, and the tables are most of the peak: at stem 512
-(the top degree, 258, has 45215 monomials and fits the `u16` positions; degree 402, for stem
-800, has 343707 and does not) they would be 7e10 entries, about 280 GB, against some 10 hours
-of export on 12 threads. At stem 320 the export is 42% the join of each
+Stem 512 ran on a node of its own (40 threads, 8 weights in flight; slurm job 43635185) and
+has 73832458 towers and 115565776 products by `h_j`. Through stem 400 it is the run to 400
+exactly: the 17782253 towers with their ids and lengths, and the 18314105 rows of `h_j`
+restricted to the targets that run holds. Archived as
+`/rs/rs_grp_csht/resolutions/ctau_e2/transposed_n512.tar.zst` (279 MB; `Ctau_towers.csv`,
+`Ctau_h.csv` and the log).
+
+About 3 times per 40 stems in everything, and the tables are most of the peak. At stem 512 the
+top degree, 258, has 45215 monomials and fits the `u16` positions (degree 402, for stem 800,
+has 343707 and does not); the tables came to 3.7e10 entries and 236 GB of the 329 GB peak,
+about half the projection of 7e10 entries. At stem 320 the export is 42% the join of each
 block's rows with its terms' lists (2.8e10 pairs, 94% of them empty), 13% Milnor products and
 10% resolving the terms of a block; a filter of the targets of each list halved the searches
 and saved 2% of the time, so the cost is visiting the pairs, which the `χ` basis makes 1.5 to
