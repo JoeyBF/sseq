@@ -12,9 +12,9 @@ use fp::matrix::{SparseEchelon, SparseWorkspace};
 use rustc_hash::FxHashMap;
 
 use crate::{
-    ctau::{PackedXi, QAlgebra},
+    ctau::{BarCocycle, PackedXi, QAlgebra, QMono, xi_degree},
     ctau_scale::{
-        BackboneSource, BandCache, Complex, NEVER, OpTables, Phase, Resolved, Space,
+        BackboneSource, BandCache, Complex, NEVER, OpTables, Phase, Resolved, Space, cancel_pairs,
         pullback_bands, pullback_rows, timed,
     },
 };
@@ -96,10 +96,23 @@ const TOP_CELL: u8 = 4;
 /// The index of the bottom cell map.
 const BOTTOM_CELL: u8 = 5;
 
+/// The index of the first product of [`DualOptions::products`] among the maps of
+/// [`Pulled::map`].
+const FIRST_PRODUCT: u8 = 6;
+
+/// A product an export computes besides the $h_j$: by the class of `gamma`, written under
+/// `name`.
+#[derive(Debug, Clone)]
+pub struct BarProduct {
+    pub name: String,
+    pub gamma: BarCocycle,
+}
+
 /// The image of a tower functional under the transpose of a cochain map, reduced by the rows
 /// out of its source space: what is left for the functionals of that space to account for.
 struct Pulled {
-    /// The map: $h_{j+1}$ for `j` below 4, [`TOP_CELL`] or [`BOTTOM_CELL`].
+    /// The map: $h_{j+1}$ for `j` below 4, [`TOP_CELL`], [`BOTTOM_CELL`], or a product from
+    /// [`FIRST_PRODUCT`] on.
     map: u8,
     /// The filtration, weight and index of the tower pulled back.
     target: (i32, i32, u32),
@@ -135,8 +148,10 @@ pub struct DualStats {
     /// to reduce them.
     pub map_entries: usize,
     pub map_additions: usize,
-    /// The nonzero coefficients of the $h_j$.
+    /// The nonzero coefficients of the $h_j$, and of the products of
+    /// [`DualOptions::products`].
     pub products: usize,
+    pub bar_products: usize,
 }
 
 impl DualStats {
@@ -156,6 +171,7 @@ impl DualStats {
             map_entries: self.map_entries + o.map_entries,
             map_additions: self.map_additions + o.map_additions,
             products: self.products + o.products,
+            bar_products: self.bar_products + o.bar_products,
         }
     }
 }
@@ -166,6 +182,9 @@ pub struct DualOptions {
     /// The weights of one filtration reduced at the same time: the peak is that many of the
     /// largest coboundaries, so lowering it trades time for memory.
     pub in_flight: usize,
+    /// The products by the classes of these cocycles on the bar resolution, of the sphere
+    /// alone: they need the reduction level by level.
+    pub products: Vec<BarProduct>,
 }
 
 /// The id of tower `i` at filtration `a` and weight `u`.
@@ -186,6 +205,13 @@ struct Step<'a> {
     /// each map computed and its sums with the cell actions.
     plans: &'a FxHashMap<PackedXi, Resolved>,
     bb: &'a dyn crate::ctau_scale::Backbone,
+    products: &'a [BarProduct],
+    /// For the products, the differentials out of filtration `a + 1 + j` resolved for the
+    /// letters of their words that a lift takes there, by `j`.
+    bar_plans: Vec<FxHashMap<PackedXi, Resolved>>,
+    /// The towers two filtrations up and more, which the products of length two and more land
+    /// in.
+    far: FxHashMap<(i32, i32), Arc<Vec<Tower>>>,
 }
 
 /// Whether the coboundaries are reduced a level of the source at a time
@@ -348,6 +374,7 @@ struct Reduction {
     towers_csv: String,
     h_csv: String,
     cell_csv: String,
+    bar_csv: String,
     stats: DualStats,
 }
 
@@ -608,6 +635,7 @@ impl Step<'_> {
         let mut towers_csv = String::new();
         let mut h_csv = String::new();
         let mut cell_csv = String::new();
+        let mut bar_csv = String::new();
         let mut towers = Vec::new();
         if self.in_range(a + 1, u) {
             stats.towers = functionals.towers.len();
@@ -643,6 +671,7 @@ impl Step<'_> {
                         pulled,
                         &mut h_csv,
                         &mut cell_csv,
+                        &mut bar_csv,
                         &mut stats,
                     )
                 })?;
@@ -656,6 +685,7 @@ impl Step<'_> {
             towers_csv,
             h_csv,
             cell_csv,
+            bar_csv,
             stats,
         })
     }
@@ -676,6 +706,7 @@ impl Step<'_> {
         pulled: &[Pulled],
         h_csv: &mut String,
         cell_csv: &mut String,
+        bar_csv: &mut String,
         stats: &mut DualStats,
     ) -> anyhow::Result<()> {
         use std::fmt::Write;
@@ -723,6 +754,10 @@ impl Step<'_> {
             if map < TOP_CELL {
                 stats.products += targets.len();
                 writeln!(h_csv, "{},{source},{}", map + 1, targets.join(" "))?;
+            } else if map >= FIRST_PRODUCT {
+                stats.bar_products += targets.len();
+                let name = &self.products[(map - FIRST_PRODUCT) as usize].name;
+                writeln!(bar_csv, "{name},{source},{}", targets.join(" "))?;
             } else {
                 writeln!(cell_csv, "{source},{}", targets.join(" "))?;
             }
@@ -870,6 +905,46 @@ impl Step<'_> {
                 );
             }
         }
+        for (b, product) in self.products.iter().enumerate() {
+            let beta = product.gamma.degree;
+            let (a2, u2) = (a + beta.a, u + beta.u);
+            if !self.in_range(a2, u2) {
+                continue;
+            }
+            let towers = if beta.a == 1 {
+                above.get(&u2)
+            } else {
+                self.far.get(&(a2, u2))
+            };
+            let Some(towers) = towers.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            // The product raises the level by that of the class: a tower that dies at level
+            // `d` is a functional on cohomology below `d - k` of the source.
+            let deaths: Vec<u16> = towers
+                .iter()
+                .map(|t| match t.death {
+                    NEVER => NEVER,
+                    d => d.saturating_sub(beta.k as u16),
+                })
+                .collect();
+            let (images, built) = timed(Phase::MapBuild, || {
+                self.bar_pullback(&product.gamma, u, towers, &deaths)
+            });
+            stats.map_built_entries += built;
+            for (i, (&death, image)) in deaths.iter().zip(images).enumerate() {
+                if death == 0 {
+                    continue;
+                }
+                pull_one(
+                    FIRST_PRODUCT + b as u8,
+                    (a2, u2, i as u32),
+                    death,
+                    &mut image.into_iter().map(|x| dim - 1 - x),
+                    stats,
+                );
+            }
+        }
         match self.maps {
             Maps::Products => {}
             // the coordinates on the top cell are a cochain of the sphere
@@ -945,6 +1020,122 @@ impl Step<'_> {
             }
         }
         out
+    }
+
+    /// The transpose of the product by the class of `gamma` out of filtration `self.a` and
+    /// weight `u`, applied to each of `towers`: for each, the positions of the source space (not
+    /// counted from the end) of its image, sorted, at least on the levels below its entry of
+    /// `deaths`; and the entries built.
+    ///
+    /// The product is the lift of a cocycle along the contracting homotopy of the bar
+    /// resolution followed by $\Gamma \otimes 1$ (see [`BarCocycle`]): a sum over the words of
+    /// $\Gamma$ of a step per letter, each the cup product of [`pullback_bands`] with the letter
+    /// as its shift, and then the multiplication by the value of $\Gamma$ on the word. Its
+    /// transpose divides by the value and then pulls back a letter at a time, from the last
+    /// step to the first; the images of words that have the same letters left to go are
+    /// summed, since the steps after that are the same.
+    fn bar_pullback(
+        &self,
+        gamma: &BarCocycle,
+        u: i32,
+        towers: &[Tower],
+        deaths: &[u16],
+    ) -> (Vec<Vec<u32>>, usize) {
+        let q = self.q;
+        let a = self.a;
+        // the cochains a lift has reached when the letters `rest` are left to go
+        let space = |rest: &[PackedXi]| {
+            let du: i32 = rest.iter().map(|&r| xi_degree(r)).sum();
+            Space::new(self.bb, q, self.cx, a + rest.len() as i32, u + du)
+        };
+        let top = Space::new(self.bb, q, self.cx, a + gamma.degree.a, u + gamma.degree.u);
+        let decoded: Vec<Vec<(usize, u16, u32, QMono)>> = towers
+            .iter()
+            .map(|t| {
+                t.psi
+                    .iter()
+                    .map(|&p| {
+                        let (cell, t, i, m, _) = top.decode(q, p);
+                        (cell, t, i, m)
+                    })
+                    .collect()
+            })
+            .collect();
+        // the image of each tower so far, by the letters left to go
+        let mut state: FxHashMap<Vec<PackedXi>, Vec<Vec<u32>>> = FxHashMap::default();
+        for (word, value) in &gamma.values {
+            let inner = space(word);
+            let images = state
+                .entry(word.clone())
+                .or_insert_with(|| vec![Vec::new(); towers.len()]);
+            for x in value {
+                for (image, psi) in images.iter_mut().zip(&decoded) {
+                    for (cell, t, i, m) in psi {
+                        if let Some(y) = mono_div(m, x) {
+                            image.push(inner.pos(q, *cell, *t, *i, &y));
+                        }
+                    }
+                }
+            }
+        }
+        let mut built = 0;
+        for len in (1..=gamma.degree.a as usize).rev() {
+            let mut keys: Vec<Vec<PackedXi>> =
+                state.keys().filter(|k| k.len() == len).cloned().collect();
+            keys.sort_unstable();
+            for rho in keys {
+                let mut images = state.remove(&rho).unwrap();
+                // the depth each row is read to: the latest death of a tower that reads it
+                let mut depth: FxHashMap<u32, u16> = FxHashMap::default();
+                for (image, &death) in images.iter_mut().zip(deaths) {
+                    cancel_pairs(image);
+                    for &p in image.iter() {
+                        let d = depth.entry(p).or_insert(0);
+                        *d = (*d).max(death);
+                    }
+                }
+                let requests: Vec<(u32, u16, u16)> = depth
+                    .into_iter()
+                    .filter(|x| x.1 > 0)
+                    .map(|(p, d)| (p, 0, d))
+                    .collect();
+                if requests.is_empty() {
+                    continue;
+                }
+                let (src, tgt) = (space(&rho[1..]), space(&rho));
+                let (rows, n) = pullback_bands(
+                    q,
+                    &self.bar_plans[len - 1],
+                    self.tables,
+                    self.cx,
+                    &src,
+                    &tgt,
+                    rho[0],
+                    &BandCache::new(&tgt),
+                    &requests,
+                );
+                built += n;
+                let row_of: FxHashMap<u32, usize> =
+                    requests.iter().enumerate().map(|(k, x)| (x.0, k)).collect();
+                let out = state
+                    .entry(rho[1..].to_vec())
+                    .or_insert_with(|| vec![Vec::new(); towers.len()]);
+                for (image, out) in images.iter().zip(out) {
+                    for p in image {
+                        if let Some(&k) = row_of.get(p) {
+                            out.extend_from_slice(&rows[k]);
+                        }
+                    }
+                }
+            }
+        }
+        let mut images = state
+            .remove(&Vec::new())
+            .unwrap_or_else(|| vec![Vec::new(); towers.len()]);
+        for image in &mut images {
+            cancel_pairs(image);
+        }
+        (images, built)
     }
 
     /// [`pullback_rows`] for the map `shift` into `tgt`, read by levels dropped
@@ -1113,6 +1304,25 @@ pub fn export(
             open("h", "j,source,targets")?,
         )),
     };
+    anyhow::ensure!(
+        options.products.is_empty() || (matches!(maps, Maps::Products) && *BY_LEVELS),
+        "products by bar cocycles need the sphere alone and CTAU_BY_LEVELS=1"
+    );
+    anyhow::ensure!(
+        options.products.iter().all(|p| p.gamma.degree.a >= 1),
+        "a product by a class of filtration zero lands in the filtration being reduced"
+    );
+    let mut w_bar = if options.products.is_empty() {
+        None
+    } else {
+        Some(open("products", "product,source,targets")?)
+    };
+    let max_len = options
+        .products
+        .iter()
+        .map(|p| p.gamma.degree.a)
+        .max()
+        .unwrap_or(0);
     let mut w_cell = match maps {
         Maps::Products => None,
         Maps::WithTopCell(_) => Some(open("pstar", "source,targets")?),
@@ -1169,6 +1379,32 @@ pub fn export(
         let plans = timed(Phase::Slices, || {
             source.resolved(a + 1, keep, tables, &shifts)
         })?;
+        // the letters a lift takes into each filtration above
+        let mut bar_plans = Vec::new();
+        for len in 1..=max_len {
+            let mut letters: Vec<PackedXi> = options
+                .products
+                .iter()
+                .flat_map(|p| p.gamma.values.keys())
+                .filter(|w| w.len() >= len as usize)
+                .map(|w| w[w.len() - len as usize])
+                .collect();
+            letters.sort_unstable();
+            letters.dedup();
+            bar_plans.push(if a + len <= source.max_a() && !letters.is_empty() {
+                timed(Phase::Slices, || {
+                    source.resolved(a + len, keep, tables, &letters)
+                })?
+            } else {
+                FxHashMap::default()
+            });
+        }
+        let far: FxHashMap<(i32, i32), Arc<Vec<Tower>>> = exported
+            .towers
+            .iter()
+            .filter(|((a2, _), _)| (a + 2..=a + max_len).contains(a2))
+            .map(|(&k, v)| (k, Arc::clone(v)))
+            .collect();
         // the spaces read the generators of the backbone and nothing else of it
         let window = source.window(Vec::new());
         let step = Step {
@@ -1180,6 +1416,9 @@ pub fn export(
             a,
             plans: &plans,
             bb: &window,
+            products: &options.products,
+            bar_plans,
+            far,
         };
         // A product into weight u + 2^j is pulled back to weight u, so the higher weights go
         // first.
@@ -1207,6 +1446,9 @@ pub fn export(
                 }
                 if let Some(w) = w_cell.as_mut() {
                     w.write_all(red.cell_csv.as_bytes())?;
+                }
+                if let Some(w) = w_bar.as_mut() {
+                    w.write_all(red.bar_csv.as_bytes())?;
                 }
                 stats = stats.merge(red.stats);
             }
@@ -1242,4 +1484,13 @@ fn cpu_secs() -> f64 {
         .filter_map(|&i| f.get(i)?.parse::<f64>().ok())
         .sum();
     ticks / 100.0
+}
+
+/// The monomial `m / x`, if `x` divides `m`.
+fn mono_div(m: &QMono, x: &QMono) -> Option<QMono> {
+    let mut out = *m;
+    for (o, &e) in out.iter_mut().zip(x) {
+        *o = o.checked_sub(e)?;
+    }
+    Some(out)
 }

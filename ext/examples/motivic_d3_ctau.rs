@@ -140,7 +140,10 @@ fn main() -> anyhow::Result<()> {
         &Maps::Products,
         &|_| true,
         &scratch,
-        &DualOptions { in_flight: 8 },
+        &DualOptions {
+            in_flight: 8,
+            products: Vec::new(),
+        },
     )?;
     std::fs::remove_dir_all(&scratch)?;
     let t_dual = begin.elapsed() - t_ext;

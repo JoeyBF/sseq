@@ -10,8 +10,8 @@ use std::{
 use algebra::AlgebraType;
 use ext::{
     chain_complex::ChainComplex,
-    ctau::{BarComparison, OpTable, QAlgebra, QPoly, Tri},
-    ctau_dual::{DualOptions, Exported, Maps},
+    ctau::{BarCocycle, BarComparison, OpTable, QAlgebra, QPoly, Tri},
+    ctau_dual::{BarProduct, DualOptions, Exported, Maps},
     ctau_lazy::{LazyOptions, export},
     ctau_scale::{
         BackboneSource, Complex, NEVER, OpFilter, OpTables, ScaledExt, StreamedBackbone,
@@ -85,6 +85,12 @@ fn products(
     }
     res.compute_through_stem(Bidegree::n_s(bound, bound + 1));
     let cmp = BarComparison::new(res, ops);
+    // CTAU_GAMMA_DIR=dir writes the cocycle on the bar resolution of each generator there, for
+    // CTAU_PRODUCTS of the transposed export
+    let gamma_dir = std::env::var("CTAU_GAMMA_DIR").ok().map(PathBuf::from);
+    if let Some(d) = &gamma_dir {
+        std::fs::create_dir_all(d)?;
+    }
     // landing[(a, u)]: the products that land there, by level
     let mut landing: std::collections::HashMap<(i32, i32), Vec<(u16, Vec<u32>)>> =
         Default::default();
@@ -139,6 +145,11 @@ fn products(
                     g.entry((t as i32, x)).or_default().push(m);
                 }
                 let gamma = cmp.cocycle_of(q, Tri::new(a, u, birth as i32), &g);
+                if let Some(gamma_dir) = &gamma_dir {
+                    let mut w =
+                        BufWriter::new(File::create(gamma_dir.join(format!("{id}.gamma")))?);
+                    gamma.write(&mut w)?;
+                }
                 let rows: Vec<(Rows, (i32, i32), Vec<(u16, Vec<u32>)>)> = ctau
                     .keys()
                     .to_vec()
@@ -244,7 +255,39 @@ fn lazy(
     let q = QAlgebra::quotient(q_degree, max_k.unwrap_or(q_degree as u32), quotient);
     // CTAU_CHI=1 takes the operations in the basis chi(P(R)), whose tables are cheaper and whose
     // transposes are Milnor products; the Hopf cofibers' cell actions are in the Milnor basis
-    let q = if std::env::var("CTAU_CHI").is_ok_and(|v| v == "1") {
+    let chi = std::env::var("CTAU_CHI").is_ok_and(|v| v == "1");
+    // CTAU_PRODUCTS=name=file,... multiplies by the classes of these cocycles on the bar
+    // resolution (written by CTAU_GAMMA_DIR), in the transposed export
+    let mut products = Vec::new();
+    for spec in std::env::var("CTAU_PRODUCTS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|x| !x.is_empty())
+    {
+        let (name, path) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("CTAU_PRODUCTS takes name=file, not {spec:?}"))?;
+        let gamma = BarCocycle::read(&std::fs::read_to_string(path)?)?;
+        let gamma = if chi { gamma.to_chi() } else { gamma };
+        products.push(BarProduct {
+            name: name.to_string(),
+            gamma,
+        });
+    }
+    anyhow::ensure!(
+        products.is_empty() || transposed,
+        "CTAU_PRODUCTS needs the transposed export"
+    );
+    // the shifts the tables hold: those of SHIFTS and the letters of the products
+    let mut shifts: Vec<u128> = SHIFTS.to_vec();
+    shifts.extend(
+        products
+            .iter()
+            .flat_map(|p| p.gamma.values.keys().flatten().copied()),
+    );
+    shifts.sort_unstable();
+    shifts.dedup();
+    let q = if chi {
         anyhow::ensure!(specs == "-", "CTAU_CHI=1 takes Ctau alone");
         source.set_unconjugated(q_degree + 8);
         q.unconjugated()
@@ -257,6 +300,10 @@ fn lazy(
     // filtered by the tables; otherwise one pass over the backbone lists its operations
     // first, a few filtrations at a time, which holds them unfiltered.
     let from_monomials = quotient >= 2 || max_k.is_some();
+    anyhow::ensure!(
+        products.is_empty() || !from_monomials,
+        "CTAU_PRODUCTS needs every monomial and Chow degree"
+    );
     let start = Instant::now();
     let mut tables = if from_monomials {
         OpTables::new(&q, None, q_degree)
@@ -287,7 +334,7 @@ fn lazy(
             begin.elapsed().as_secs_f64(),
             peak_gb()
         );
-        let needed = needed_operations(operations, &SHIFTS);
+        let needed = needed_operations(operations, &shifts);
         // CTAU_TABLE_DROP=d holds only the entries dropping at most d levels; the reduction by
         // levels finds the deeper ones as Milnor products, in the basis of CTAU_CHI=1
         match std::env::var("CTAU_TABLE_DROP")
@@ -359,6 +406,7 @@ fn lazy(
     if transposed {
         let options = DualOptions {
             in_flight: options.in_flight,
+            products,
         };
         let bound = |cx: Complex| Complex {
             max_k,

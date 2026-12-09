@@ -1471,6 +1471,7 @@ impl ChainMapTerms {
 /// $z_0$ of $P_a$, and the splittings of each $\theta_j$ with $\theta_j' \neq 1$: the lift of
 /// $c$ to the bar resolution of $Q$ along the contracting homotopy $[\dots] \mapsto 1[\dots]$,
 /// followed by $\Gamma \otimes 1$ and the multiplication of $Q$.
+#[derive(Debug, Clone)]
 pub struct BarCocycle {
     /// The tridegree of $\beta$.
     pub degree: Tri,
@@ -1601,20 +1602,7 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
         let mut values = FxHashMap::default();
         let mut word = Vec::new();
         self.enumerate(q, &module, g, &letters, x, &mut word, 0, &mut values);
-        let mut extensions: FxHashMap<Vec<PackedXi>, Vec<PackedXi>> = FxHashMap::default();
-        for w in values.keys() {
-            for i in 0..w.len() {
-                let e = extensions.entry(w[i + 1..].to_vec()).or_default();
-                if !e.contains(&w[i]) {
-                    e.push(w[i]);
-                }
-            }
-        }
-        BarCocycle {
-            degree: x,
-            values,
-            extensions,
-        }
+        BarCocycle::from_values(x, values)
     }
 
     /// Extends `word` to the left by every letter and evaluates the cocycle `g` on the complete
@@ -1665,6 +1653,133 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
 }
 
 impl BarCocycle {
+    /// The cocycle of tridegree `degree` with the nonzero `values`.
+    pub fn from_values(degree: Tri, values: FxHashMap<Vec<PackedXi>, QPoly>) -> Self {
+        let mut extensions: FxHashMap<Vec<PackedXi>, Vec<PackedXi>> = FxHashMap::default();
+        for w in values.keys() {
+            for i in 0..w.len() {
+                let e = extensions.entry(w[i + 1..].to_vec()).or_default();
+                if !e.contains(&w[i]) {
+                    e.push(w[i]);
+                }
+            }
+        }
+        Self {
+            degree,
+            values,
+            extensions,
+        }
+    }
+
+    /// Writes the cocycle as text: a line `a u k`, then a line per word, its letters in hex
+    /// from the left, a colon, and the monomials of its value as exponents joined by `.`,
+    /// separated by `;`. Words are sorted, so equal cocycles write equal files.
+    pub fn write(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        let x = self.degree;
+        writeln!(w, "{} {} {}", x.a, x.u, x.k)?;
+        let mut words: Vec<(&Vec<PackedXi>, &QPoly)> = self.values.iter().collect();
+        words.sort();
+        for (word, value) in words {
+            let letters: Vec<String> = word.iter().map(|r| format!("{r:x}")).collect();
+            let mut monos: Vec<&QMono> = value.iter().collect();
+            monos.sort();
+            let monos: Vec<String> = monos
+                .iter()
+                .map(|m| {
+                    m.iter()
+                        .map(|e| e.to_string())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .collect();
+            writeln!(w, "{}:{}", letters.join(" "), monos.join(";"))?;
+        }
+        Ok(())
+    }
+
+    /// Reads a cocycle written by [`Self::write`].
+    pub fn read(text: &str) -> anyhow::Result<Self> {
+        let mut lines = text.lines();
+        let head: Vec<i32> = lines
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("an empty cocycle file"))?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        anyhow::ensure!(head.len() == 3, "the first line is not `a u k`");
+        let mut values = FxHashMap::default();
+        for line in lines.filter(|l| !l.is_empty()) {
+            let (word, value) = line
+                .split_once(':')
+                .ok_or_else(|| anyhow::anyhow!("no colon in {line:?}"))?;
+            let word: Vec<PackedXi> = word
+                .split_whitespace()
+                .map(|r| PackedXi::from_str_radix(r, 16))
+                .collect::<Result<_, _>>()?;
+            let mut poly = QPoly::new();
+            for m in value.split(';') {
+                let mut mono: QMono = [0; Q_VARS];
+                for (slot, e) in mono.iter_mut().zip(m.split('.')) {
+                    *slot = e.parse()?;
+                }
+                poly.push(mono);
+            }
+            values.insert(word, poly);
+        }
+        Ok(Self::from_values(
+            Tri::new(head[0], head[1], head[2]),
+            values,
+        ))
+    }
+
+    /// The same cocycle on the bar words whose letters are $\chi(P(R))$ rather than $P(R)$:
+    /// for the backbone in that basis, whose terms split by the coproduct as the Milnor basis
+    /// does, $\chi$ being a map of coalgebras.
+    pub fn to_chi(&self) -> Self {
+        let max_degree = self
+            .values
+            .keys()
+            .flatten()
+            .map(|&r| xi_degree(r))
+            .max()
+            .unwrap_or(0);
+        // the letters chi(P(R)) in whose expansion P(S) occurs, by S
+        let mut occurs: FxHashMap<PackedXi, Vec<PackedXi>> = FxHashMap::default();
+        for (r, expansion) in crate::algebraic_novikov::chi_table(max_degree) {
+            for s in expansion {
+                occurs.entry(s).or_default().push(r);
+            }
+        }
+        let mut values: FxHashMap<Vec<PackedXi>, FxHashSet<QMono>> = FxHashMap::default();
+        for (word, value) in &self.values {
+            let mut words: Vec<Vec<PackedXi>> = vec![Vec::new()];
+            for s in word {
+                let rs = occurs.get(s).map_or(&[][..], Vec::as_slice);
+                words = words
+                    .iter()
+                    .flat_map(|w| {
+                        rs.iter().map(move |&r| {
+                            let mut w = w.clone();
+                            w.push(r);
+                            w
+                        })
+                    })
+                    .collect();
+            }
+            for w in words {
+                let slot = values.entry(w).or_default();
+                for m in value {
+                    toggle(slot, *m);
+                }
+            }
+        }
+        let values = values
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(w, v)| (w, v.into_iter().collect()))
+            .collect();
+        Self::from_values(self.degree, values)
+    }
     /// The cocycle representing $\beta \cdot [c]$ for the cocycle `c` of $C\tau$ at filtration
     /// `a` and weight `u`, as a cochain at filtration `a + β.a` and weight `u + β.u`.
     pub fn cup(

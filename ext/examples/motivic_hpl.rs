@@ -670,7 +670,10 @@ fn main() -> anyhow::Result<()> {
             &Maps::Products,
             &|_| true,
             &scratch,
-            &DualOptions { in_flight: 8 },
+            &DualOptions {
+                in_flight: 8,
+                products: Vec::new(),
+            },
         )?;
         std::fs::remove_dir_all(&scratch)?;
         eprintln!("functionals: {:.1?}", begin.elapsed());
@@ -1069,7 +1072,10 @@ fn chain_check(
         &Maps::Products,
         &|_| true,
         &scratch,
-        &DualOptions { in_flight: 8 },
+        &DualOptions {
+            in_flight: 8,
+            products: Vec::new(),
+        },
     )?;
     std::fs::remove_dir_all(&scratch)?;
     eprintln!("functionals: {:.1?}", begin.elapsed());
