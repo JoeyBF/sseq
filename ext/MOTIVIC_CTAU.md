@@ -720,7 +720,7 @@ classical `c_0`):
 
 | check | result |
 |---|---|
-| `h_1..h_4` through their bar cocycles against `Ctau_h.csv`, stems ≤ 100 and ≤ 200 | identical (474,627 rows at 200) |
+| `h_1..h_4` through their bar cocycles against `Ctau_h.csv`, stems ≤ 100 and ≤ 200 | identical (480,627 rows at 200) |
 | the same products in the Milnor and the χ basis, stem ≤ 100 | byte-identical |
 | commutativity of all 45 pairs as maps of `F_2[h_0]`-modules (a composite `S → Y → T` counts while the level of `S` plus both shifts is below the death of `T`), stems ≤ 100 and ≤ 200 | 0 differ |
 | against `bar_cup` in the in-memory driver (another basis, another reduction), rank at each filtration, weight and level, stem ≤ 40 | 0 differ |
