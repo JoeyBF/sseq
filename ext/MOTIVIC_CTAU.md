@@ -387,10 +387,11 @@ other classes, `products` in the example finds algebra generators weight by weig
 generator is one unless it is a sum of products already computed and multiples of `h_0`) and
 multiplies by each through its bar cocycle. Through stem 70 it finds 27 generators of weight at
 most 16 and agrees with the `h_j` from the differential (5625 products) and with commutativity
-(351 pairs). It is not at scale: `bar_cup` still matches operations one cochain at a time, and
-at stem 200 it had done 5 generators in ten minutes when it was stopped. The fix is the one
-that worked for the coboundary: a bar word is a composite of the maps `c ↦ d^*_{(R)} c`, one
-per letter, and each is a table-driven block map.
+(351 pairs). `bar_cup` matches operations one cochain at a time, and at stem 200 it had done 5
+generators in ten minutes when it was stopped. At scale the products go through the transposed
+export instead (section 11, "Products by general classes"), where a bar word is a composite of
+the maps `c ↦ d^*_{(R)} c`, one per letter, each built like an `h_j`; this driver is kept for
+finding the generators and writing their bar cocycles.
 
 ## 8. Reference: a native resolution over A_C/τ
 
@@ -660,10 +661,10 @@ cofiber.
   cocycles, and it is not the basis of the reduction by columns (the two are related by a
   triangular matrix; the towers correspond). Everything linear is unaffected: ranks, `h_0`
   (the tower structure), `h_1..h_4`, cell maps, and their composites are matrices in these
-  bases. What needs a cocycle is the product by a general class through its bar cocycle
-  (section 3), and anything downstream that lifts a class to cochains. A cocycle dual to one
-  tower is one triangular solve against the rows and functionals of its space; that is not
-  written, and it is the price of using this export for general products.
+  bases, and so are the products by general classes (below), which need the bar cocycle of
+  the class multiplied by and no cocycle of the classes it multiplies. What needs a cocycle is
+  anything downstream that lifts a class to cochains. A cocycle dual to one tower is one
+  triangular solve against the rows and functionals of its space; that is not written.
 * **The cell maps of `Cτ ∧ C(2)`.** The export takes cells that are not shifted in filtration
   or polynomial degree, which is the Hopf cofibers; `C(2)` as the cone of `q_0` is shifted in
   both. As the quotient `Q/q_0` it is exported, and cheaply (section 12), with `h_1..h_4` and
@@ -682,6 +683,55 @@ of every `h_j`, of every composite `h_i h_j` and of both cell maps out of every 
 | stem ≤ 200, Chow degree ≤ 8 | `Cτ`, `C(η)` against the reduction by columns | 67607 classes, with `h_j`, composites and cell maps: no rank differs |
 | stem ≤ 120, quotient by `q_0, q_1` | `Cτ`, `C(η)` against the reduction by columns | 13986 classes: no rank differs |
 | stem ≤ 280 | `Cτ` against the reduction by columns | the 2605517 towers agree as a multiset |
+
+### Products by general classes
+
+A class `β` of filtration `a' ≥ 1` and Chow degree `k` multiplies through a cocycle `Γ` on the bar
+resolution (section 3): the product of a cocycle `c` is the lift of `c` along the contracting
+homotopy, `a'` steps, followed by `Γ ⊗ 1` and the multiplication of `Q`. A step that takes the
+letter `R` is the cup product with the backbone's terms split by the coproduct,
+`c ↦ Σ P(S − R) c(x)` over the terms `P(S) x` with `S ≥ R`, which is the `h_j` map with `R` in
+place of `(2^j)` (`pullback_bands` with `R` as its shift). So the product is a sum over the words
+of `Γ` of a composite of `h_j`-like maps and a multiplication by a monomial, and its transpose,
+applied to a tower functional of the target, divides by the monomials of `Γ(w)` and pulls back a
+letter at a time from the last step to the first (`Step::bar_pullback`). Images of words with the
+same letters left to go are summed before going on. The source needs no cocycle: the result is a
+functional on the source space, written in its towers as for `h_j`.
+
+Two shifts matter. The product raises the level by `k`, so a target tower that dies at level `d`
+constrains the source only below `d − k`: that is the cut, and `Step::finish` checks that no
+coefficient falls on a functional that has died by then. And the lift kills coboundaries exactly
+(the first step of the lift of `b ∘ d` is `s ∘ b ∘ d ∘ d = 0`), so the transpose of a tower
+functional is a functional on cohomology, as for a cochain map.
+
+In the χ basis (`CTAU_CHI=1`) the backbone's terms are `χ(P(S)) x`, and `χ` is a map of
+coalgebras, so they split the same way with letters `χ(P(R))`; `Γ` is moved onto words of those
+letters by `BarCocycle::to_chi`, through the expansion of each `χ(P(R))` in the Milnor basis.
+
+The cocycles come from the in-memory driver at a small stem: with `CTAU_GAMMA_DIR=dir` and a
+product bound, it finds the algebra generators weight by weight and writes each `Γ` as
+`dir/<id>.gamma`. Through weight 12 there are 18; their `Γ` have between 1 and 61 words, since
+`a'` is the Novikov filtration (2 for `c_0`, 1 for `Ph_1`, 3 for `e_0`) and the words have degree
+at most the weight. The export takes them as `CTAU_PRODUCTS=name=file,...` and writes
+`Ctau_products.csv` (`product,source,targets`, rows of `F_2[h_0]`-module maps as for `h_j`).
+
+Checks, with `h_1..h_4`, `c_0`, `Ph_1`, `d_0`, `e_0`, `f_0` and `c_1` (the double of the
+classical `c_0`):
+
+| check | result |
+|---|---|
+| `h_1..h_4` through their bar cocycles against `Ctau_h.csv`, stems ≤ 100 and ≤ 200 | identical (474,627 rows at 200) |
+| the same products in the Milnor and the χ basis, stem ≤ 100 | byte-identical |
+| commutativity of all 45 pairs as maps of `F_2[h_0]`-modules (a composite `S → Y → T` counts while the level of `S` plus both shifts is below the death of `T`), stems ≤ 100 and ≤ 200 | 0 differ |
+| against `bar_cup` in the in-memory driver (another basis, another reduction), rank at each filtration, weight and level, stem ≤ 40 | 0 differ |
+
+The relations come out as zero composites: `h_1 h_2`, `h_2 h_3`, `h_2 c_0`, `h_2 Ph_1` have no
+nonzero composite, and `h_4 c_0`, `h_2 d_0`, `d_0 e_0` do.
+
+Cost at stem 200 (12 threads; the export with `h_1..h_4` alone is 30 CPU seconds), each class
+alone: `c_0` (5 words) 50, `Ph_1` (3) 38, `d_0` (28) 97, `f_0` (12) 73, `c_1` (22) 130,
+`e_0` (61) 227 CPU seconds. It goes with the number of words times their length; a sparser `Γ`
+(adding a coboundary of the cobar complex) is the lever for the long ones.
 
 ### Measured
 
