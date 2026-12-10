@@ -64,7 +64,10 @@ stem ≤ 100 subset of the stem-400 resolution, on 24 threads at `nice 19`, unle
   half a day to a day at 500; stem 800 is node-years as the code stands, and 96% of what is
   built there lies beyond what the pairing reads, which is the next thing to remove.
 * General products are validated but not yet at scale: algebra generators of weight at most 16
-  and their products are archived through stem 160.
+  and their products are archived through stem 160. The whole ring, every indecomposable and every
+  product, comes from W. Lin's method on a native resolution of `Cτ` (upstream #319 with one
+  change, branch `lin-ring-ctau`): 825 indecomposables through stem 140 in two hours, nearly all
+  of it the resolution (section 11, "The ring by Lin's method").
 
 ## 2. The isomorphism
 
@@ -742,6 +745,48 @@ whole is archived as `/rs/rs_grp_csht/resolutions/ctau_e2/products_n400.tar.zst`
 `.gamma` files). The factor over the export grows with the stem (13 at 200, 22 at 400), so at
 stem 512 the products want a sparser `Γ` or more sharing between words first.
 
+### The ring by Lin's method
+
+A cocycle on the bar resolution is not the way to every product: `BarComparison::cocycle_of`
+enumerates every word of length `a'` and degree at most the weight, which is affordable for the
+generators of weight at most 16 and not for those near stem 100, where `a'` reaches 10 and the
+weight 60. The complete multiplication table comes instead from W. Lin's method as upstream #319
+implements it (`ExtAlgebra`, `ext/src/ext_algebra/lin.rs`), on a minimal resolution of `F_2` over
+`A_C/τ` (`Ctau.json`, Nassau's algorithm). It decides the bidegrees in order of `t`, lifts each
+basis monomial's chain map only over the bidegrees up to the indecomposables it is read at, and
+reads the `h_i` off the differentials.
+
+One change was needed, on branch `lin-ring-ctau`: #319 decides a window of 11 values of `t` at once,
+which is right when every indecomposable off the `h_i` line has `t ≥ 11` (classically `c_0` is the
+first). Over `A_C/τ` there is one at `(5, 3)` (`t = 8`, the lift of `h_1^4` that Isaksen writes
+`\overline{h_1^4}`), so the ring failed there and fell back to chain maps. The window now has the
+width of the least `t` of an indecomposable off the `h_i` line found so far, or of `t_0`, since
+those not yet found have `t ≥ t_0`.
+
+`examples/ring_export.rs` on that branch writes `indecomposables.csv`, `basis.csv` (Lin's basis
+monomials with their factors) and `products.csv` (every nonzero `x · a_j` over the basis `x` and
+the indecomposables `a_j`), from which every product follows.
+
+| check | result |
+|---|---|
+| every product by Lin against chain maps, standard and Nassau resolution, stem ≤ 45 | identical (49101 and 49015 nonzero products, in two bases) |
+| indecomposables by bidegree, standard against Nassau resolution, stem ≤ 70 | identical (142) |
+| the same, stem-140 run against stem-100 run, stem ≤ 100 | identical (316) |
+| `a_i a_j = a_j a_i` over the indecomposables, stem ≤ 140 | 27621 ordered pairs, 0 differ |
+| #319's `lin_products` tests, with a new `Ctau` case | 16 pass |
+
+| stem | indecomposables | products by indecomposables | time | peak |
+|---:|---:|---:|---:|---:|
+| 70 | 142 | 41487 | 3.5 s | 60 MB |
+| 140 | 825 | 1423688 | 7602 s (12 threads; resolution 7247 s) | 14.7 GB |
+
+The `motivic_ring` of `motivic_products` (Lin's method on the whole Koszul box, `τ` included) took
+912 s through stem 70, 770 s of them building the box. The Nassau time per stem grows about 2.6
+times every ten stems at 130–140, so stem 180 is about a node-day and 200 several. The stem-140
+export is `/rs/rs_grp_csht/resolutions/ctau_e2/ring_ctau_n140.tar.zst`, and its resolution, which
+a longer run extends instead of recomputing, `ctau_native_save_n140.tar`. Its bases are those of
+the native resolution, not of the towers here; tying the two together is a map of the cochains.
+
 ### Measured
 
 The export with `h_1..h_4` and the cell maps, 24 threads, 12 weights in flight through stem
@@ -1210,6 +1255,7 @@ products (#290). The two routes compute the same `E_1`; section 8 is that compar
 
 ## 15. Not done here
 
+* The ring by Lin's method past stem 140, and in the tower bases of the transposed export.
 * General products at scale (section 7), and products on the cofibers beyond `h_1..h_4`. With
   the transposed export they need one more piece: a cocycle for each algebra generator, or the
   bar construction transposed (section 11).
