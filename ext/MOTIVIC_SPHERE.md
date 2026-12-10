@@ -160,12 +160,21 @@ The one class of order 4 is at (92, 16) and (93, 15).
 | 140 | 5,484 | 45,661 | 1,075 | 322 | 4 | 2 | 1,167 s, 38 GB (12 threads) |
 | 160 | 8,304 | 83,265 | 1,915 | 582 | 12 | 2 | 16,221 s, 86 GB (12 threads, before the last four optimizations) |
 | 180 | 11,889 | 143,157 | 3,156 | 971 | 28 | 2 | 8,735 s for `δ_1` (since replaced by `motivic_d3_ctau`), a τ^2 round, then 18,959 s and 183 GB resumed per `(h, t)` (12 threads) |
+| 200 | 16,821 | 235,884 | 4,969 | 1,539 | 58 | 6 | 13,733 s, 432k CPU s, 686 GB (40 threads, `δ_1` from `motivic_d3_ctau`, raises on the chain side) |
 
 Each run, restricted to smaller stems, reproduces the smaller runs. The τ-free column counts the classes `free` or `>P` with `count=matches`: in each run only 5 are free by computation alone.
 
 At stem 180 the rounds resumed from τ^2 raised 77,887 elements to τ^3 (14,242 s), then 1,549 to τ^4 (4,343 s), then 87 to τ^5 (348 s). Leibniz: 377,491 products checked, none failing; `D^2 = 0` in all 6,036 components whose powers are all computed.
 
 The classes of order 5 come from two `d_11`, at (125, 21)/(126, 20) and (128, 21)/(129, 20).
+
+At stem 200 (slurm job 43629507) there is also one class of order 6, at (199, 35) in weight 107,
+from a `d_13` out of (200, 34). The rounds raised 17,844 elements to τ^3, then 6,480, then 729
+to τ^5, then 82, then 15 to τ^6; resident memory after each was 132, 216, 373, 603 and 703 GB,
+growing with the memoised `D_m` (0.09, 0.36, 1.07, 1.81 and 2.57 million), so the rounds
+that raised fewest elements grew it most. On stems ≤ 180 it is the stem-180 page class for class, apart
+from the `h_0`-tower of stem 0 above filtration 181. Archived as
+`/rs/rs_grp_csht/resolutions/ctau_e2/motivic_e2_n200.tar.zst`.
 
 At stem 140, the bidegrees with an excess by round were 1,587 (τ^1), then 11 (τ^3), then 4
 (τ^4), then none (τ^5). Only 2 of the 131 motivic degrees raised at the first step needed τ^5.
