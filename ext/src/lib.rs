@@ -169,6 +169,11 @@
 #![allow(clippy::upper_case_acronyms)]
 #![deny(clippy::use_self, unsafe_op_in_unsafe_fn)]
 
+/// jemalloc, so that `_RJEM_MALLOC_CONF=prof:true,...` writes heap profiles.
+#[cfg(feature = "heapprof")]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 pub mod algebraic_novikov;
 pub mod bp;
 pub mod chain_complex;

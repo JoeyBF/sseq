@@ -204,7 +204,17 @@ fn main() -> anyhow::Result<()> {
     let d1_source = D1Source::new(&sbb, max_h, top_t);
     eprintln!("  D1Source: {:.1?}", start.elapsed());
     let cache: dashmap::DashMap<Gen, D1Terms> = Default::default();
+    // D_1 is recomputed on each read unless D1_CACHE=all (kept for the whole run) or
+    // D1_CACHE=key (kept for one (a, u)): the lift memoises D_2 per cell, so each D_1 is read a
+    // few times, while keeping them all holds the D_1 of every cell any key touched.
+    let cache_mode = std::env::var("D1_CACHE").unwrap_or_default();
+    let no_cache = cache_mode != "all" && cache_mode != "key";
     let d1 = |g: Gen| {
+        if no_cache {
+            let mut v = Vec::new();
+            d1_source.terms(g, false, &mut |r, g2| v.push((r, g2)));
+            return D1Terms::from(v);
+        }
         if let Some(v) = cache.get(&g) {
             return D1Terms::clone(&v);
         }
