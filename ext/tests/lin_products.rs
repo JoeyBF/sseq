@@ -105,6 +105,7 @@ fn compare(module: &str, unit: &str, basis: &str, max: Bidegree) {
 #[case("C2", "S_2", "adem", 20, 8)]
 #[case("Calpha", "S_3", "milnor", 40, 10)]
 #[case("C3", "S_3", "milnor", 40, 10)]
+#[case("Ctau", "Ctau", "milnor", 30, 16)]
 fn lin_matches_chain_maps(
     #[case] module: &str,
     #[case] unit: &str,

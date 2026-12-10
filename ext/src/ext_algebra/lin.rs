@@ -45,7 +45,8 @@ use crate::{
 };
 
 /// The `t` of `c_0`, the first indecomposable of `Ext(F_2, F_2)` off the `h_i` line: the width of
-/// the windows when the `h_i` products are read off the differentials.
+/// the windows of a module over the sphere when the `h_i` products are read off the differentials.
+/// The ring itself takes its width from the indecomposables it has found.
 const H_FREE_WINDOW: i32 = 11;
 
 /// The bidegrees `min_n <= n <= max_n`, `0 <= s <= max_s` a [`Lin`] has decided.
@@ -473,10 +474,25 @@ where
         }
         let is_ring = self.is_ring;
         let decided = |b: Bidegree| old.is_some_and(|o| o.contains(b)) || (is_ring && b == unit);
-        let width = if self.free_h { H_FREE_WINDOW } else { 1 };
         let (t_lo, t_hi) = (new.min_n, new.max_n + new.max_s);
         let mut t0 = t_lo;
         while t0 <= t_hi {
+            // A product m * a with a off the h_i line needs the map of m from an earlier window,
+            // so the window may be no wider than the least t of such an a. Those not yet found
+            // have t >= t0.
+            let width = if !self.free_h {
+                1
+            } else if self.is_ring {
+                self.gens
+                    .iter()
+                    .map(|g| g.degree())
+                    .filter(|d| d.s() != 1)
+                    .map(|d| d.t())
+                    .fold(t0, i32::min)
+                    .max(1)
+            } else {
+                H_FREE_WINDOW
+            };
             let t1 = (t0 + width - 1).min(t_hi);
             let window: Vec<Bidegree> = (t0..=t1)
                 .flat_map(|t| (0..=new.max_s).map(move |s| Bidegree::s_t(s, t)))
