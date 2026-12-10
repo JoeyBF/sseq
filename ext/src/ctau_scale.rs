@@ -2190,9 +2190,16 @@ impl ScaledExt {
         if let Some(hit) = self.spaces.get(&(a, u)) {
             return Arc::clone(&hit);
         }
-        let space = Arc::new(Space::new(bb, q, &self.cx, a, u));
+        let space = self.build_space(q, bb, a, u);
         self.spaces.insert((a, u), Arc::clone(&space));
         space
+    }
+
+    /// The cochains at filtration `a` and weight `u`, built afresh and not kept: for a pass that
+    /// reads each space a bounded number of times, where keeping them all would hold every space
+    /// of the range at once.
+    pub fn build_space(&self, q: &QAlgebra, bb: &dyn Backbone, a: i32, u: i32) -> Arc<Space> {
+        Arc::new(Space::new(bb, q, &self.cx, a, u))
     }
 
     /// Drops the spaces [`Self::space`] keeps.

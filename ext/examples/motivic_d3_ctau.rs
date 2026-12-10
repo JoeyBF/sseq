@@ -248,12 +248,20 @@ fn main() -> anyhow::Result<()> {
         let (a, u) = v.split_once(',')?;
         Some((a.parse().ok()?, u.parse().ok()?))
     });
+    // D3_STEMS=lo..hi restricts to the keys of stems lo to hi, for profiling.
+    let stems: Option<(i32, i32)> = std::env::var("D3_STEMS").ok().and_then(|v| {
+        let (lo, hi) = v.split_once("..")?;
+        Some((lo.parse().ok()?, hi.parse().ok()?))
+    });
     let keys: Vec<(i32, i32)> = ext
         .keys()
         .iter()
         .copied()
         .filter(|k| only.is_none_or(|o| o == *k))
+        .filter(|&(a, u)| stems.is_none_or(|(lo, hi)| (lo..=hi).contains(&(2 * u - a))))
         .collect();
+    // D3_KEY_LOG=1 logs each key's time and the resident memory after it.
+    let key_log = std::env::var("D3_KEY_LOG").is_ok_and(|v| v == "1");
     let reported = std::sync::atomic::AtomicI32::new(0);
     // With DELTA_OUT=<file>, d_3 itself as `a,u,i,k,j`: tower i of (a, u) at level k to tower j
     // of (a + 3, u + 1) at level k - 2.
@@ -269,256 +277,269 @@ fn main() -> anyhow::Result<()> {
     let per_key: Vec<(String, [usize; 6])> = keys
         .into_maybe_par_iter()
         .map(|(a, u)| {
-            let mut out = String::new();
-            let mut delta_rows = String::new();
-            let mut stats = [0usize; 6];
-            let n = 2 * u - a;
-            if n % 10 == 0 && reported.fetch_max(n, std::sync::atomic::Ordering::Relaxed) < n {
-                eprintln!(
-                    "d_3: stem {n} after {:.1?}, rss {:.1} GB",
-                    start.elapsed(),
-                    rss_gb()
-                );
-            }
-            let Some(red) = ext.reduced(a, u) else {
-                return (out, stats);
-            };
-            let targets = dual.towers_at(a + 3, u + 1);
-            if n < 1 || red.towers.is_empty() || targets.is_empty() {
-                return (out, stats);
-            }
-            // With D1_CACHE=key, D_1 is cached for this (a, u) only, which bounds the memory by
-            // the largest of them at the price of recomputing what neighbours share.
-            let local: dashmap::DashMap<Gen, D1Terms> = Default::default();
-            let d1_local = |g: Gen| {
-                if let Some(v) = local.get(&g) {
-                    return D1Terms::clone(&v);
+            let key_start = Instant::now();
+            let result = (|| {
+                let mut out = String::new();
+                let mut delta_rows = String::new();
+                let mut stats = [0usize; 6];
+                let n = 2 * u - a;
+                if n % 10 == 0 && reported.fetch_max(n, std::sync::atomic::Ordering::Relaxed) < n {
+                    eprintln!(
+                        "d_3: stem {n} after {:.1?}, rss {:.1} GB",
+                        start.elapsed(),
+                        rss_gb()
+                    );
                 }
-                let mut v = Vec::new();
-                d1_source.terms(g, false, &mut |r, g2| v.push((r, g2)));
-                let v: D1Terms = v.into();
-                local.insert(g, D1Terms::clone(&v));
-                v
-            };
-            let input_local = CocycleInputs {
-                d1: &d1_local,
-                constants: &no_constants,
-                classical_up: &classical_up,
-            };
-            let input = if per_key_cache { &input_local } else { &input };
-            let space = ext.space(&q, &bb, a, u);
-            let tspace = ext.space(&q, &bb, a + 3, u + 1);
-            // The levels each lives at, capped where a box of stem max_n would stop.
-            let cap = (max_h - a).max(0) as u16;
-            let towers: Vec<(u16, u16)> = (0..red.towers.len())
-                .map(|i| {
-                    let (b, len) = red.tower(i);
-                    (
-                        b,
-                        if len == NEVER {
-                            NEVER
-                        } else {
-                            b.saturating_add(len)
-                        }
-                        .min(cap + 1),
-                    )
-                })
-                .collect();
-            let funcs: Vec<(u16, u16)> = targets
-                .iter()
-                .map(|z| (tspace.level(z.psi()[0]), z.death()))
-                .collect();
-            let alive_f = |j: usize, k: u16| funcs[j].0 <= k && k < funcs[j].1;
-            // The functionals each tower's d_3 pairs to 1 with, at its birth level.
-            let mut coef: Vec<Vec<usize>> = vec![Vec::new(); towers.len()];
-            let births: std::collections::BTreeSet<u16> = towers
-                .iter()
-                .filter(|&&(b, d)| b >= 2 && b < d)
-                .map(|&(b, _)| b)
-                .collect();
-            for b in births {
-                let xs: Vec<usize> = (0..towers.len()).filter(|&i| towers[i].0 == b).collect();
-                let zs: Vec<usize> = (0..funcs.len()).filter(|&j| alive_f(j, b - 2)).collect();
-                if zs.is_empty() {
-                    continue;
+                let Some(red) = ext.reduced(a, u) else {
+                    return (out, stats);
+                };
+                let targets = dual.towers_at(a + 3, u + 1);
+                if n < 1 || red.towers.is_empty() || targets.is_empty() {
+                    return (out, stats);
                 }
-                let x_cells: Vec<Vec<Gen>> = xs
-                    .iter()
-                    .map(|&i| {
-                        red.generator(i)
-                            .iter()
-                            .map(|&p| cell(&q, &space, a, p, b))
-                            .collect()
-                    })
-                    .collect();
-                let z_cells: Vec<Vec<Gen>> = zs
-                    .iter()
-                    .map(|&j| {
-                        targets[j]
-                            .psi()
-                            .iter()
-                            .filter(|&&p| tspace.level(p) <= b - 2)
-                            .map(|&p| cell(&q, &tspace, a + 3, p, b - 2))
-                            .collect()
-                    })
-                    .collect();
-                let mut support: Vec<Gen> = x_cells.iter().flatten().copied().collect();
-                support.sort_unstable();
-                support.dedup();
-                let mut sources: Vec<Gen> = z_cells.iter().flatten().copied().collect();
-                sources.sort_unstable();
-                sources.dedup();
-                let (d, counts) = if twisted {
-                    let zero = |g: &Gen| -> Gen { (g.0, g.1, Default::default()) };
-                    let mut missing: Vec<Gen> = sources
-                        .iter()
-                        .map(zero)
-                        .filter(|b| !bases.contains_key(b))
-                        .collect();
-                    missing.sort_unstable();
-                    missing.dedup();
-                    let mut products = 0;
-                    if !missing.is_empty() {
-                        let (made, p) = lift.d3_bases(&engine, input, &missing);
-                        products = p;
-                        for (b, e) in made {
-                            bases.insert(b, Arc::new(e));
-                        }
+                // With D1_CACHE=key, D_1 is cached for this (a, u) only, which bounds the memory by
+                // the largest of them at the price of recomputing what neighbours share.
+                let local: dashmap::DashMap<Gen, D1Terms> = Default::default();
+                let d1_local = |g: Gen| {
+                    if let Some(v) = local.get(&g) {
+                        return D1Terms::clone(&v);
                     }
-                    let support: rustc_hash::FxHashSet<Gen> = support.iter().copied().collect();
-                    let mut terms = 0;
-                    let d: rustc_hash::FxHashMap<Gen, Vec<Gen>> = sources
+                    let mut v = Vec::new();
+                    d1_source.terms(g, false, &mut |r, g2| v.push((r, g2)));
+                    let v: D1Terms = v.into();
+                    local.insert(g, D1Terms::clone(&v));
+                    v
+                };
+                let input_local = CocycleInputs {
+                    d1: &d1_local,
+                    constants: &no_constants,
+                    classical_up: &classical_up,
+                };
+                let input = if per_key_cache { &input_local } else { &input };
+                let space = ext.build_space(&q, &bb, a, u);
+                let tspace = ext.build_space(&q, &bb, a + 3, u + 1);
+                // The levels each lives at, capped where a box of stem max_n would stop.
+                let cap = (max_h - a).max(0) as u16;
+                let towers: Vec<(u16, u16)> = (0..red.towers.len())
+                    .map(|i| {
+                        let (b, len) = red.tower(i);
+                        (
+                            b,
+                            if len == NEVER {
+                                NEVER
+                            } else {
+                                b.saturating_add(len)
+                            }
+                            .min(cap + 1),
+                        )
+                    })
+                    .collect();
+                let funcs: Vec<(u16, u16)> = targets
+                    .iter()
+                    .map(|z| (tspace.level(z.psi()[0]), z.death()))
+                    .collect();
+                let alive_f = |j: usize, k: u16| funcs[j].0 <= k && k < funcs[j].1;
+                // The functionals each tower's d_3 pairs to 1 with, at its birth level.
+                let mut coef: Vec<Vec<usize>> = vec![Vec::new(); towers.len()];
+                let births: std::collections::BTreeSet<u16> = towers
+                    .iter()
+                    .filter(|&&(b, d)| b >= 2 && b < d)
+                    .map(|&(b, _)| b)
+                    .collect();
+                for b in births {
+                    let xs: Vec<usize> = (0..towers.len()).filter(|&i| towers[i].0 == b).collect();
+                    let zs: Vec<usize> = (0..funcs.len()).filter(|&j| alive_f(j, b - 2)).collect();
+                    if zs.is_empty() {
+                        continue;
+                    }
+                    let x_cells: Vec<Vec<Gen>> = xs
                         .iter()
-                        .map(|&g| {
-                            let base = Arc::clone(&bases.get(&zero(&g)).unwrap());
-                            terms += base.len();
-                            let v: Vec<Gen> = lift
-                                .delta1_twisted(&d1_source, &base, g)
-                                .into_iter()
-                                .filter(|g2| support.contains(g2))
-                                .collect();
-                            (g, v)
+                        .map(|&i| {
+                            red.generator(i)
+                                .iter()
+                                .map(|&p| cell(&q, &space, a, p, b))
+                                .collect()
                         })
                         .collect();
-                    (d, [0, terms, products, missing.len()])
-                } else {
-                    lift.delta1_on(&engine, input, &support, &sources)
-                };
-                for (xi, x) in xs.iter().zip(&x_cells) {
-                    for (zj, z) in zs.iter().zip(&z_cells) {
-                        let mut c = 0;
-                        for g in z {
-                            for g2 in &d[g] {
-                                c ^= u32::from(x.contains(g2));
-                            }
-                        }
-                        if c == 1 {
-                            coef[*xi].push(*zj);
-                        }
-                    }
-                }
-                stats[0] += 1;
-                for i in 0..4 {
-                    stats[i + 2] += counts[i];
-                }
-                stats[1] = stats[1].max(counts[2]);
-            }
-            // d_3 of each element, by h_0-linearity from its tower's generator: tower i at
-            // level k to the towers j of (a + 3, u + 1) at level k - 2.
-            if delta_out.is_some() {
-                // The functionals at a level are dual to the towers there only up to a
-                // unitriangular change of basis (one can see a lower-born tower's h_0-multiple), so
-                // the values of the functionals are turned into tower coordinates by the inverse
-                // of their matrix on the tower generators. Each functional is that of the tower
-                // whose reduced column has its own position as pivot.
-                let tred = ext
-                    .reduced(a + 3, u + 1)
-                    .expect("functionals without towers");
-                let tower: Vec<usize> = targets
-                    .iter()
-                    .map(|z| {
-                        let c = tred.echelon.pivot_column(z.psi()[0] as usize)?;
-                        Some(tred.tower_of(c)? as usize)
-                    })
-                    .collect::<Option<_>>()
-                    .expect("a functional without a tower");
-                let gens: Vec<rustc_hash::FxHashSet<u32>> = (0..tred.towers.len())
-                    .map(|t| tred.generator(t).iter().copied().collect())
-                    .collect();
-                let mut by_level: rustc_hash::FxHashMap<u16, (Vec<usize>, Vec<Vec<bool>>)> =
-                    Default::default();
-                for (i, &(b, d)) in towers.iter().enumerate() {
-                    for k in b.max(2)..d {
-                        let l = k - 2;
-                        let (js, inv) = by_level.entry(l).or_insert_with(|| {
-                            let js: Vec<usize> =
-                                (0..funcs.len()).filter(|&j| alive_f(j, l)).collect();
-                            let m: Vec<Vec<bool>> = js
+                    let z_cells: Vec<Vec<Gen>> = zs
+                        .iter()
+                        .map(|&j| {
+                            targets[j]
+                                .psi()
                                 .iter()
-                                .map(|&j| {
-                                    js.iter()
-                                        .map(|&j2| {
-                                            targets[j]
-                                                .psi()
-                                                .iter()
-                                                .filter(|p| gens[tower[j2]].contains(p))
-                                                .count()
-                                                % 2
-                                                == 1
-                                        })
-                                        .collect()
-                                })
-                                .collect();
-                            (js, invert(&m).expect("functionals not dual to the towers"))
-                        });
-                        // f: the values of the functionals alive at l on d_3 of the element.
-                        let f: Vec<bool> = js.iter().map(|j| coef[i].contains(j)).collect();
-                        for (c, row) in inv.iter().enumerate() {
-                            let bit = row.iter().zip(&f).filter(|&(&r, &v)| r && v).count() % 2;
-                            if bit == 1 {
-                                let t = tower[js[c]];
-                                delta_rows.push_str(&format!("{a},{u},{i},{k},{t}\n"));
+                                .filter(|&&p| tspace.level(p) <= b - 2)
+                                .map(|&p| cell(&q, &tspace, a + 3, p, b - 2))
+                                .collect()
+                        })
+                        .collect();
+                    let mut support: Vec<Gen> = x_cells.iter().flatten().copied().collect();
+                    support.sort_unstable();
+                    support.dedup();
+                    let mut sources: Vec<Gen> = z_cells.iter().flatten().copied().collect();
+                    sources.sort_unstable();
+                    sources.dedup();
+                    let (d, counts) = if twisted {
+                        let zero = |g: &Gen| -> Gen { (g.0, g.1, Default::default()) };
+                        let mut missing: Vec<Gen> = sources
+                            .iter()
+                            .map(zero)
+                            .filter(|b| !bases.contains_key(b))
+                            .collect();
+                        missing.sort_unstable();
+                        missing.dedup();
+                        let mut products = 0;
+                        if !missing.is_empty() {
+                            let (made, p) = lift.d3_bases(&engine, input, &missing);
+                            products = p;
+                            for (b, e) in made {
+                                bases.insert(b, Arc::new(e));
+                            }
+                        }
+                        let support: rustc_hash::FxHashSet<Gen> = support.iter().copied().collect();
+                        let mut terms = 0;
+                        let d: rustc_hash::FxHashMap<Gen, Vec<Gen>> = sources
+                            .iter()
+                            .map(|&g| {
+                                let base = Arc::clone(&bases.get(&zero(&g)).unwrap());
+                                terms += base.len();
+                                let v: Vec<Gen> = lift
+                                    .delta1_twisted(&d1_source, &base, g)
+                                    .into_iter()
+                                    .filter(|g2| support.contains(g2))
+                                    .collect();
+                                (g, v)
+                            })
+                            .collect();
+                        (d, [0, terms, products, missing.len()])
+                    } else {
+                        lift.delta1_on(&engine, input, &support, &sources)
+                    };
+                    for (xi, x) in xs.iter().zip(&x_cells) {
+                        for (zj, z) in zs.iter().zip(&z_cells) {
+                            let mut c = 0;
+                            for g in z {
+                                for g2 in &d[g] {
+                                    c ^= u32::from(x.contains(g2));
+                                }
+                            }
+                            if c == 1 {
+                                coef[*xi].push(*zj);
+                            }
+                        }
+                    }
+                    stats[0] += 1;
+                    for i in 0..4 {
+                        stats[i + 2] += counts[i];
+                    }
+                    stats[1] = stats[1].max(counts[2]);
+                }
+                // d_3 of each element, by h_0-linearity from its tower's generator: tower i at
+                // level k to the towers j of (a + 3, u + 1) at level k - 2.
+                if delta_out.is_some() {
+                    // The functionals at a level are dual to the towers there only up to a
+                    // unitriangular change of basis (one can see a lower-born tower's h_0-multiple), so
+                    // the values of the functionals are turned into tower coordinates by the inverse
+                    // of their matrix on the tower generators. Each functional is that of the tower
+                    // whose reduced column has its own position as pivot.
+                    let tred = ext
+                        .reduced(a + 3, u + 1)
+                        .expect("functionals without towers");
+                    let tower: Vec<usize> = targets
+                        .iter()
+                        .map(|z| {
+                            let c = tred.echelon.pivot_column(z.psi()[0] as usize)?;
+                            Some(tred.tower_of(c)? as usize)
+                        })
+                        .collect::<Option<_>>()
+                        .expect("a functional without a tower");
+                    let gens: Vec<rustc_hash::FxHashSet<u32>> = (0..tred.towers.len())
+                        .map(|t| tred.generator(t).iter().copied().collect())
+                        .collect();
+                    let mut by_level: rustc_hash::FxHashMap<u16, (Vec<usize>, Vec<Vec<bool>>)> =
+                        Default::default();
+                    for (i, &(b, d)) in towers.iter().enumerate() {
+                        for k in b.max(2)..d {
+                            let l = k - 2;
+                            let (js, inv) = by_level.entry(l).or_insert_with(|| {
+                                let js: Vec<usize> =
+                                    (0..funcs.len()).filter(|&j| alive_f(j, l)).collect();
+                                let m: Vec<Vec<bool>> = js
+                                    .iter()
+                                    .map(|&j| {
+                                        js.iter()
+                                            .map(|&j2| {
+                                                targets[j]
+                                                    .psi()
+                                                    .iter()
+                                                    .filter(|p| gens[tower[j2]].contains(p))
+                                                    .count()
+                                                    % 2
+                                                    == 1
+                                            })
+                                            .collect()
+                                    })
+                                    .collect();
+                                (js, invert(&m).expect("functionals not dual to the towers"))
+                            });
+                            // f: the values of the functionals alive at l on d_3 of the element.
+                            let f: Vec<bool> = js.iter().map(|j| coef[i].contains(j)).collect();
+                            for (c, row) in inv.iter().enumerate() {
+                                let bit = row.iter().zip(&f).filter(|&(&r, &v)| r && v).count() % 2;
+                                if bit == 1 {
+                                    let t = tower[js[c]];
+                                    delta_rows.push_str(&format!("{a},{u},{i},{k},{t}\n"));
+                                }
                             }
                         }
                     }
                 }
-            }
-            // The rank at each level, from the tower structure.
-            let levels: std::collections::BTreeSet<u16> = towers
-                .iter()
-                .flat_map(|&(b, d)| b..d)
-                .filter(|&k| k >= 2)
-                .collect();
-            for k in levels {
-                let xs: Vec<usize> = (0..towers.len())
-                    .filter(|&i| towers[i].0 <= k && k < towers[i].1)
-                    .collect();
-                let zs: Vec<usize> = (0..funcs.len()).filter(|&j| alive_f(j, k - 2)).collect();
-                if xs.is_empty() || zs.is_empty() {
-                    continue;
-                }
-                let rows: Vec<FpVector> = xs
+                // The rank at each level, from the tower structure.
+                let levels: std::collections::BTreeSet<u16> = towers
                     .iter()
-                    .map(|&i| {
-                        let mut row = FpVector::new(TWO, zs.len());
-                        for (c, &j) in zs.iter().enumerate() {
-                            if coef[i].contains(&j) {
-                                row.add_basis_element(c, 1);
-                            }
-                        }
-                        row
-                    })
+                    .flat_map(|&(b, d)| b..d)
+                    .filter(|&k| k >= 2)
                     .collect();
-                let r = rank(rows);
-                out.push_str(&format!("{n},{},{u},{},{r}\n", a + k as i32, xs.len()));
+                for k in levels {
+                    let xs: Vec<usize> = (0..towers.len())
+                        .filter(|&i| towers[i].0 <= k && k < towers[i].1)
+                        .collect();
+                    let zs: Vec<usize> = (0..funcs.len()).filter(|&j| alive_f(j, k - 2)).collect();
+                    if xs.is_empty() || zs.is_empty() {
+                        continue;
+                    }
+                    let rows: Vec<FpVector> = xs
+                        .iter()
+                        .map(|&i| {
+                            let mut row = FpVector::new(TWO, zs.len());
+                            for (c, &j) in zs.iter().enumerate() {
+                                if coef[i].contains(&j) {
+                                    row.add_basis_element(c, 1);
+                                }
+                            }
+                            row
+                        })
+                        .collect();
+                    let r = rank(rows);
+                    out.push_str(&format!("{n},{},{u},{},{r}\n", a + k as i32, xs.len()));
+                }
+                if let Some(f) = &delta_out {
+                    f.lock()
+                        .unwrap()
+                        .write_all(delta_rows.as_bytes())
+                        .expect("writing DELTA_OUT");
+                }
+                (out, stats)
+            })();
+            if key_log {
+                eprintln!(
+                    "key ({a}, {u}) stem {}: {:.1?}, rss {:.1} GB, peak {:.1} GB",
+                    2 * u - a,
+                    key_start.elapsed(),
+                    rss_gb(),
+                    peak_gb()
+                );
             }
-            if let Some(f) = &delta_out {
-                f.lock()
-                    .unwrap()
-                    .write_all(delta_rows.as_bytes())
-                    .expect("writing DELTA_OUT");
-            }
-            (out, stats)
+            result
         })
         .collect();
     if let (Some(f), Some(p)) = (delta_out, &delta_path) {
