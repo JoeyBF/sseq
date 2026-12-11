@@ -482,16 +482,28 @@ where
         let module_src = self.resolution.module(src_s);
         let internal_shift = tgt_t - src_t;
 
-        // Row lookup: (generator degree, generator index) → its first row (α = 0). The α rows for a
+        // The generators (d_i, i) of P_{src_s}, each with its first row (α = 0). The α rows for a
         // generator are contiguous by construction of `cochain_basis`.
-        let mut row_base: HashMap<(i32, usize), usize> = HashMap::new();
-        for (r, &(d_i, i, alpha)) in rows.iter().enumerate() {
-            if alpha == 0 {
-                row_base.insert((d_i, i), r);
-            }
-        }
+        let row_gens: Vec<(i32, usize, usize)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.2 == 0)
+            .map(|(r, &(d_i, i, _))| (d_i, i, r))
+            .collect();
 
-        for (c, &(e_l, l, gamma)) in cols.iter().enumerate() {
+        // The columns of one generator z_l are contiguous too, γ = 0, 1, …. The image of z_l and
+        // each χ(a_{li}) depend only on l, so they are computed once per generator and then acted
+        // on every m_γ.
+        let mut c0 = 0;
+        while c0 < cols.len() {
+            let (e_l, l, _) = cols[c0];
+            let mut c1 = c0;
+            while c1 < cols.len() && (cols[c1].0, cols[c1].1) == (e_l, l) {
+                c1 += 1;
+            }
+            let group = c0..c1;
+            c0 = c1;
+
             let img_deg = e_l - internal_shift; // degree of the image in P_{src_s}
             if img_deg < 0 {
                 continue;
@@ -505,8 +517,9 @@ where
             img.extend_len(module_src.dimension(img_deg));
             let gamma_deg = tgt_t - e_l; // |m_γ|
 
-            // For each P_{src_s}-generator (d_i, i): extract a_{li}, act χ(a_{li}) on m_γ, scatter.
-            for (&(d_i, i), &base) in &row_base {
+            // For each P_{src_s}-generator (d_i, i): extract a_{li}, act χ(a_{li}) on every m_γ,
+            // scatter.
+            for &(d_i, i, base) in &row_gens {
                 let op_deg = img_deg - d_i;
                 if op_deg < 0 {
                     continue;
@@ -517,46 +530,45 @@ where
                 }
                 // a_{li} = block of the image at generator (d_i, i), as an algebra element.
                 let offset = module_src.generator_offset(img_deg, d_i, i);
-                let mut a_li = FpVector::new(p, width);
-                for q in 0..width {
-                    let v = img.entry(offset + q);
-                    if v != 0 {
-                        a_li.add_basis_element(q, v);
-                    }
-                }
+                let a_li = img.slice(offset, offset + width);
                 if a_li.is_zero() {
                     continue;
                 }
-                // χ(a_{li}) · m_γ  ∈ M_{src_t - d_i}.  (`op_deg == 0` forces `src_t - d_i ==
+                // χ(a_{li}), or the scalar c of a_{li} = c·1. Some module actions (e.g.
+                // `RealProjectiveSpace`) short-circuit the identity operation `op_degree == 0` and
+                // would drop that term, so it is applied directly. Only the cup product reaches it
+                // (a minimal `P` has no degree-0 differential component), and this component is
+                // exactly what `hom_k` reads.
+                let chi: Vec<(usize, u32)> = if op_deg == 0 {
+                    Vec::new()
+                } else {
+                    self.antipode
+                        .apply_element(op_deg, a_li.to_owned())
+                        .iter_nonzero()
+                        .collect()
+                };
+                // χ(a_{li}) · m_γ ∈ M_{src_t - d_i}. (`op_deg == 0` forces `src_t - d_i ==
                 // gamma_deg`, so both branches write into the same graded piece.)
                 let mut acted = FpVector::new(p, module_dimension(&*self.module, src_t - d_i));
-                if op_deg == 0 {
-                    // a_{li} = c·1, so χ(a_{li}) m_γ = c·m_γ. Do this directly: some module actions
-                    // (e.g. `RealProjectiveSpace`) short-circuit the identity operation
-                    // `op_degree == 0` and would drop this term. Only the cup product reaches here
-                    // (a minimal `P` has no degree-0 differential component), and this component
-                    // is exactly what `hom_k` reads.
-                    acted.add_basis_element(gamma, a_li.entry(0));
-                } else {
-                    let chi = self.antipode.apply_element(op_deg, a_li);
-                    for (op_idx, coeff) in chi.iter_nonzero() {
-                        self.module.act_on_basis(
-                            acted.as_slice_mut(),
-                            coeff,
-                            op_deg,
-                            op_idx,
-                            gamma_deg,
-                            gamma,
-                        );
+                for (gamma, c) in group.clone().enumerate() {
+                    debug_assert_eq!(cols[c].2, gamma);
+                    acted.set_to_zero();
+                    if op_deg == 0 {
+                        acted.add_basis_element(gamma, a_li.entry(0));
+                    } else {
+                        for &(op_idx, coeff) in &chi {
+                            self.module.act_on_basis(
+                                acted.as_slice_mut(),
+                                coeff,
+                                op_deg,
+                                op_idx,
+                                gamma_deg,
+                                gamma,
+                            );
+                        }
                     }
-                }
-                if acted.is_zero() {
-                    continue;
-                }
-                // Entry for each (i, α): coefficient of m_α.
-                for alpha in 0..acted.len() {
-                    let v = acted.entry(alpha);
-                    if v != 0 {
+                    // Entry for each (i, α): coefficient of m_α.
+                    for (alpha, v) in acted.iter_nonzero() {
                         matrix.row_mut(base + alpha).add_basis_element(c, v);
                     }
                 }
