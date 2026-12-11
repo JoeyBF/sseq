@@ -27,6 +27,8 @@ pub struct QDual {
     ops: OpTable,
     k: u32,
     max_degree: i32,
+    /// [`Self::transpose`], remembered.
+    transposes: dashmap::DashMap<(i32, usize, i32), Arc<[Vec<u32>]>>,
 }
 
 impl QDual {
@@ -56,7 +58,33 @@ impl QDual {
             q,
             k,
             max_degree,
+            transposes: Default::default(),
         }
+    }
+
+    /// For the operation `op_index` of degree `op_degree` and each basis element $m^*$ of degree
+    /// `mod_degree`, the basis elements $m'^*$ of its image: those with $m$ in $\chi(a) m'$. One
+    /// pass over the target degree serves every source.
+    fn transpose(&self, op_degree: i32, op_index: usize, mod_degree: i32) -> Arc<[Vec<u32>]> {
+        let key = (op_degree, op_index, mod_degree);
+        if let Some(t) = self.transposes.get(&key) {
+            return Arc::clone(&t);
+        }
+        let r = self.ops.pack(op_degree, op_index);
+        let target = op_degree + mod_degree;
+        let mut out = vec![Vec::new(); self.dimension(mod_degree)];
+        for (j, m2) in self.q.monomials(target)[..self.dimension(target)]
+            .iter()
+            .enumerate()
+        {
+            // the action never lengthens a monomial, so every image is in the basis
+            for m in self.q.act(r, m2) {
+                out[self.q.index(&m)].push(j as u32);
+            }
+        }
+        let out: Arc<[Vec<u32>]> = out.into();
+        self.transposes.insert(key, Arc::clone(&out));
+        out
     }
 
     /// The length bound `k`, which is the Chow degree of the classes this module computes.
@@ -111,19 +139,12 @@ impl Module for QDual {
             "{self} is built through degree {}, not {target}",
             self.max_degree
         );
-        let m = self.q.monomials(mod_degree)[mod_index];
         if op_degree == 0 {
             result.add_basis_element(mod_index, 1);
             return;
         }
-        let r = self.ops.pack(op_degree, op_index);
-        for (j, m2) in self.q.monomials(target)[..self.dimension(target)]
-            .iter()
-            .enumerate()
-        {
-            if self.q.act(r, m2).contains(&m) {
-                result.add_basis_element(j, 1);
-            }
+        for &j in self.transpose(op_degree, op_index, mod_degree)[mod_index].iter() {
+            result.add_basis_element(j as usize, 1);
         }
     }
 
