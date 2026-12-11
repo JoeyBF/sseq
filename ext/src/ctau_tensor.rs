@@ -7,7 +7,7 @@ use fp::{prime::ValidPrime, vector::FpSliceMut};
 
 use crate::{
     chain_complex::FreeChainComplex,
-    ctau::{OpTable, QAlgebra},
+    ctau::{Coaction, OpTable, QAlgebra},
     ext_algebra::{
         CochainCup, ExtAlgebra, ExtDifferential, ExtModule,
         tensor_resolution::TensorResolutionDifferential,
@@ -32,6 +32,8 @@ pub struct QDual {
     max_degree: i32,
     /// [`Self::transpose`], remembered.
     transposes: dashmap::DashMap<(i32, usize, i32), Arc<[Vec<u32>]>>,
+    /// [`Self::coactions`], remembered.
+    coactions: dashmap::DashMap<i32, Arc<[Arc<Coaction>]>>,
 }
 
 impl QDual {
@@ -62,6 +64,7 @@ impl QDual {
             k,
             max_degree,
             transposes: Default::default(),
+            coactions: Default::default(),
         }
     }
 
@@ -76,18 +79,28 @@ impl QDual {
         let r = self.ops.pack(op_degree, op_index);
         let target = op_degree + mod_degree;
         let mut out = vec![Vec::new(); self.dimension(mod_degree)];
-        for (j, m2) in self.q.monomials(target)[..self.dimension(target)]
-            .iter()
-            .enumerate()
-        {
+        for (j, psi) in self.coactions(target).iter().enumerate() {
             // the action never lengthens a monomial, so every image is in the basis
-            for m in self.q.act(r, m2) {
-                out[self.q.index(&m)].push(j as u32);
+            for &(idx, _) in psi.get(r) {
+                out[idx as usize].push(j as u32);
             }
         }
         let out: Arc<[Vec<u32>]> = out.into();
         self.transposes.insert(key, Arc::clone(&out));
         out
+    }
+
+    /// The coaction of each basis monomial of `degree`, in order: looked up once per degree, not
+    /// once per operation.
+    fn coactions(&self, degree: i32) -> Arc<[Arc<Coaction>]> {
+        if let Some(c) = self.coactions.get(&degree) {
+            return Arc::clone(&c);
+        }
+        let out: Arc<[Arc<Coaction>]> = self.q.monomials(degree)[..self.dimension(degree)]
+            .iter()
+            .map(|m| self.q.coaction(m))
+            .collect();
+        Arc::clone(self.coactions.entry(degree).or_insert(out).value())
     }
 
     /// The length bound `k`, which is the Chow degree of the classes this module computes.
