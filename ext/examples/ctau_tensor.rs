@@ -26,6 +26,8 @@ fn main() -> anyhow::Result<()> {
     let save = std::path::PathBuf::from(&args[1]);
     let max_n: i32 = args[2].parse()?;
     let max_s: i32 = args[3].parse()?;
+    // CTAU_SAVE_DELTA=1 keeps the coboundaries in the save, which syncs every write to disk.
+    let save_delta = std::env::var("CTAU_SAVE_DELTA").is_ok_and(|v| v == "1");
 
     let start = Instant::now();
     let res = Arc::new(construct_nassau("S_2", Some(save))?);
@@ -62,7 +64,7 @@ fn main() -> anyhow::Result<()> {
     let mut rows = Vec::new();
     let mut mismatches = 0;
     for k in 0..=max_s {
-        let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u);
+        let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u, save_delta);
         for a in 0..=max_s - k {
             for u in 0..=(max_n + a) / 2 {
                 let x = Tri::new(a, u, k);

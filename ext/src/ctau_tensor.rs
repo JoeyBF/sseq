@@ -8,7 +8,10 @@ use fp::{prime::ValidPrime, vector::FpSliceMut};
 use crate::{
     chain_complex::FreeChainComplex,
     ctau::{OpTable, QAlgebra},
-    ext_algebra::{ExtAlgebra, ExtModule, tensor_resolution::tensor_resolution_ext},
+    ext_algebra::{
+        CochainCup, ExtAlgebra, ExtDifferential, ExtModule,
+        tensor_resolution::TensorResolutionDifferential,
+    },
 };
 
 /// The dual $Q_k^*$ of the comodule $Q_k$, as a left module over the classical Steenrod algebra
@@ -16,7 +19,7 @@ use crate::{
 ///
 /// $\mathrm{Ext}_{A_\mathbb{C}/\tau}^{a + k, 2u + k, u} = \mathrm{Ext}_{P_*}^{a, u}(\mathbb{F}_2,
 /// Q_k) = \mathrm{Ext}_A^{a, u}(Q_k^*, \mathbb{F}_2)$ (`MOTIVIC_CTAU.md`, section 2), and the last
-/// is what [`tensor_resolution_ext`] computes from a resolution of $\mathbb{F}_2$. The basis of
+/// is what [`crate::ext_algebra::tensor_resolution::tensor_resolution_ext`] computes from a resolution of $\mathbb{F}_2$. The basis of
 /// degree `d` is that of the $q_0$-free monomials of degree `d` and length at most `k`, in the
 /// order of [`QAlgebra::monomials`], and $a \cdot m^* = \sum_{m'} [m \in \chi(a) m'] \, m'^*$:
 /// the transpose of the action on $Q$ through the antipode, which makes it a left action.
@@ -173,13 +176,21 @@ impl Module for QDual {
 
 /// The $C\tau$ classes of Chow degree `k`, $\mathrm{Ext}_A(Q_k^*, \mathbb{F}_2)$, as an
 /// [`ExtModule`] over the ring of the resolution behind `ring`: class `(s, t)` of it lies in
-/// motivic (stem, filtration, weight) $(2t - s, s + k, t)$.
-pub fn ctau_ext<CC>(ring: Arc<ExtAlgebra<CC>>, k: u32, max_degree: i32) -> ExtModule<CC>
+/// motivic (stem, filtration, weight) $(2t - s, s + k, t)$. With `save`, the coboundary is kept in
+/// the resolution's save, if it has one, and read back from it.
+pub fn ctau_ext<CC>(ring: Arc<ExtAlgebra<CC>>, k: u32, max_degree: i32, save: bool) -> ExtModule<CC>
 where
     CC: FreeChainComplex<Algebra = MilnorAlgebra> + 'static,
 {
     let module = Arc::new(QDual::new(ring.resolution().algebra(), k, max_degree));
-    tensor_resolution_ext(ring, module)
+    let mut engine = TensorResolutionDifferential::new(Arc::clone(ring.resolution()), module);
+    if !save {
+        engine = engine.without_save();
+    }
+    let engine = Arc::new(engine);
+    ExtModule::over_unit(ring)
+        .with_differential(Arc::clone(&engine) as Arc<dyn ExtDifferential>)
+        .with_cup(engine as Arc<dyn CochainCup<CC>>)
 }
 
 #[cfg(test)]
@@ -266,7 +277,7 @@ mod tests {
         let mut compared = 0;
         for k in 0..=max_s {
             let max_u = (max_n + max_s) / 2;
-            let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u);
+            let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u, false);
             for a in 0..=max_s - k {
                 for u in 0..=(max_n + a) / 2 {
                     let want = reference.dimension(Tri::new(a, u, k));
@@ -293,7 +304,7 @@ mod tests {
         let ring = Arc::new(ExtAlgebra::new(Arc::clone(&res)));
         let max_u = max_n + max_s;
         let exts: Vec<_> = (0..=max_s)
-            .map(|k| ctau_ext(Arc::clone(&ring), k as u32, max_u))
+            .map(|k| ctau_ext(Arc::clone(&ring), k as u32, max_u, false))
             .collect();
         let mut nonzero = 0;
         for n in 0..=max_n {

@@ -324,6 +324,13 @@ where
         }
     }
 
+    /// This differential without its save group: `δ_Q` is neither read from nor written to the
+    /// resolution's save, for a run that will not open it again.
+    pub fn without_save(mut self) -> Self {
+        self.save_dir = SaveDirectory::None;
+        self
+    }
+
     /// The prime of the $k$-resolution.
     fn prime(&self) -> ValidPrime {
         self.resolution.prime()
