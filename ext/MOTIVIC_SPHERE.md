@@ -1,0 +1,222 @@
+# The C-motivic Adams E2 page of the sphere from the classical resolution
+
+Design and results for `examples/motivic_hpl.rs`, the all-orders lift `koszul_lift::Orders`, the
+transports `KoszulLift::transport_prepared` and `Orders::transported`,
+`motivic_sphere::TauExt::from_complex_truncated`, the `d_3` export of
+`examples/motivic_d3_ctau.rs`, and the spectral-sequence check `examples/motivic_sseq.rs`. Everything is 2-primary and C-motivic. It reads
+the saved minimal resolution of the classical sphere and computes no new resolution. Timings were
+measured on `mdt25` (12 cores, 251 GB).
+
+## 1. Summary
+
+* `motivic_hpl` computes `Ext_{A_C}(F_2[τ], F_2[τ])` as an `F_2[τ]`-module: every generator by
+  `(n, s, w)`, with its τ-torsion order, or none if it is τ-free. All orders are computed. None
+  is inferred from classical Ext. Classical ranks are used for one thing only: to decide where
+  a higher power of τ must be computed (section 4).
+* The method is the τ-Bockstein (motivic Cartan–Eilenberg) spectral sequence, done in one step
+  by homological perturbation.
+  * E_1 is `Ext_{A_C/τ} = Ext_A(F_2, Q)`, the Cτ page of `MOTIVIC_CTAU.md`. Its towers come from
+    `ctau_scale`.
+  * The cochain differential is `δ = Σ τ^e δ_e`. It is transferred to E_1 by the perturbation
+    lemma, and the result is reduced as a complex of free `F_2[τ]`-modules.
+* Validation:
+  * Stem 100: identical, generator by generator and order by order, to an independent
+    all-orders computation on the full Koszul box (13,071 generators: 2,027 τ-free; orders
+    1–4: 10,724 / 249 / 70 / 1). The same holds at stems 30, 50 and 70.
+  * Stem 120: two different truncation schedules agree (27,191 generators).
+  * Leibniz: the differentials satisfy `d_r(h_j x) = h_j d_r(x)` for `j ≤ 4` on every page they
+    are known on, checked in an `Sseq` against the Cτ products of `ctau_scale` (section 5).
+  * `d_3` from `motivic_d3_ctau`, an independent method, equals the transferred `δ_1` entry by
+    entry (section 4).
+
+## 2. The pieces
+
+### The lifted resolution and δ
+
+`K̃` has cells `x ⊗ γ_K`, with `x` a generator of the classical resolution and `γ_K` a divided
+power monomial in the `v_i`. The differential is `D = D_0 + D_1 + D_2 + ...`:
+* `D_0` is the Koszul part (the `Q_i`);
+* `D_1` is the classical differential, untwisted;
+* `D_m` for `m ≥ 2` is given by the recursion `D_m = h(Σ_{i<m} D_i D_{m-i} + Σ_j Q_j D_m(g_j))`,
+  where `h` is the Koszul contraction.
+
+`Orders` computes `D_m` on demand, modulo a power of τ. Every product in `A_C` is a classical
+Milnor product: `Q(E)P(T)` is `Sq(2T + E)`, with τ-power `(|E_z| − |E_a| − |E_b|)/2`.
+
+Two transports remove almost all of the work on cells with `K ≠ 0`. Both were checked against
+the recursion and agree on every cell compared.
+
+* **Full transport.** `D_m(x ⊗ γ_K)` is obtained from `D_m(x ⊗ 1)`. Each term
+  `τ^e Q(E)P(R)(x' ⊗ γ_L)` gives `τ^e Q(E)P(R_1)(x' ⊗ γ_L γ_{K'})`, for every split
+  `R = R_1 + R_2` and every `γ_{K'}` in `χ(P(R_2)) γ_K`. This is how `D_1` is built, from the
+  coproduct of `P(R)`.
+  * Check: 66,286 cells with `K ≠ 0` at stems 30, 60 and 80, `m ≤ 9`, none differing.
+  * `Orders::with_transport`.
+* **Constant transport.** The cochain differential `δ_e` on every cell comes from the Q-free
+  terms of `D(x ⊗ 1)` the same way, with `R_1 = 0`.
+  * Check: all cells at stems 30 and 45; 863,233 pairs at stem 60; up to τ^6.
+  * `KoszulLift::transport_prepared`.
+
+### The transfer
+
+Each `δ_e` maps the Cτ space `(a, u)` at level `k` to `(a + 2e + 1, u + e)` at level `k − 2e`.
+The level is the Chow degree, and `δ_0` is the Cτ differential.
+
+The strong deformation retraction onto E_1 has three maps:
+* `i`: the tower generators;
+* `p`: reduction by the incoming coboundaries;
+* `h`: the source combination of the coboundary columns dead at the level, applied after the
+  part outside the cocycles is removed using the outgoing columns.
+
+The side conditions hold, so the transferred differential `D = Σ τ^e D_e` squares to zero. It is
+computed by `u_0 = i x`, `w_e = Σ_{f≤e} δ_f u_{e−f}`, `D_e x = p w_e`, `u_e = h w_e`.
+
+### Persistence
+
+Every `δ_e` preserves the motivic degree `t = 2u + k` and raises `h` by one.
+`TauExt::from_complex_truncated` therefore reduces each `(h, t)` on its own:
+* cells are sorted by weight, and a class's order is the gap in weight;
+* the differential out of `(h, t)` is known modulo `τ^{P(h,t)+1}`, and the reduction of `(h, t)`
+  drops, after every column addition, the entries more than `P(h, t)` above the source weight.
+
+With `D` out of `(h, t)` exact modulo `τ^{P+1}`, the orders up to `P` of the classes it hits in
+`(h + 1, t)` are those of the true module: an invariant factor `τ^j` with `j ≤ P` depends only
+on `D` modulo `τ^{P+1}`. A class of higher order is reported as τ-free, and a cochain whose
+differential starts above `τ^P` is taken for a cocycle.
+
+Reducing over `F_2[τ]` without the truncation is wrong. A truncated `D` has `D² ≠ 0` above
+`τ^P`, and at stem 120 with `P = 5` that produced a spurious class of order 8, plus a τ-free
+count *below* the classical one.
+
+## 3. Which power of τ
+
+`d_{2e+1}` lowers the Chow degree by `2e`, so a class at level `k` needs `e ≤ k/2`. Computing
+every power that could be nonzero makes the result exact with no reference to anything
+classical. That is the only mode available beyond the stem-400 classical data. It is also the
+expensive one: the lift's cost grows steeply with the power. At stem 100 the lift alone takes:
+
+| power of τ | cells touched | time (1 thread) |
+|-----------:|--------------:|----------------:|
+| 1 | 1,120 | 1.2 s |
+| 2 | 6,893 | 8.8 s |
+| 3 | 19,697 | 24 s |
+| 4 | 39,420 | 76 s |
+
+## 4. The refinement, and the classical count
+
+Inverting τ gives classical Ext. So in each `(n, s)`, the classes that are τ-free or of order
+above the power computed are at least as many as the classical rank, and exactly as many once
+no differential beyond that power is missing.
+
+`motivic_hpl` with `RANKS=<rank.csv>`:
+1. Transfers every E_1 element to τ^1, or takes `δ_1` from `motivic_d3_ctau` (below).
+2. For each `(n, s)` with an excess, raises by one the power out of `(s − 1, t)` and `(s, t)`,
+   `t = n + s`, and transfers only the elements there again (the tables of `δ_e` already made
+   remain exact). An excess is a class of `(s, t)` that supports a differential, or is hit by
+   one, beyond the power computed, so only those two reductions need more.
+3. Stops when no `(n, s)` has an excess.
+
+The transferred complex is saved after every round; `HPL_RESUME=<dir>` starts the rounds from a
+saved complex instead of from step 1.
+
+`motivic_d3_ctau` computes `d_3` independently, by the `Θ_2` Yoneda product on cocycles, and
+with `DELTA_OUT=<file>` writes it in the tower basis: tower `i` of `(a, u)` at level `k` to tower
+`j` of `(a + 3, u + 1)` at level `k − 2`. It pairs `d_3` with the dual functionals of the target
+towers, which are dual to the towers only up to a unitriangular change of basis (a functional
+can see a lower-born tower's `h_0`-multiple), so each level's values are turned into tower
+coordinates by the inverse of the functionals' matrix on the tower generators.
+`motivic_hpl` with `HPL_D3=<file>` takes `δ_1` from it in place of step 1. The `d_3` run must go
+one stem further than the HPL, for the sources whose `d_3` lands in the last stem. At stem 100
+the two `δ_1` agree in all 11,478 entries, and the rounds from it give the all-orders table
+exactly.
+
+A shortfall is reported as an error. So is an excess in a `t` where every power has already
+been computed.
+
+The orders themselves are always computed, never inferred. The count only says where computing
+stops, and it can only stop too late, never too early.
+
+At stem 100, starting from τ^1:
+
+| round | power of τ | bidegrees with an excess | `(h, t)` raised | elements transferred |
+|------:|-----------:|-------------------------:|----------------:|---------------------:|
+| 1 | τ^1 | 452 | 591 | 5,027 |
+| 2 | τ^2 | 134 | 198 | 1,759 |
+| 3 | τ^3 | 2: (92, 16) and (93, 15) | 3 | 13 |
+| 4 | τ^4 | 0 | — | — |
+
+Raising whole motivic degrees instead transfers about two to three times as many elements: at
+stem 160 the first raise is 150,860 elements by `t` against 76,228 by `(h, t)`; at stem 180 the
+raise to τ^3 is 226,926 against 77,887.
+
+The one class of order 4 is at (92, 16) and (93, 15).
+
+## 5. Results
+
+| stem | τ-free | order 1 | 2 | 3 | 4 | 5 | time |
+|-----:|-------:|--------:|--:|--:|--:|--:|-----:|
+| 100 | 2,027 | 10,724 | 249 | 70 | 1 | 0 | 48 s (4 threads) |
+| 120 | 3,297 | 23,178 | 555 | 159 | 2 | 0 | 1,234 s (1 thread, before the parallel transfer) |
+| 140 | 5,484 | 45,661 | 1,075 | 322 | 4 | 2 | 1,167 s, 38 GB (12 threads) |
+| 160 | 8,304 | 83,265 | 1,915 | 582 | 12 | 2 | 16,221 s, 86 GB (12 threads, before the last four optimizations) |
+| 180 | 11,889 | 143,157 | 3,156 | 971 | 28 | 2 | 8,735 s for `δ_1` (since replaced by `motivic_d3_ctau`), a τ^2 round, then 18,959 s and 183 GB resumed per `(h, t)` (12 threads) |
+| 200 | 16,821 | 235,884 | 4,969 | 1,539 | 58 | 6 | 13,733 s, 432k CPU s, 686 GB (40 threads, `δ_1` from `motivic_d3_ctau`, raises on the chain side) |
+
+Each run, restricted to smaller stems, reproduces the smaller runs. The τ-free column counts the classes `free` or `>P` with `count=matches`: in each run only 5 are free by computation alone.
+
+At stem 180 the rounds resumed from τ^2 raised 77,887 elements to τ^3 (14,242 s), then 1,549 to τ^4 (4,343 s), then 87 to τ^5 (348 s). Leibniz: 377,491 products checked, none failing; `D^2 = 0` in all 6,036 components whose powers are all computed.
+
+The classes of order 5 come from two `d_11`, at (125, 21)/(126, 20) and (128, 21)/(129, 20).
+
+At stem 200 (slurm job 43629507) there is also one class of order 6, at (199, 35) in weight 107,
+from a `d_13` out of (200, 34). The rounds raised 17,844 elements to τ^3, then 6,480, then 729
+to τ^5, then 82, then 15 to τ^6; resident memory after each was 132, 216, 373, 603 and 703 GB,
+growing with the memoised `D_m` (0.09, 0.36, 1.07, 1.81 and 2.57 million), so the rounds
+that raised fewest elements grew it most. On stems ≤ 180 it is the stem-180 page class for class, apart
+from the `h_0`-tower of stem 0 above filtration 181. Archived as
+`/rs/rs_grp_csht/resolutions/ctau_e2/motivic_e2_n200.tar.zst`.
+
+At stem 140, the bidegrees with an excess by round were 1,587 (τ^1), then 11 (τ^3), then 4
+(τ^4), then none (τ^5). Only 2 of the 131 motivic degrees raised at the first step needed τ^5.
+
+## 6. The spectral sequence, and Leibniz
+
+`motivic_sseq <complex dir> <max h> 1 <out csv>` puts the τ-Bockstein spectral sequence of a
+saved complex in an `Sseq` graded by `(h, t, w)`, `d_r` raising `h` by one and `w` by `r`. Each
+pair of the reduction is a `d_r` on the leading parts of its source and coboundary, and each
+cycle a `d_r = 0` for every `r` up to the power computed. A class hit by `d_r` has order `r`.
+The orders it reads off the pages are those of `motivic_hpl`: 94,080 generators at stem 160, in
+5 s.
+
+With `PRODUCTS=<dir>` of `Ctau_towers.csv` and `Ctau_h.csv` from `ctau_scale` (the same tower
+basis), it checks `d_r(h_j x) = h_j d_r(x)` for `j ≤ 4` on page `r` wherever both sides are
+known, and reports how much of each page is not an `h_j`-multiple. At stem 160: 222,939 products
+checked, none failing; not `h_j`-multiples:
+
+| page | dim E_r | not `h_j`-multiples |
+|-----:|--------:|--------------------:|
+| 1 | 182,481 | 7,359 (4.0%) |
+| 2 | 14,117 | 5,338 |
+| 3 | 8,514 | 4,371 |
+| 4 | 1,308 | 797 |
+| 5 | 178 | 74 |
+
+## 7. Running it
+
+```
+CARGO_TARGET_DIR=... cargo build --release --no-default-features \
+    --features concurrent,logging,nassau --example motivic_hpl
+RANKS=<save>/rank.csv RAYON_NUM_THREADS=12 RUST_LOG=warn \
+    target/release/examples/motivic_hpl <save copy> <max stem> 1 <out dir>
+```
+
+This writes `generators.csv` (`n,s,w,order`, with `order` empty for τ-free). Beside it, it writes
+the transferred complex (`cells.csv`, `delta.csv`, `caps.csv` as `h,t,power`). `HPL_COMPLEX=<out
+dir>` redoes the persistence from that complex.
+
+With `d_3` from the faster run, for stem `N`:
+
+```
+D3_TWISTED=1 DELTA_OUT=d3.csv target/release/examples/motivic_d3_ctau <save copy> <N + 1> ranks.csv
+HPL_D3=d3.csv RANKS=... target/release/examples/motivic_hpl <save copy> <N> 1 <out dir>
+```

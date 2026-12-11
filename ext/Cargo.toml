@@ -13,6 +13,7 @@ license = "(MIT OR Apache-2.0)"
 resolver = "2"
 
 [dependencies]
+tikv-jemallocator = { version = "0.6", features = ["profiling"], optional = true }
 algebra = { path = "crates/algebra", default-features = false }
 bivec = { path = "crates/bivec" }
 fp = { path = "crates/fp", default-features = false }
@@ -29,6 +30,9 @@ dashmap = "6.1.0"
 itertools = { version = "0.14.0", default-features = false, features = [
     "use_alloc",
 ] }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
 rustc-hash = "2.1.1"
 serde_json = { version = "1.0.141", features = ["preserve_order"] }
 tracing = "0.1.41"
@@ -71,6 +75,8 @@ concurrent = [
 odd-primes = ["fp/odd-primes", "algebra/odd-primes", "sseq/odd-primes"]
 logging = []
 nassau = []
+# jemalloc with heap profiling, for _RJEM_MALLOC_CONF=prof:true,...
+heapprof = ["dep:tikv-jemallocator"]
 # Dispatch large p=2 matrix products to the Hopper GPU backend via `fp`.
 gpu = ["fp/gpu"]
 
