@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxBuildHasher;
+
 use algebra::{Algebra, MilnorAlgebra, module::Module};
 use fp::{prime::ValidPrime, vector::FpSliceMut};
 
@@ -25,15 +27,15 @@ use crate::{
 /// the transpose of the action on $Q$ through the antipode, which makes it a left action.
 pub struct QDual {
     algebra: Arc<MilnorAlgebra>,
-    /// $Q$ with $\chi(P(R))$ acting as $P(R)$ (or, for [`Self::conjugated`], $Q$ itself).
+    /// $Q$ with $\chi(P(R))$ acting as $P(R)$ (or, for [`Self::conjugate`], $Q$ itself).
     q: QAlgebra,
     ops: OpTable,
     k: u32,
     max_degree: i32,
     /// [`Self::transpose`], remembered.
-    transposes: dashmap::DashMap<(i32, usize, i32), Arc<[Vec<u32>]>>,
+    transposes: dashmap::DashMap<(i32, usize, i32), Arc<[Vec<u32>]>, FxBuildHasher>,
     /// [`Self::coactions`], remembered.
-    coactions: dashmap::DashMap<i32, Arc<[Arc<Coaction>]>>,
+    coactions: dashmap::DashMap<i32, Arc<[Arc<Coaction>]>, FxBuildHasher>,
 }
 
 impl QDual {
@@ -47,10 +49,10 @@ impl QDual {
         )
     }
 
-    /// The transpose of the action on $Q$ without the antipode, which is a right action rather
-    /// than a left one: only for testing that [`Self::new`] needs the antipode.
-    #[cfg(test)]
-    fn conjugated(algebra: Arc<MilnorAlgebra>, k: u32, max_degree: i32) -> Self {
+    /// $Q_k^*$ with $a$ acting as $\chi(a)$ acts on [`Self::new`]: the transpose of the action on
+    /// $Q$ without the antipode. It is a right module, not a left one, and is what
+    /// [`TensorResolutionDifferential::with_conjugate`] takes to skip computing the antipode.
+    pub fn conjugate(algebra: Arc<MilnorAlgebra>, k: u32, max_degree: i32) -> Self {
         Self::with_q(algebra, k, max_degree, QAlgebra::new(max_degree, k))
     }
 
@@ -159,6 +161,14 @@ impl Module for QDual {
             result.add_basis_element(mod_index, 1);
             return;
         }
+        // Read through the map's guard: cloning the `Arc` would contend on its count.
+        let key = (op_degree, op_index, mod_degree);
+        if let Some(t) = self.transposes.get(&key) {
+            for &j in t[mod_index].iter() {
+                result.add_basis_element(j as usize, 1);
+            }
+            return;
+        }
         for &j in self.transpose(op_degree, op_index, mod_degree)[mod_index].iter() {
             result.add_basis_element(j as usize, 1);
         }
@@ -195,8 +205,11 @@ pub fn ctau_ext<CC>(ring: Arc<ExtAlgebra<CC>>, k: u32, max_degree: i32, save: bo
 where
     CC: FreeChainComplex<Algebra = MilnorAlgebra> + 'static,
 {
-    let module = Arc::new(QDual::new(ring.resolution().algebra(), k, max_degree));
-    let mut engine = TensorResolutionDifferential::new(Arc::clone(ring.resolution()), module);
+    let algebra = ring.resolution().algebra();
+    let module = Arc::new(QDual::new(Arc::clone(&algebra), k, max_degree));
+    let conjugate = Arc::new(QDual::conjugate(algebra, k, max_degree));
+    let mut engine = TensorResolutionDifferential::new(Arc::clone(ring.resolution()), module)
+        .with_conjugate(conjugate);
     if !save {
         engine = engine.without_save();
     }
@@ -269,7 +282,7 @@ mod tests {
                 "Q_{k}^*"
             );
         }
-        assert!(axiom_failures(&QDual::conjugated(Arc::clone(&algebra), 2, max), max) > 0);
+        assert!(axiom_failures(&QDual::conjugate(Arc::clone(&algebra), 2, max), max) > 0);
     }
 
     /// The tensor resolution of $Q_k^*$ over a resolution of $\mathbb{F}_2$ has the ranks of
@@ -302,6 +315,34 @@ mod tests {
         }
         assert!(compared > 50, "only {compared} nonzero tridegrees compared");
         eprintln!("matches_ctau_ext: {compared} nonzero tridegrees");
+    }
+
+    /// The coboundary through the conjugate module is the one through the antipode.
+    #[test]
+    fn conjugate_matches_antipode() {
+        let (max_n, max_s) = (30, 6);
+        let res = Arc::new(construct_nassau("S_2", None).unwrap());
+        res.compute_through_stem(Bidegree::n_s(max_n + max_s, max_s + 1));
+        let algebra = res.algebra();
+        let max_u = (max_n + max_s) / 2;
+        let mut compared = 0;
+        for k in 1..=3 {
+            let module = Arc::new(QDual::new(Arc::clone(&algebra), k, max_u));
+            let plain = TensorResolutionDifferential::new(Arc::clone(&res), Arc::clone(&module))
+                .without_save();
+            let fast = TensorResolutionDifferential::new(Arc::clone(&res), module)
+                .without_save()
+                .with_conjugate(Arc::new(QDual::conjugate(Arc::clone(&algebra), k, max_u)));
+            for s in 0..max_s {
+                for t in s..=max_u {
+                    let b = Bidegree::s_t(s, t);
+                    let want = plain.matrix(b);
+                    assert_eq!(fast.matrix(b), want, "k = {k}, (s, t) = ({s}, {t})");
+                    compared += usize::from(want.is_some_and(|m| !m.is_zero()));
+                }
+            }
+        }
+        assert!(compared > 20, "only {compared} nonzero matrices compared");
     }
 
     /// Summed over weight, the classes of every Chow degree are the generators of a native

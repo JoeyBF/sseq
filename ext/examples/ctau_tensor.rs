@@ -10,6 +10,7 @@ use ext::{
     save::SaveKind,
     utils::construct_nassau,
 };
+use maybe_rayon::prelude::*;
 use sseq::coordinates::Bidegree;
 
 /// `ctau_tensor <save dir of S_2> <max motivic stem> <max filtration>`: opens the saved Nassau
@@ -61,37 +62,45 @@ fn main() -> anyhow::Result<()> {
     let start = Instant::now();
     let ring = Arc::new(ExtAlgebra::new(Arc::clone(&res)));
     let max_u = (max_n + max_s) / 2;
-    let mut rows = Vec::new();
-    let mut mismatches = 0;
-    for k in 0..=max_s {
-        let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u, save_delta);
-        ext.precompute_cohomology(
-            (0..=max_s - k)
-                .flat_map(|a| (0..=(max_n + a) / 2).map(move |u| Bidegree::s_t(a, u)))
-                .collect(),
-        );
-        for a in 0..=max_s - k {
-            for u in 0..=(max_n + a) / 2 {
-                let x = Tri::new(a, u, k);
-                let got = ext
-                    .cohomology_dimension(Bidegree::s_t(a, u))
-                    .expect("computed");
-                let want = reference.dimension(x);
-                if got != want {
-                    mismatches += 1;
-                    eprintln!(
-                        "mismatch at (n, s, w) = ({}, {}, {}): tensor {got}, CtauExt {want}",
-                        x.stem(),
-                        x.filtration(),
-                        x.weight()
-                    );
-                }
-                if got > 0 {
-                    rows.push((x.stem(), x.filtration(), x.weight(), got));
+    // Every Chow degree is its own module; they are computed side by side, as are the bidegrees
+    // within each.
+    let per_k: Vec<(Vec<(i32, i32, i32, usize)>, usize)> = (0..=max_s)
+        .into_maybe_par_iter()
+        .map(|k| {
+            let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u, save_delta);
+            ext.precompute_cohomology(
+                (0..=max_s - k)
+                    .flat_map(|a| (0..=(max_n + a) / 2).map(move |u| Bidegree::s_t(a, u)))
+                    .collect(),
+            );
+            let mut rows = Vec::new();
+            let mut mismatches = 0;
+            for a in 0..=max_s - k {
+                for u in 0..=(max_n + a) / 2 {
+                    let x = Tri::new(a, u, k);
+                    let got = ext
+                        .cohomology_dimension(Bidegree::s_t(a, u))
+                        .expect("computed");
+                    let want = reference.dimension(x);
+                    if got != want {
+                        mismatches += 1;
+                        eprintln!(
+                            "mismatch at (n, s, w) = ({}, {}, {}): tensor {got}, CtauExt {want}",
+                            x.stem(),
+                            x.filtration(),
+                            x.weight()
+                        );
+                    }
+                    if got > 0 {
+                        rows.push((x.stem(), x.filtration(), x.weight(), got));
+                    }
                 }
             }
-        }
-    }
+            (rows, mismatches)
+        })
+        .collect();
+    let mismatches: usize = per_k.iter().map(|x| x.1).sum();
+    let mut rows: Vec<_> = per_k.into_iter().flat_map(|x| x.0).collect();
     eprintln!(
         "tensor resolution: {:.1?}, {} nonzero tridegrees, {mismatches} mismatches",
         start.elapsed(),
