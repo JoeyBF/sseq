@@ -65,6 +65,11 @@ fn main() -> anyhow::Result<()> {
     let mut mismatches = 0;
     for k in 0..=max_s {
         let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u, save_delta);
+        ext.precompute_cohomology(
+            (0..=max_s - k)
+                .flat_map(|a| (0..=(max_n + a) / 2).map(move |u| Bidegree::s_t(a, u)))
+                .collect(),
+        );
         for a in 0..=max_s - k {
             for u in 0..=(max_n + a) / 2 {
                 let x = Tri::new(a, u, k);
