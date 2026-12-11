@@ -19,6 +19,7 @@ use fp::{
     prime::{Prime, ValidPrime},
     vector::FpVector,
 };
+use maybe_rayon::prelude::*;
 use once::{OnceBiVec, OnceVec};
 use sseq::coordinates::{Bidegree, BidegreeElement};
 
@@ -263,6 +264,9 @@ where
     resolution: Arc<CC>,
     /// The module `M` being resolved.
     module: Arc<N>,
+    /// `M` with $a$ acting as $\chi(a)$ acts on `M`, if known: then the closed form acts by
+    /// $a_{li}$ on it, and the antipode is never computed.
+    conjugate: Option<Arc<N>>,
     antipode: Antipode<CC::Algebra>,
     /// `(s, t)` → the ordered cochain basis of $\Hom_A(P_s \otimes M, k)_t$: pairs
     /// `(generator degree d_i, generator index i, M-basis index α)`. Cached so that `matrix(b)`'s
@@ -314,6 +318,7 @@ where
         Self {
             resolution,
             module,
+            conjugate: None,
             antipode,
             cochain_bases: DashMap::new(),
             matrix_cache: DashMap::new(),
@@ -322,6 +327,17 @@ where
             disk_reads: std::sync::atomic::AtomicUsize::new(0),
             save_dir,
         }
+    }
+
+    /// This differential, with `conjugate` the module `M` with $a$ acting as $\chi(a)$ acts on `M`:
+    /// the same basis in every degree, and $a \cdot_{\mathrm{conjugate}} m = \chi(a) \cdot m$.
+    ///
+    /// The closed form needs only $\chi(a) \cdot m$, and the antipode of a high-degree element
+    /// takes many algebra multiplications, while a module that is the dual of a comodule has its
+    /// conjugate action at no cost. The matrices, and so the save, are the same either way.
+    pub fn with_conjugate(mut self, conjugate: Arc<N>) -> Self {
+        self.conjugate = Some(conjugate);
+        self
     }
 
     /// This differential without its save group: `δ_Q` is neither read from nor written to the
@@ -471,7 +487,7 @@ where
         src_t: i32,
         tgt_s: i32,
         tgt_t: i32,
-        get_image: impl Fn(i32, usize) -> FpVector,
+        get_image: impl Fn(i32, usize) -> FpVector + Sync,
     ) -> Matrix {
         let p = self.prime();
         let algebra = self.resolution.algebra();
@@ -493,7 +509,9 @@ where
 
         // The columns of one generator z_l are contiguous too, γ = 0, 1, …. The image of z_l and
         // each χ(a_{li}) depend only on l, so they are computed once per generator and then acted
-        // on every m_γ.
+        // on every m_γ. The generators are independent: each gives its entries `(row, column,
+        // value)` in parallel, and they are written in at the end.
+        let mut groups = Vec::new();
         let mut c0 = 0;
         while c0 < cols.len() {
             let (e_l, l, _) = cols[c0];
@@ -501,78 +519,94 @@ where
             while c1 < cols.len() && (cols[c1].0, cols[c1].1) == (e_l, l) {
                 c1 += 1;
             }
-            let group = c0..c1;
+            groups.push(c0..c1);
             c0 = c1;
+        }
+        let entries: Vec<Vec<(usize, usize, u32)>> = groups
+            .into_maybe_par_iter()
+            .map(|group| {
+                let mut entries = Vec::new();
+                let (e_l, l, _) = cols[group.start];
+                let img_deg = e_l - internal_shift; // degree of the image in P_{src_s}
+                if img_deg < 0 {
+                    return entries;
+                }
+                let mut img = get_image(e_l, l); // image of z_l ∈ (P_{src_s})_{img_deg}
+                if img.is_zero() {
+                    return entries;
+                }
+                // A stored value (e.g. a Nassau differential) can predate generators added later in its
+                // degree, on which it vanishes.
+                img.extend_len(module_src.dimension(img_deg));
+                let gamma_deg = tgt_t - e_l; // |m_γ|
 
-            let img_deg = e_l - internal_shift; // degree of the image in P_{src_s}
-            if img_deg < 0 {
-                continue;
-            }
-            let mut img = get_image(e_l, l); // image of z_l ∈ (P_{src_s})_{img_deg}
-            if img.is_zero() {
-                continue;
-            }
-            // A stored value (e.g. a Nassau differential) can predate generators added later in its
-            // degree, on which it vanishes.
-            img.extend_len(module_src.dimension(img_deg));
-            let gamma_deg = tgt_t - e_l; // |m_γ|
-
-            // For each P_{src_s}-generator (d_i, i): extract a_{li}, act χ(a_{li}) on every m_γ,
-            // scatter.
-            for &(d_i, i, base) in &row_gens {
-                let op_deg = img_deg - d_i;
-                if op_deg < 0 {
-                    continue;
-                }
-                let width = algebra.dimension(op_deg);
-                if width == 0 {
-                    continue;
-                }
-                // a_{li} = block of the image at generator (d_i, i), as an algebra element.
-                let offset = module_src.generator_offset(img_deg, d_i, i);
-                let a_li = img.slice(offset, offset + width);
-                if a_li.is_zero() {
-                    continue;
-                }
-                // χ(a_{li}), or the scalar c of a_{li} = c·1. Some module actions (e.g.
-                // `RealProjectiveSpace`) short-circuit the identity operation `op_degree == 0` and
-                // would drop that term, so it is applied directly. Only the cup product reaches it
-                // (a minimal `P` has no degree-0 differential component), and this component is
-                // exactly what `hom_k` reads.
-                let chi: Vec<(usize, u32)> = if op_deg == 0 {
-                    Vec::new()
-                } else {
-                    self.antipode
-                        .apply_element(op_deg, a_li.to_owned())
-                        .iter_nonzero()
-                        .collect()
-                };
-                // χ(a_{li}) · m_γ ∈ M_{src_t - d_i}. (`op_deg == 0` forces `src_t - d_i ==
-                // gamma_deg`, so both branches write into the same graded piece.)
-                let mut acted = FpVector::new(p, module_dimension(&*self.module, src_t - d_i));
-                for (gamma, c) in group.clone().enumerate() {
-                    debug_assert_eq!(cols[c].2, gamma);
-                    acted.set_to_zero();
-                    if op_deg == 0 {
-                        acted.add_basis_element(gamma, a_li.entry(0));
+                // For each P_{src_s}-generator (d_i, i): extract a_{li}, act χ(a_{li}) on every m_γ,
+                // scatter.
+                for &(d_i, i, base) in &row_gens {
+                    let op_deg = img_deg - d_i;
+                    if op_deg < 0 {
+                        continue;
+                    }
+                    let width = algebra.dimension(op_deg);
+                    if width == 0 {
+                        continue;
+                    }
+                    // a_{li} = block of the image at generator (d_i, i), as an algebra element.
+                    let offset = module_src.generator_offset(img_deg, d_i, i);
+                    let a_li = img.slice(offset, offset + width);
+                    if a_li.is_zero() {
+                        continue;
+                    }
+                    // χ(a_{li}) as terms acting on `M`, or a_{li} itself acting on the conjugate of
+                    // `M`; nothing for a_{li} = c·1. Some module actions (e.g. `RealProjectiveSpace`)
+                    // short-circuit the identity operation `op_degree == 0` and would drop that term,
+                    // so it is applied directly. Only the cup product reaches it (a minimal `P` has no
+                    // degree-0 differential component), and this component is exactly what `hom_k`
+                    // reads.
+                    let (acting, chi): (&N, Vec<(usize, u32)>) = if op_deg == 0 {
+                        (&self.module, Vec::new())
+                    } else if let Some(conjugate) = &self.conjugate {
+                        (conjugate, a_li.iter_nonzero().collect())
                     } else {
-                        for &(op_idx, coeff) in &chi {
-                            self.module.act_on_basis(
-                                acted.as_slice_mut(),
-                                coeff,
-                                op_deg,
-                                op_idx,
-                                gamma_deg,
-                                gamma,
-                            );
+                        (
+                            &self.module,
+                            self.antipode
+                                .apply_element(op_deg, a_li.to_owned())
+                                .iter_nonzero()
+                                .collect(),
+                        )
+                    };
+                    // χ(a_{li}) · m_γ ∈ M_{src_t - d_i}. (`op_deg == 0` forces `src_t - d_i ==
+                    // gamma_deg`, so both branches write into the same graded piece.)
+                    let mut acted = FpVector::new(p, module_dimension(&*self.module, src_t - d_i));
+                    for (gamma, c) in group.clone().enumerate() {
+                        debug_assert_eq!(cols[c].2, gamma);
+                        acted.set_to_zero();
+                        if op_deg == 0 {
+                            acted.add_basis_element(gamma, a_li.entry(0));
+                        } else {
+                            for &(op_idx, coeff) in &chi {
+                                acting.act_on_basis(
+                                    acted.as_slice_mut(),
+                                    coeff,
+                                    op_deg,
+                                    op_idx,
+                                    gamma_deg,
+                                    gamma,
+                                );
+                            }
+                        }
+                        // Entry for each (i, α): coefficient of m_α.
+                        for (alpha, v) in acted.iter_nonzero() {
+                            entries.push((base + alpha, c, v));
                         }
                     }
-                    // Entry for each (i, α): coefficient of m_α.
-                    for (alpha, v) in acted.iter_nonzero() {
-                        matrix.row_mut(base + alpha).add_basis_element(c, v);
-                    }
                 }
-            }
+                entries
+            })
+            .collect();
+        for (row, c, v) in entries.into_iter().flatten() {
+            matrix.row_mut(row).add_basis_element(c, v);
         }
         matrix
     }
