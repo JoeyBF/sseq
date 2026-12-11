@@ -1,0 +1,299 @@
+//! The $C\tau$ Adams $E_2$ page as [`ExtModule`]s of the untwisted tensor resolution.
+
+use std::sync::Arc;
+
+use algebra::{Algebra, MilnorAlgebra, module::Module};
+use fp::{prime::ValidPrime, vector::FpSliceMut};
+
+use crate::{
+    chain_complex::FreeChainComplex,
+    ctau::{OpTable, QAlgebra},
+    ext_algebra::{ExtAlgebra, ExtModule, tensor_resolution::tensor_resolution_ext},
+};
+
+/// The dual $Q_k^*$ of the comodule $Q_k$, as a left module over the classical Steenrod algebra
+/// in halved degrees.
+///
+/// $\mathrm{Ext}_{A_\mathbb{C}/\tau}^{a + k, 2u + k, u} = \mathrm{Ext}_{P_*}^{a, u}(\mathbb{F}_2,
+/// Q_k) = \mathrm{Ext}_A^{a, u}(Q_k^*, \mathbb{F}_2)$ (`MOTIVIC_CTAU.md`, section 2), and the last
+/// is what [`tensor_resolution_ext`] computes from a resolution of $\mathbb{F}_2$. The basis of
+/// degree `d` is that of the $q_0$-free monomials of degree `d` and length at most `k`, in the
+/// order of [`QAlgebra::monomials`], and $a \cdot m^* = \sum_{m'} [m \in \chi(a) m'] \, m'^*$:
+/// the transpose of the action on $Q$ through the antipode, which makes it a left action.
+pub struct QDual {
+    algebra: Arc<MilnorAlgebra>,
+    /// $Q$ with $\chi(P(R))$ acting as $P(R)$ (or, for [`Self::conjugated`], $Q$ itself).
+    q: QAlgebra,
+    ops: OpTable,
+    k: u32,
+    max_degree: i32,
+}
+
+impl QDual {
+    /// $Q_k^*$ through degree `max_degree`.
+    pub fn new(algebra: Arc<MilnorAlgebra>, k: u32, max_degree: i32) -> Self {
+        Self::with_q(
+            algebra,
+            k,
+            max_degree,
+            QAlgebra::new(max_degree, k).unconjugated(),
+        )
+    }
+
+    /// The transpose of the action on $Q$ without the antipode, which is a right action rather
+    /// than a left one: only for testing that [`Self::new`] needs the antipode.
+    #[cfg(test)]
+    fn conjugated(algebra: Arc<MilnorAlgebra>, k: u32, max_degree: i32) -> Self {
+        Self::with_q(algebra, k, max_degree, QAlgebra::new(max_degree, k))
+    }
+
+    /// $Q_k^*$ with the action transposed from `q`.
+    fn with_q(algebra: Arc<MilnorAlgebra>, k: u32, max_degree: i32, q: QAlgebra) -> Self {
+        algebra.compute_basis(max_degree);
+        Self {
+            ops: OpTable::new(Arc::clone(&algebra)),
+            algebra,
+            q,
+            k,
+            max_degree,
+        }
+    }
+
+    /// The length bound `k`, which is the Chow degree of the classes this module computes.
+    pub fn chow_degree(&self) -> u32 {
+        self.k
+    }
+}
+
+impl std::fmt::Display for QDual {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Q_{}^*", self.k)
+    }
+}
+
+impl Module for QDual {
+    type Algebra = MilnorAlgebra;
+
+    fn algebra(&self) -> Arc<Self::Algebra> {
+        Arc::clone(&self.algebra)
+    }
+
+    fn min_degree(&self) -> i32 {
+        0
+    }
+
+    fn max_computed_degree(&self) -> i32 {
+        self.max_degree
+    }
+
+    fn dimension(&self, degree: i32) -> usize {
+        if degree < 0 || degree > self.max_degree {
+            return 0;
+        }
+        self.q.shorter(degree, self.k + 1)
+    }
+
+    fn act_on_basis(
+        &self,
+        mut result: FpSliceMut,
+        coeff: u32,
+        op_degree: i32,
+        op_index: usize,
+        mod_degree: i32,
+        mod_index: usize,
+    ) {
+        if coeff.is_multiple_of(2) {
+            return;
+        }
+        let target = op_degree + mod_degree;
+        assert!(
+            target <= self.max_degree,
+            "{self} is built through degree {}, not {target}",
+            self.max_degree
+        );
+        let m = self.q.monomials(mod_degree)[mod_index];
+        if op_degree == 0 {
+            result.add_basis_element(mod_index, 1);
+            return;
+        }
+        let r = self.ops.pack(op_degree, op_index);
+        for (j, m2) in self.q.monomials(target)[..self.dimension(target)]
+            .iter()
+            .enumerate()
+        {
+            if self.q.act(r, m2).contains(&m) {
+                result.add_basis_element(j, 1);
+            }
+        }
+    }
+
+    fn basis_element_to_string(&self, degree: i32, idx: usize) -> String {
+        let m = self.q.monomials(degree)[idx];
+        let mut s = String::new();
+        for (i, &e) in m.iter().enumerate() {
+            if e > 0 {
+                s += &format!(
+                    "q{i}{}",
+                    if e > 1 {
+                        format!("^{e}")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+        format!("({})*", if s.is_empty() { "1".to_string() } else { s })
+    }
+
+    fn prime(&self) -> ValidPrime {
+        self.algebra.prime()
+    }
+}
+
+/// The $C\tau$ classes of Chow degree `k`, $\mathrm{Ext}_A(Q_k^*, \mathbb{F}_2)$, as an
+/// [`ExtModule`] over the ring of the resolution behind `ring`: class `(s, t)` of it lies in
+/// motivic (stem, filtration, weight) $(2t - s, s + k, t)$.
+pub fn ctau_ext<CC>(ring: Arc<ExtAlgebra<CC>>, k: u32, max_degree: i32) -> ExtModule<CC>
+where
+    CC: FreeChainComplex<Algebra = MilnorAlgebra> + 'static,
+{
+    let module = Arc::new(QDual::new(ring.resolution().algebra(), k, max_degree));
+    tensor_resolution_ext(ring, module)
+}
+
+#[cfg(test)]
+mod tests {
+    use fp::{prime::TWO, vector::FpVector};
+    use sseq::coordinates::Bidegree;
+
+    use super::*;
+    use crate::{
+        chain_complex::ChainComplex,
+        ctau::{Backbone, Cells, CtauExt, Tri},
+        utils::construct_nassau,
+    };
+
+    /// $a (b m) = (a b) m$ on every basis element through `max`, in the Milnor product.
+    fn axiom_failures(module: &QDual, max: i32) -> usize {
+        let algebra = module.algebra();
+        let mut failures = 0;
+        for d in 0..=max {
+            for i in 0..module.dimension(d) {
+                for d1 in 1..=max - d {
+                    for d2 in 1..=max - d - d1 {
+                        for i1 in 0..algebra.dimension(d1) {
+                            for i2 in 0..algebra.dimension(d2) {
+                                let mut bm = FpVector::new(TWO, module.dimension(d + d2));
+                                module.act_on_basis(bm.as_slice_mut(), 1, d2, i2, d, i);
+                                let mut lhs = FpVector::new(TWO, module.dimension(d + d1 + d2));
+                                for (j, _) in bm.iter_nonzero() {
+                                    module.act_on_basis(lhs.as_slice_mut(), 1, d1, i1, d + d2, j);
+                                }
+                                let mut ab = FpVector::new(TWO, algebra.dimension(d1 + d2));
+                                algebra.multiply_basis_elements(
+                                    ab.as_slice_mut(),
+                                    1,
+                                    d1,
+                                    i1,
+                                    d2,
+                                    i2,
+                                );
+                                let mut rhs = FpVector::new(TWO, module.dimension(d + d1 + d2));
+                                for (j, _) in ab.iter_nonzero() {
+                                    module.act_on_basis(rhs.as_slice_mut(), 1, d1 + d2, j, d, i);
+                                }
+                                failures += usize::from(lhs != rhs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failures
+    }
+
+    /// The transpose through the antipode is a left module, and without it is not.
+    #[test]
+    fn q_dual_is_a_left_module() {
+        let max = 12;
+        let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
+        for k in 1..=3 {
+            assert_eq!(
+                axiom_failures(&QDual::new(Arc::clone(&algebra), k, max), max),
+                0,
+                "Q_{k}^*"
+            );
+        }
+        assert!(axiom_failures(&QDual::conjugated(Arc::clone(&algebra), 2, max), max) > 0);
+    }
+
+    /// The tensor resolution of $Q_k^*$ over a resolution of $\mathbb{F}_2$ has the ranks of
+    /// [`CtauExt`] in every tridegree of the range.
+    #[test]
+    fn matches_ctau_ext() {
+        let (max_n, max_s) = (24, 6);
+        let res = Arc::new(construct_nassau("S_2", None).unwrap());
+        let (max_a, max_t) = CtauExt::backbone_range(max_n, max_s);
+        let top_stem = (0..=max_a).map(|a| max_t(a) - a).max().unwrap();
+        res.compute_through_stem(Bidegree::n_s(top_stem + 1, max_a + 1));
+        let ops = OpTable::new(res.algebra());
+        let bb = Backbone::new(&*res, &ops, max_a, &max_t);
+        let q = QAlgebra::new((max_n + max_s) / 2, max_s as u32);
+        let reference = CtauExt::new(&q, &bb, Cells::sphere(), max_n, max_s);
+
+        let ring = Arc::new(ExtAlgebra::new(Arc::clone(&res)));
+        let mut compared = 0;
+        for k in 0..=max_s {
+            let max_u = (max_n + max_s) / 2;
+            let ext = ctau_ext(Arc::clone(&ring), k as u32, max_u);
+            for a in 0..=max_s - k {
+                for u in 0..=(max_n + a) / 2 {
+                    let want = reference.dimension(Tri::new(a, u, k));
+                    let got = ext.cohomology_dimension(Bidegree::s_t(a, u));
+                    assert_eq!(got, Some(want), "(a, u, k) = ({a}, {u}, {k})");
+                    compared += usize::from(want > 0);
+                }
+            }
+        }
+        assert!(compared > 50, "only {compared} nonzero tridegrees compared");
+        eprintln!("matches_ctau_ext: {compared} nonzero tridegrees");
+    }
+
+    /// Summed over weight, the classes of every Chow degree are the generators of a native
+    /// resolution of $C\tau$ over $A_\mathbb{C}/\tau$, in each motivic (stem, filtration).
+    #[test]
+    fn matches_native_ctau_resolution() {
+        let (max_n, max_s) = (20, 6);
+        let res = Arc::new(construct_nassau("S_2", None).unwrap());
+        res.compute_through_stem(Bidegree::n_s(max_n + 2 * max_s, max_s + 1));
+        let native = construct_nassau("Ctau", None).unwrap();
+        native.compute_through_stem(Bidegree::n_s(max_n, max_s));
+
+        let ring = Arc::new(ExtAlgebra::new(Arc::clone(&res)));
+        let max_u = max_n + max_s;
+        let exts: Vec<_> = (0..=max_s)
+            .map(|k| ctau_ext(Arc::clone(&ring), k as u32, max_u))
+            .collect();
+        let mut nonzero = 0;
+        for n in 0..=max_n {
+            for s in 0..=max_s {
+                // (stem, filtration, weight) = (2u - a, a + k, u)
+                let mut sum = 0;
+                for k in 0..=s {
+                    let a = s - k;
+                    if (n + a) % 2 == 0 {
+                        let u = (n + a) / 2;
+                        sum += exts[k as usize]
+                            .cohomology_dimension(Bidegree::s_t(a, u))
+                            .expect("computed");
+                    }
+                }
+                let want = native.number_of_gens_in_bidegree(Bidegree::n_s(n, s));
+                assert_eq!(sum, want, "motivic (n, s) = ({n}, {s})");
+                nonzero += usize::from(want > 0);
+            }
+        }
+        eprintln!("matches_native_ctau_resolution: {nonzero} nonzero (n, s)");
+        assert!(nonzero > 40);
+    }
+}

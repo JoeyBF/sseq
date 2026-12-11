@@ -179,6 +179,7 @@ pub mod ctau;
 pub mod ctau_dual;
 pub mod ctau_lazy;
 pub mod ctau_scale;
+pub mod ctau_tensor;
 pub mod ext_algebra;
 pub mod koszul_lift;
 pub mod motivic_products;
