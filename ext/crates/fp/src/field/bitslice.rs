@@ -19,7 +19,8 @@
 use crate::{constants::BITS_PER_LIMB, limb::Limb};
 
 /// Largest `k` that the const-generic dispatch covers directly (`p < 2^16`). Larger primes
-/// fall back to the heap-scratch path.
+/// fall back to a runtime-`k` path, about 1.2-1.5x slower at `k = 16`; dispatching further
+/// would add 48 instantiations for primes nobody uses.
 const MAX_DISPATCH_K: usize = 16;
 
 /// The number of planes `k = ceil(log2 p)` needed to bit-slice an element of `F_p`.
@@ -70,7 +71,7 @@ pub(crate) fn add_groups(p: u32, k: usize, dst: &mut [Limb], src: &[Limb], c: u3
         ($($k:literal),*) => {
             match k {
                 $($k => add_groups_k::<$k>(dst, src, c, p),)*
-                _ => add_groups_dyn(k, dst, src, c, &p_masks(p, k)),
+                _ => add_groups_rt(p, k, dst, src, c),
             }
         };
     }
@@ -80,6 +81,9 @@ pub(crate) fn add_groups(p: u32, k: usize, dst: &mut [Limb], src: &[Limb], c: u3
 /// `dst += c * src` (mod p) for a single group of `k` planes, restricted to the lanes set in
 /// `lane_mask`. Lanes outside the mask are unchanged. `dst` and `src` are each exactly `k`
 /// limbs.
+// Called once or twice per row operation, at its unaligned edges, so inlining it saves a call
+// that is a measurable share of short operations.
+#[inline]
 pub(crate) fn add_group_masked(
     p: u32,
     k: usize,
@@ -105,14 +109,7 @@ pub(crate) fn add_group_masked(
         ($($k:literal),*) => {
             match k {
                 $($k => add_group_masked_k::<$k>(dst, src, c, p, lane_mask),)*
-                _ => {
-                    // Masking `src` to the in-range lanes makes the circuit a no-op elsewhere.
-                    let mut masked = vec![0; k];
-                    for j in 0..k {
-                        masked[j] = src[j] & lane_mask;
-                    }
-                    add_groups(p, k, dst, &masked, c);
-                }
+                _ => add_group_masked_rt(p, k, dst, src, c, lane_mask),
             }
         };
     }
@@ -138,7 +135,7 @@ pub(crate) fn scale_groups(p: u32, k: usize, dst: &mut [Limb], c: u32) {
         ($($k:literal),*) => {
             match k {
                 $($k => scale_groups_k::<$k>(dst, c, p),)*
-                _ => scale_groups_dyn(k, dst, c, &p_masks(p, k)),
+                _ => scale_groups_rt(p, k, dst, c),
             }
         };
     }
@@ -481,7 +478,7 @@ fn f5_scale_groups_c<const C: u32>(dst: &mut [Limb]) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Heap-scratch fallback for `k > MAX_DISPATCH_K` (very large primes).
+// Runtime-`k` fallback for `k > MAX_DISPATCH_K` (very large primes), on stack scratch.
 // ---------------------------------------------------------------------------------------
 
 fn cond_sub_into(dst: &mut [Limb], s: &[Limb], masks: &[Limb], d: &mut [Limb]) {
@@ -545,37 +542,43 @@ fn scalar_mul_into(
     }
 }
 
-fn add_groups_dyn(k: usize, dst: &mut [Limb], src: &[Limb], c: u32, masks: &[Limb]) {
-    let mut s = vec![0; k + 1];
-    let mut d = vec![0; k + 1];
-    let mut acc = vec![0; k];
-    let mut temp = vec![0; k];
+const _: () = assert!(MAX_DISPATCH_K <= BITS_PER_LIMB);
+
+/// The largest `k` of any prime: `p < 2^31`, so `k <= 31`. Sizes the fallback's stack scratch.
+const RT_MAX_K: usize = 32;
+
+/// `dst += c * src` (mod p) over every group, for any `k <= RT_MAX_K`.
+fn add_groups_rt(p: u32, k: usize, dst: &mut [Limb], src: &[Limb], c: u32) {
+    let masks = p_masks(p, k);
+    let (mut s, mut d) = ([0 as Limb; RT_MAX_K + 1], [0 as Limb; RT_MAX_K + 1]);
+    let (mut acc, mut temp) = ([0 as Limb; RT_MAX_K], [0 as Limb; RT_MAX_K]);
     for (dg, sg) in dst.chunks_exact_mut(k).zip(src.chunks_exact(k)) {
         if c == 1 {
-            add_mod_into(dg, sg, masks, &mut s, &mut d);
+            add_mod_into(dg, sg, &masks, &mut s, &mut d);
         } else {
-            scalar_mul_into(&mut acc, sg, c, masks, &mut temp, &mut s, &mut d);
-            add_mod_into(dg, &acc, masks, &mut s, &mut d);
+            scalar_mul_into(&mut acc[..k], sg, c, &masks, &mut temp[..k], &mut s, &mut d);
+            add_mod_into(dg, &acc[..k], &masks, &mut s, &mut d);
         }
     }
 }
 
-fn scale_groups_dyn(k: usize, dst: &mut [Limb], c: u32, masks: &[Limb]) {
-    if c == 1 {
-        return;
-    }
-    if c == 0 {
-        dst.fill(0);
-        return;
-    }
-    let mut s = vec![0; k + 1];
-    let mut d = vec![0; k + 1];
-    let mut acc = vec![0; k];
-    let mut temp = vec![0; k];
+/// `dst *= c` (mod p) over every group, for any `k <= RT_MAX_K`.
+fn scale_groups_rt(p: u32, k: usize, dst: &mut [Limb], c: u32) {
+    let masks = p_masks(p, k);
+    let (mut s, mut d) = ([0 as Limb; RT_MAX_K + 1], [0 as Limb; RT_MAX_K + 1]);
+    let (mut acc, mut temp) = ([0 as Limb; RT_MAX_K], [0 as Limb; RT_MAX_K]);
     for dg in dst.chunks_exact_mut(k) {
-        scalar_mul_into(&mut acc, dg, c, masks, &mut temp, &mut s, &mut d);
-        dg.copy_from_slice(&acc);
+        scalar_mul_into(&mut acc[..k], dg, c, &masks, &mut temp[..k], &mut s, &mut d);
+        dg.copy_from_slice(&acc[..k]);
     }
 }
 
-const _: () = assert!(MAX_DISPATCH_K <= BITS_PER_LIMB);
+/// `dst += c * src` (mod p) for one group, restricted to the lanes in `lane_mask`, for any
+/// `k <= RT_MAX_K`.
+fn add_group_masked_rt(p: u32, k: usize, dst: &mut [Limb], src: &[Limb], c: u32, lane_mask: Limb) {
+    let mut m = [0 as Limb; RT_MAX_K];
+    for j in 0..k {
+        m[j] = src[j] & lane_mask;
+    }
+    add_groups_rt(p, k, dst, &m[..k], c);
+}

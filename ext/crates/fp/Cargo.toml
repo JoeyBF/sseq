@@ -88,3 +88,7 @@ required-features = ["gpu"]
 [[example]]
 name = "kernel_ptx"
 required-features = ["gpu"]
+
+[[bench]]
+name = "kernels"
+harness = false
