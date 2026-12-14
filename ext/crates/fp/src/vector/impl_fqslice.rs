@@ -23,38 +23,39 @@ impl<'a, F: Field> FqSlice<'a, F> {
         )
     }
 
-    /// Converts a slice to an owned FqVector. This is vastly more efficient if the start of the vector is aligned.
+    /// Converts a slice to an owned FqVector, starting at entry 0.
+    ///
+    /// Lanes of a group are independent, so moving the entries down to lane 0 is a funnel shift
+    /// of each plane limb by the start's lane offset `r`: output plane `j` of group `g` is the
+    /// top `64 - r` lanes of the source's group `g` and the bottom `r` of group `g + 1`. A start
+    /// on a group boundary is a plain copy. Either way the last group's lanes past the end are
+    /// cleared.
     #[must_use]
     pub fn to_owned(self) -> FqVector<F> {
-        let mut new = FqVector::new(self.fq(), self.len());
         let fq = self.fq();
-        if fq.is_bitsliced() && self.start().is_multiple_of(fq.entries_per_group()) {
-            // Group-aligned: the groups copy as they are, then the lanes past the end, which may
-            // hold the source's later entries, are cleared in the last group's planes.
-            let n = new.limbs().len();
-            if n > 0 {
-                let from = self.start() / fq.entries_per_group() * fq.limbs_per_group();
-                new.limbs_mut()
-                    .copy_from_slice(&self.limbs()[from..from + n]);
-                let tail = self.len() % fq.entries_per_group();
-                if tail != 0 {
-                    let k = fq.limbs_per_group();
-                    for limb in &mut new.limbs_mut()[n - k..] {
-                        *limb &= ((1 as Limb) << tail) - 1;
-                    }
-                }
-            }
+        let mut new = FqVector::new(fq, self.len());
+        let n = new.limbs().len();
+        if n == 0 {
             return new;
         }
-        if !self.fq().is_bitsliced() && self.start().is_multiple_of(self.fq().entries_per_limb()) {
-            let limb_range = self.limb_range();
-            new.limbs_mut()[0..limb_range.len()].copy_from_slice(&self.limbs()[limb_range]);
-            if !new.limbs().is_empty() {
-                let len = new.limbs().len();
-                new.limbs_mut()[len - 1] &= self.limb_masks().1;
-            }
+        let (epg, k) = (fq.entries_per_group(), fq.limbs_per_group());
+        let r = self.start() % epg;
+        let from = self.start() / epg * k;
+        let dst = new.limbs_mut();
+        if r == 0 {
+            dst.copy_from_slice(&self.limbs()[from..from + n]);
         } else {
-            new.as_slice_mut().assign(self);
+            let src = &self.limbs()[from..];
+            for (i, d) in dst.iter_mut().enumerate() {
+                let next = src.get(i + k).copied().unwrap_or(0);
+                *d = (src[i] >> r) | (next << (epg - r));
+            }
+        }
+        let tail = self.len() % epg;
+        if tail != 0 {
+            for limb in &mut dst[n - k..] {
+                *limb &= ((1 as Limb) << tail) - 1;
+            }
         }
         new
     }

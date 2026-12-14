@@ -501,6 +501,35 @@ mod equality_tests {
 
     use super::*;
 
+    /// An owned copy of a slice starts at entry 0 with zero padding, from every lane offset:
+    /// its limbs are those of the vector built from the same entries.
+    #[test]
+    fn to_owned_shifts_to_lane_zero() {
+        let primes: &[u32] = if cfg!(feature = "odd-primes") {
+            &[2, 3, 5, 7, 11, 65521, 2147483647]
+        } else {
+            &[2]
+        };
+        for &p in primes {
+            let p = ValidPrime::new(p);
+            let entries: Vec<u32> = (0..300_u32)
+                .map(|i| i.wrapping_mul(2654435761) % p.as_u32())
+                .collect();
+            let v = FpVector::from_slice(p, &entries);
+            for start in 0..140 {
+                for len in [0, 1, 5, 63, 64, 65, 100, 160] {
+                    let owned = v.slice(start, start + len).to_owned();
+                    let expected = FpVector::from_slice(p, &entries[start..start + len]);
+                    assert_eq!(
+                        owned.limbs(),
+                        expected.limbs(),
+                        "p={p} start={start} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A vector equals the same entries sitting at any offset inside a larger buffer, in both
     /// directions and with the same hash, and differs once an entry differs.
     #[test]

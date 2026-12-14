@@ -48,6 +48,25 @@ fn vector_ops(c: &mut Criterion) {
     }
 }
 
+/// Copying a slice into an owned vector, from a group-aligned start and from an offset one.
+fn copies(c: &mut Criterion) {
+    let mut rng = StdRng::seed_from_u64(2);
+    for p in [2, 3, 5, 7, 65521] {
+        let p = ValidPrime::new(p);
+        let mut group = c.benchmark_group(format!("copy_{p}"));
+        for len in [64, 1024, 16384] {
+            let src = random_vector(p, len + 64, &mut rng);
+            group.bench_function(format!("to_owned_aligned/{len}"), |b| {
+                b.iter(|| black_box(src.slice(64, 64 + len)).to_owned())
+            });
+            group.bench_function(format!("to_owned_offset/{len}"), |b| {
+                b.iter(|| black_box(src.slice(5, 5 + len)).to_owned())
+            });
+        }
+        group.finish();
+    }
+}
+
 /// Row reduction of a random square matrix.
 fn row_reduce(c: &mut Criterion) {
     let mut rng = StdRng::seed_from_u64(1);
@@ -70,5 +89,5 @@ fn row_reduce(c: &mut Criterion) {
     }
 }
 
-criterion_group!(kernels, vector_ops, row_reduce);
+criterion_group!(kernels, vector_ops, copies, row_reduce);
 criterion_main!(kernels);
