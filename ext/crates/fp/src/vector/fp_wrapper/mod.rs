@@ -597,8 +597,11 @@ mod equality_tests {
     #[test]
     fn from_bytes_rejects_unreduced() {
         let p = ValidPrime::new(3);
-        // Entry 5 (bits 15..18) holds 3.
-        let bytes = (3_u64 << 15).to_le_bytes();
+        // Entry 5 holds 3: lane 5 is set in both planes.
+        let bytes: Vec<u8> = [1_u64 << 5, 1 << 5]
+            .iter()
+            .flat_map(|l| l.to_le_bytes())
+            .collect();
         let err = FpVector::from_bytes(p, 10, &mut &bytes[..]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("entry 5"), "{err}");
@@ -614,7 +617,7 @@ mod equality_tests {
     #[should_panic(expected = "unreduced entry")]
     fn from_raw_parts_asserts_reduced() {
         use crate::{field::Fp, vector::FqVector};
-        let _ = FqVector::from_raw_parts(Fp::new(ValidPrime::new(3)), 10, vec![3 << 15]);
+        let _ = FqVector::from_raw_parts(Fp::new(ValidPrime::new(3)), 10, vec![1 << 5, 1 << 5]);
     }
 
     /// A read that fails partway still leaves zero padding in the limbs it filled.
@@ -673,19 +676,14 @@ mod equality_tests {
         let h = RandomState::new();
         for &p in primes {
             let p = ValidPrime::new(p);
-            // 61 entries leave the last limb short at every prime here, so bit 62 is padding.
+            // 61 entries fill one group, so lane 62 of every plane is padding.
             let entries: Vec<u32> = (0..61_u32).map(|i| (i * 7 + 3) % p.as_u32()).collect();
             let clean = FpVector::from_slice(p, &entries);
             let mut bytes = Vec::new();
             clean.to_bytes(&mut bytes).unwrap();
-            // At odd primes the top bit of every limb is unused; at p = 2 every bit is an entry.
-            if p != 2 {
-                for chunk in bytes.chunks_mut(8) {
-                    chunk[7] |= 0x80;
-                }
+            for chunk in bytes.chunks_mut(8) {
+                chunk[7] |= 0x40;
             }
-            let last = bytes.len() - 1;
-            bytes[last] |= 0x40;
             let read = FpVector::from_bytes(p, entries.len(), &mut &bytes[..]).unwrap();
             assert_eq!(read, clean, "p={p}");
             assert_eq!(h.hash_one(&read), h.hash_one(&clean));

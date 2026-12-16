@@ -564,16 +564,20 @@ impl<F: Field> FqVector<F> {
         v
     }
 
-    /// The bits of entry `index` as stored, before decoding.
+    /// The bits of entry `index` as stored, before decoding: one from each plane of its group.
     fn raw_entry(&self, index: usize) -> Limb {
         let fq = self.fq();
-        let pair = fq.limb_bit_index_pair(index);
-        (self.limbs[pair.limb] >> pair.bit_index) & fq.bitmask()
+        let k = fq.limbs_per_group();
+        let (base, lane) = (fq.group_of(index) * k, fq.lane_of(index));
+        self.limbs[base..base + k]
+            .iter()
+            .enumerate()
+            .fold(0, |raw, (j, plane)| raw | (((plane >> lane) & 1) << j))
     }
 
     /// The first entry whose bits do not encode a field element, with those bits.
     pub(super) fn first_unreduced(&self) -> Option<(usize, Limb)> {
-        if self.fq().bit_length() == 1 {
+        if self.fq().limbs_per_group() == 1 {
             // Over F_2 both values of a bit are field elements.
             return None;
         }
@@ -604,23 +608,18 @@ impl<F: Field> FqVector<F> {
         clean.limbs == self.limbs
     }
 
-    /// Clears the bits outside the entries: the unused top bits of every limb, and the bits past
-    /// the last entry in the last limb.
+    /// Clears the bits outside the entries: the lanes past the last entry, in every plane of the
+    /// last group.
     pub(super) fn clear_padding(&mut self) {
         let fq = self.fq();
-        let used = fq.bit_length() * fq.entries_per_limb();
-        let limb_mask: Limb = !0 >> (crate::constants::BITS_PER_LIMB - used);
-        let last_mask = if self.is_empty() {
-            0
-        } else {
-            self.max_limb_mask()
-        };
-        let n = fq.number(self.len());
-        for limb in &mut self.limbs[..n] {
-            *limb &= limb_mask;
+        let (epg, k) = (fq.entries_per_group(), fq.limbs_per_group());
+        let tail = self.len() % epg;
+        if tail == 0 {
+            return;
         }
-        if let Some(last) = self.limbs[..n].last_mut() {
-            *last &= last_mask;
+        let n = fq.number(self.len());
+        for limb in &mut self.limbs[n - k..n] {
+            *limb &= ((1 as Limb) << tail) - 1;
         }
     }
 

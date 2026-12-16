@@ -261,10 +261,10 @@ fn fpvector_p3_json_format() {
 #[test]
 fn fpvector_deserialize_validates() {
     let padded: FpVector =
-        serde_json::from_str(r#"{"fq":{"p":3},"len":1,"limbs":[9223372036854775809]}"#).unwrap();
+        serde_json::from_str(r#"{"fq":{"p":3},"len":1,"limbs":[9223372036854775809,0]}"#).unwrap();
     assert_eq!(padded, FpVector::from_slice(p(3), &[1]));
 
-    let err = serde_json::from_str::<FpVector>(r#"{"fq":{"p":3},"len":2,"limbs":[3]}"#)
+    let err = serde_json::from_str::<FpVector>(r#"{"fq":{"p":3},"len":2,"limbs":[1,1]}"#)
         .unwrap_err()
         .to_string();
     assert!(err.contains("entry 0"), "{err}");
