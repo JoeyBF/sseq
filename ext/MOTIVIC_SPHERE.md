@@ -161,6 +161,7 @@ The one class of order 4 is at (92, 16) and (93, 15).
 | 160 | 8,304 | 83,265 | 1,915 | 582 | 12 | 2 | 16,221 s, 86 GB (12 threads, before the last four optimizations) |
 | 180 | 11,889 | 143,157 | 3,156 | 971 | 28 | 2 | 8,735 s for `δ_1` (since replaced by `motivic_d3_ctau`), a τ^2 round, then 18,959 s and 183 GB resumed per `(h, t)` (12 threads) |
 | 200 | 16,821 | 235,884 | 4,969 | 1,539 | 58 | 6 | 13,733 s, 432k CPU s, 686 GB (40 threads, `δ_1` from `motivic_d3_ctau`, raises on the chain side) |
+| 220 | 23,065 | 375,733 | 7,570 | 2,356 | 133 | 21 | 228,458 s, 8.55M CPU s, 727 GB (40 threads); also 8 of order 6 |
 
 Each run, restricted to smaller stems, reproduces the smaller runs. The τ-free column counts the classes `free` or `>P` with `count=matches`: in each run only 5 are free by computation alone.
 
@@ -175,6 +176,13 @@ growing with the memoised `D_m` (0.09, 0.36, 1.07, 1.81 and 2.57 million), so th
 that raised fewest elements grew it most. On stems ≤ 180 it is the stem-180 page class for class, apart
 from the `h_0`-tower of stem 0 above filtration 181. Archived as
 `/rs/rs_grp_csht/resolutions/ctau_e2/motivic_e2_n200.tar.zst`.
+
+At stem 220 (slurm job 43644421) the rounds cost 0.19M, 0.56M, 1.74M, 2.16M and 3.93M CPU s: the
+last two, which raised 459 and 104 elements, are 71% of the total. On stems ≤ 200 it is the stem-200
+page class for class apart from the `h_0`-tower, and on `n + s ≤ 231` it agrees with K. Voelkel's
+table, computed by Nassau's algorithm over `A_C` (spheres.konradvoelkel.com/ext/large), in every
+bidegree both contain. Archived as `motivic_e2_n220.tar.zst` beside the stem-200 page, with `δ_1`
+through stem 281 in `d3_n281.tar.zst`.
 
 At stem 140, the bidegrees with an excess by round were 1,587 (τ^1), then 11 (τ^3), then 4
 (τ^4), then none (τ^5). Only 2 of the 131 motivic degrees raised at the first step needed τ^5.
