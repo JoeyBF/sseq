@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use algebra::{
     MotivicMilnorAlgebra,
-    motivic::milnor::{Bigraded, multiply_closed},
+    milnor_algebra::PPart,
+    motivic::milnor::{Bigraded, Dual, Monomial, multiply_closed},
 };
 use dashmap::DashMap;
 use maybe_rayon::prelude::*;
@@ -68,6 +69,11 @@ impl AcMul {
         self.engine.basis_element(d, i as usize).bidegree().1
     }
 
+    /// The monomial at index `i` of degree `d`.
+    pub fn basis_element(&self, d: i32, i: u32) -> Monomial {
+        self.engine.basis_element(d, i as usize).0
+    }
+
     /// The basis elements in $a \cdot b$, the Milnor algebra's order.
     pub fn mul(&self, d1: i32, i1: u32, d2: i32, i2: u32) -> Arc<[u32]> {
         if d1 == 0 {
@@ -111,6 +117,33 @@ struct Block {
     non_unit: usize,
 }
 
+/// A preimage under $D$ built from the Koszul contraction and the classical resolution.
+///
+/// Mod $\tau$ write $D = D_0 + \delta$, with $D_0$ the Koszul part and $h$ its contraction. The
+/// retract of $h$ is $P \otimes x$ over the generators $x$ of the classical resolution, whose
+/// induced differential is the classical one with degrees doubled: $\delta$ never shortens $K$ and
+/// $h$ lengthens it, so the projection $p$ needs no correction. With $\sigma$ a preimage under the
+/// classical differential,
+/// $$S z = \sum_k (h \delta)^k (h z + \sigma p z)$$
+/// has $D S z = z$ on cycles mod $\tau$; over $A_\mathbb{C}$ one power of $\tau$ is solved after
+/// another.
+#[derive(Default)]
+struct Koszul {
+    /// The Milnor basis elements in $P(R) Q^E$ mod $\tau$, labelled by $Q(E) P(R)$.
+    milnor_of_pq: DashMap<(i32, u32), Arc<[u32]>>,
+    /// The labels of a Milnor basis element in the basis $P(R) Q^E$ mod $\tau$.
+    pq_of_milnor: DashMap<(i32, u32), Arc<[u32]>>,
+    /// The reduced classical differentials, by $a$ and doubled degree.
+    sigma: DashMap<(i32, i32), Arc<Sigma>>,
+}
+
+/// The classical differential of one bidegree, reduced.
+struct Sigma {
+    cols: Vec<Cell>,
+    /// By the last term of a reduced image: that image, and the columns it comes from.
+    pivots: FxHashMap<Cell, (Vec<Cell>, Vec<u32>)>,
+}
+
 /// The lifted resolution $\tilde K$ as a complex of free $A_\mathbb{C}$-modules, with a
 /// contracting homotopy computed per $(h, d)$ when asked for.
 pub struct Ktilde<'a> {
@@ -129,6 +162,8 @@ pub struct Ktilde<'a> {
     /// leave the box, and chain maps are not lifted over them.
     pub max_stem: i32,
     blocks: DashMap<(i32, i32), Arc<Block>>,
+    /// Solves in place of `blocks`, if set.
+    koszul: Option<Koszul>,
 }
 
 impl<'a> Ktilde<'a> {
@@ -183,7 +218,246 @@ impl<'a> Ktilde<'a> {
             unit,
             max_stem,
             blocks: DashMap::default(),
+            koszul: None,
         }
+    }
+
+    /// Solves $D y = x$ through the Koszul contraction and the classical resolution, instead of
+    /// reducing $D$.
+    pub fn with_koszul(mut self) -> Self {
+        self.koszul = Some(Koszul::default());
+        self
+    }
+
+    /// $P(R) Q^E$ mod $\tau$ in the Milnor basis, for the label `l` in degree `d`.
+    fn milnor_of_pq(&self, k: &Koszul, d: i32, l: u32) -> Arc<[u32]> {
+        if let Some(v) = k.milnor_of_pq.get(&(d, l)) {
+            return Arc::clone(&v);
+        }
+        let Dual(m) = *self.ac.engine.basis_element(d, l as usize);
+        let (r, e) = (
+            Dual(Monomial::new(0, m.p_part)),
+            Dual(Monomial::new(m.q_part, PPart::default())),
+        );
+        let index = |x: Dual<Monomial>| {
+            let t = x.bidegree().0;
+            (t, self.ac.engine.index_of(t, &x).unwrap() as u32)
+        };
+        let ((dr, ir), (de, ie)) = (index(r), index(e));
+        let w = self.ac.weight(d, l);
+        let mut v: Vec<u32> = self
+            .ac
+            .mul(dr, ir, de, ie)
+            .iter()
+            .copied()
+            .filter(|&z| self.ac.weight(d, z) == w)
+            .collect();
+        normalize(&mut v);
+        let v: Arc<[u32]> = v.into();
+        k.milnor_of_pq.insert((d, l), Arc::clone(&v));
+        v
+    }
+
+    /// The Milnor basis element `m` of degree `d` in the basis $P(R) Q^E$ mod $\tau$. The other
+    /// terms of $P(R) Q^E$ have smaller $R$, so the recursion ends.
+    fn pq_of_milnor(&self, k: &Koszul, d: i32, m: u32) -> Arc<[u32]> {
+        if let Some(v) = k.pq_of_milnor.get(&(d, m)) {
+            return Arc::clone(&v);
+        }
+        let mut v = vec![m];
+        for &o in self.milnor_of_pq(k, d, m).iter() {
+            if o != m {
+                v.extend_from_slice(&self.pq_of_milnor(k, d, o));
+            }
+        }
+        normalize(&mut v);
+        let v: Arc<[u32]> = v.into();
+        k.pq_of_milnor.insert((d, m), Arc::clone(&v));
+        v
+    }
+
+    /// The Koszul contraction $h$ mod $\tau$ on `x` of degree `d`.
+    fn contract(&self, k: &Koszul, x: &[Cell], d: i32) -> Vec<Cell> {
+        let mut out = Vec::new();
+        for &(g, b) in x {
+            let bd = d - self.lift.deg[g as usize];
+            let gen_ = self.lift.gens[g as usize];
+            for &l in self.pq_of_milnor(k, bd, b).iter() {
+                let Dual(m) = *self.ac.engine.basis_element(bd, l as usize);
+                let first = (0..gen_.2.len()).find(|&i| m.q_part >> i & 1 == 1 || gen_.2[i] > 0);
+                let Some(i) = first.filter(|&i| m.q_part >> i & 1 == 1) else {
+                    continue;
+                };
+                let mut g2 = gen_;
+                g2.2[i] += 1;
+                let g2 = self.lift.id[&g2];
+                let rest = Dual(Monomial::new(m.q_part & !(1 << i), m.p_part));
+                let rd = rest.bidegree().0;
+                debug_assert_eq!(rd, d - self.lift.deg[g2 as usize]);
+                let ri = self.ac.engine.index_of(rd, &rest).unwrap() as u32;
+                out.extend(self.milnor_of_pq(k, rd, ri).iter().map(|&z| (g2, z)));
+            }
+        }
+        normalize(&mut out);
+        out
+    }
+
+    /// The projection $p$ onto $P \otimes x$ of `x` of degree `d`.
+    fn project(&self, k: &Koszul, x: &[Cell], d: i32) -> Vec<Cell> {
+        let mut out = Vec::new();
+        for &(g, b) in x {
+            if self.lift.gens[g as usize].2.iter().any(|&i| i > 0) {
+                continue;
+            }
+            let bd = d - self.lift.deg[g as usize];
+            for &l in self.pq_of_milnor(k, bd, b).iter() {
+                if self.ac.engine.basis_element(bd, l as usize).0.q_part == 0 {
+                    out.push((g, l));
+                }
+            }
+        }
+        normalize(&mut out);
+        out
+    }
+
+    /// $\delta x$ mod $\tau$, for `x` of degree `d` and weight `w`.
+    fn apply_delta(&self, x: &[Cell], d: i32, w: i32) -> Vec<Cell> {
+        let deg = &self.lift.deg;
+        let mut out = Vec::new();
+        for &(g, b) in x {
+            let bd = d - deg[g as usize];
+            for &(g2, c, e) in self.lift.d[g as usize].iter().flatten() {
+                if e > 0 {
+                    continue;
+                }
+                let cd = deg[g as usize] - deg[g2 as usize];
+                for &idx in self.ac.mul(bd, b, cd, u32::from(c)).iter() {
+                    if self.term_weight((g2, idx), d) == w {
+                        out.push((g2, idx));
+                    }
+                }
+            }
+        }
+        normalize(&mut out);
+        out
+    }
+
+    /// The columns $P(R) x$ of the classical $P_a$ in doubled degree `d`, and their images.
+    pub fn classical_matrix(&self, a: i32, d: i32) -> Vec<(Cell, Vec<Cell>)> {
+        let k = self.koszul.as_ref().expect("needs with_koszul");
+        let mut out = Vec::new();
+        for &g in self.by_level.get(a as usize).into_iter().flatten() {
+            let gd = self.lift.deg[g as usize];
+            if gd > d || self.lift.gens[g as usize].0 != a {
+                continue;
+            }
+            for l in 0..self.ac.dim(d - gd) as u32 {
+                if self.ac.engine.basis_element(d - gd, l as usize).0.q_part != 0 {
+                    continue;
+                }
+                let w = self.term_weight((g, l), d);
+                let image = self.project(k, &self.apply_delta(&[(g, l)], d, w), d);
+                out.push(((g, l), image));
+            }
+        }
+        out
+    }
+
+    /// $\sigma v$: an element of $P_a$ with classical differential `v`.
+    ///
+    /// # Panics
+    ///
+    /// If `v` is not a boundary.
+    fn sigma(&self, k: &Koszul, a: i32, d: i32, v: Vec<Cell>) -> Vec<Cell> {
+        if v.is_empty() {
+            return v;
+        }
+        let found = k.sigma.get(&(a, d)).map(|b| Arc::clone(&b));
+        let block = found.unwrap_or_else(|| {
+            let mut cols = Vec::new();
+            let mut pivots: FxHashMap<Cell, (Vec<Cell>, Vec<u32>)> = FxHashMap::default();
+            for (j, (c, mut image)) in self.classical_matrix(a, d).into_iter().enumerate() {
+                cols.push(c);
+                let mut pre = vec![j as u32];
+                while let Some((pi, pp)) = image.last().and_then(|low| pivots.get(low)) {
+                    image.extend_from_slice(pi);
+                    normalize(&mut image);
+                    pre = xor_sorted(&pre, pp);
+                }
+                if let Some(&low) = image.last() {
+                    pivots.insert(low, (image, pre));
+                }
+            }
+            let block = Arc::new(Sigma { cols, pivots });
+            k.sigma.insert((a, d), Arc::clone(&block));
+            block
+        });
+        let (mut v, mut pre) = (v, Vec::new());
+        while let Some(low) = v.last() {
+            let (pi, pp) = block
+                .pivots
+                .get(low)
+                .unwrap_or_else(|| panic!("({a}, {d}): not a classical boundary"));
+            v.extend_from_slice(pi);
+            normalize(&mut v);
+            pre = xor_sorted(&pre, pp);
+        }
+        let mut out: Vec<Cell> = pre.iter().map(|&j| block.cols[j as usize]).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// [`Self::solve`] by [`Koszul`].
+    fn solve_koszul(&self, k: &Koszul, h: i32, d: i32, w: i32, x: &[Cell]) -> Vec<Cell> {
+        let mut rest = x.to_vec();
+        let mut y = Vec::new();
+        let mut last = i32::MAX;
+        while let Some(top) = rest.iter().map(|&c| self.term_weight(c, d)).max() {
+            assert!(top <= w, "({h}, {d}): needs a negative power of τ");
+            assert!(top < last, "({h}, {d}): a power of τ is left unsolved");
+            last = top;
+            let part: Vec<Cell> = rest
+                .iter()
+                .copied()
+                .filter(|&c| self.term_weight(c, d) == top)
+                .collect();
+            let mut u = self.contract(k, &part, d);
+            u.extend(self.sigma(k, h, d, self.project(k, &part, d)));
+            normalize(&mut u);
+            let mut step = Vec::new();
+            while !u.is_empty() {
+                step.extend_from_slice(&u);
+                u = self.contract(k, &self.apply_delta(&u, d, top), d);
+            }
+            normalize(&mut step);
+            rest.extend(self.apply_d(&step, d));
+            normalize(&mut rest);
+            y.extend(step);
+        }
+        normalize(&mut y);
+        y
+    }
+
+    /// The classical blocks reduced by [`Self::with_koszul`], their columns, and the largest.
+    pub fn sigma_sizes(&self) -> (usize, usize, usize) {
+        let sizes = |b: &DashMap<(i32, i32), Arc<Sigma>>| {
+            b.iter().map(|b| b.cols.len()).collect::<Vec<_>>()
+        };
+        let v = self
+            .koszul
+            .as_ref()
+            .map(|k| sizes(&k.sigma))
+            .unwrap_or_default();
+        (
+            v.len(),
+            v.iter().sum(),
+            v.iter().copied().max().unwrap_or(0),
+        )
+    }
+
+    /// The columns of the largest block.
+    pub fn largest_block(&self) -> usize {
+        self.blocks.iter().map(|b| b.cols.len()).max().unwrap_or(0)
     }
 
     /// The weight of a term in degree `d`.
@@ -321,6 +595,9 @@ impl<'a> Ktilde<'a> {
     ///
     /// If `x` is not a boundary.
     pub fn solve(&self, h: i32, d: i32, w: i32, x: &[Cell]) -> Vec<Cell> {
+        if let Some(k) = &self.koszul {
+            return self.solve_koszul(k, h, d, w, x);
+        }
         let block = self.block(h, d);
         let mut col: Vec<u32> = x
             .iter()
@@ -470,8 +747,8 @@ impl<'a> Ktilde<'a> {
     }
 
     /// Checks $D G_i = G_{i-1} D$ on the generators of `g` whose $D$ lands where $G$ is known
-    /// (stem below [`Self::max_stem`]); returns the generators checked and those that fail.
-    pub fn check_chain_map(&self, g: &ChainMap) -> (usize, usize) {
+    /// (stem below `max_stem`, the bound `g` was lifted to, and [`Self::max_stem`]); returns the generators checked and those that fail.
+    pub fn check_chain_map(&self, g: &ChainMap, max_stem: i32) -> (usize, usize) {
         let deg = &self.lift.deg;
         let (s, t, _) = g.degree;
         let (mut checked, mut bad) = (0, 0);
@@ -482,7 +759,7 @@ impl<'a> Ktilde<'a> {
                 .max()
                 .unwrap_or(t);
             for z in self.cells(s + i as i32, t, top) {
-                if deg[z as usize] - self.level[z as usize] >= self.max_stem {
+                if deg[z as usize] - self.level[z as usize] >= max_stem.min(self.max_stem) {
                     continue;
                 }
                 let gz = g.levels[i].get(&z).cloned().unwrap_or_default();
