@@ -359,6 +359,13 @@ impl<'a> ClassMap<'a> {
         self
     }
 
+    /// This map, solved over all of $A_\mathbb{C}$ even where there is a shortcut.
+    #[cfg(test)]
+    pub(super) fn without_shortcut(mut self) -> Self {
+        self.quick = None;
+        self
+    }
+
     /// The class this is the map of.
     pub fn class(&self) -> &Class {
         &self.class

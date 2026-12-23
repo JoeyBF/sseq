@@ -129,7 +129,7 @@ fn products_agree() {
             (0..=4)
                 .map(|i| {
                     let x = ClassMap::new(&d, &d, only(&ext, (1 << i) - 1, 1));
-                    assert_eq!(x.quick().is_some(), quick && i > 0, "h_{i}");
+                    assert_eq!(x.quick().is_some(), quick, "h_{i}");
                     ranks(&ext, &x, max_n)
                 })
                 .collect::<Vec<_>>()

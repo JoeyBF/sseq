@@ -16,10 +16,11 @@ use crate::{
     motivic::{
         lift::Factor,
         tensored::doubled::{
-            Context, DoubledLift, Elt, Sum, Values, collect, half_degree, monomials, ones, times,
+            Context, DoubledLift, Elt, Sum, Values, collect, monomials, ones, operation_degree,
+            times,
         },
     },
-    tau_lift::Backbone,
+    tau_lift::{Backbone, Gen},
 };
 
 /// Where [`Thetas`] takes its starting values $\theta_p$ on $P_{2p+1}$ from.
@@ -76,7 +77,8 @@ impl<B: Backbone + Sync> DoubledLift<B> for Thetas<'_, B> {
         vec![(Factor::This, Factor::This)]
     }
 
-    fn given(&self, p: u32, x: Classical) -> Option<Arc<Elt>> {
+    fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>> {
+        let x = (g.0, g.1);
         assert!(p <= self.max_p, "theta_{p} is past the seeds");
         if p == 0 {
             return Some(Arc::new(self.context.differential(x)));
@@ -127,11 +129,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
 
     /// The terms $\tau^p P(R) g$, $1 \leq p \leq$ `pow`, of $D(x \otimes 1)$ modulo the $Q_i$.
     pub fn prepared(&self, x: Classical, pow: u32) -> Prepared {
-        let t = x.1.0;
+        let t = 2 * x.1.0;
         let mut terms = Vec::new();
         for p in 1..=pow {
             for (g, v) in self.lift().value(p, x).iter() {
-                let exponents = &self.context.products.exponents[(t - half_degree(g)) as usize];
+                let exponents = &self.context.products.exponents[operation_degree(t, g) as usize];
                 terms.extend(ones(v).map(|i| (exponents[i], *g, p)));
             }
         }
@@ -288,7 +290,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                         }
                         for l in ones(v) {
                             let r = self.context.products.exponents
-                                [(y.1.0 - half_degree(g)) as usize][l];
+                                [operation_degree(2 * y.1.0, g) as usize][l];
                             for &k in &ks {
                                 hit.extend(
                                     self.context
@@ -460,7 +462,7 @@ pub(crate) mod tests {
     ) -> Vec<(PackedXi, Gen)> {
         let mut out = Vec::new();
         for (g, v) in lift.value(p, x).iter() {
-            let d = x.1.0 - lift.shift().1 - half_degree(g);
+            let d = operation_degree(2 * x.1.0 - lift.shift().1, g);
             let exponents = &lift.context().products.exponents[d as usize];
             out.extend(ones(v).map(|i| (exponents[i], *g)));
         }
@@ -565,7 +567,7 @@ pub(crate) mod tests {
         }
 
         fn shift(&self) -> (i32, i32) {
-            (self.class.0, self.class.1.0)
+            (self.class.0, 2 * self.class.1.0)
         }
 
         fn composite(
@@ -581,7 +583,8 @@ pub(crate) mod tests {
             ]
         }
 
-        fn given(&self, p: u32, x: Classical) -> Option<Arc<Elt>> {
+        fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>> {
+            let x = (g.0, g.1);
             (x.0 == self.class.0 + 2 * p as i32).then(|| {
                 let mut out = Sum::default();
                 if x == self.class {
@@ -607,7 +610,9 @@ pub(crate) mod tests {
             let (one, all): (&dyn DoubledLift<_>, &dyn DoubledLift<_>) = (&one, &all);
             let nonzero = check_equation(one, (50, 15), 5);
             assert!(nonzero[..3].iter().all(|&n| n > 0), "vacuous: {nonzero:?}");
-            let xs: Vec<Classical> = (one.values().base.iter()).map(|e| e.key().1).collect();
+            let xs: Vec<Classical> = (one.values().base.iter())
+                .map(|e| (e.key().1.0, e.key().1.1))
+                .collect();
             all.fill(xs.iter().map(|&x| (x, 5)).collect());
             for e in one.values().base.iter() {
                 assert_eq!(all.values().base.get(e.key()).as_deref(), Some(e.value()));
@@ -651,7 +656,7 @@ pub(crate) mod tests {
             for (j, g) in targets.iter().enumerate() {
                 for p in 0..=(g.0 - 1).max(0) as u32 / 2 {
                     for (g2, _) in thetas.lift().on_cell(p, *g).iter() {
-                        if half_degree(g2) == half_degree(g) {
+                        if gen_degree(g2) == gen_degree(g) {
                             assert_eq!(gen_weight(g) - gen_weight(g2), p as i32);
                             coboundary[column[g2]].push(j);
                         }

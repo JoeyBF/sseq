@@ -125,8 +125,8 @@ have a `Shortcut` to the constant terms, which is all that and the products need
 
 There are two resolutions. `Minimal` is one from a resolution engine. `Tensored` is that on the cells
 `x ⊗ γ_K`, whose preimages come from dense reductions, for low stems. Its `with_thetas` adds the
-shortcuts: `Thetas` for the differential and `CellMap` for the map of a class on cells `x ⊗ 1`.
-The class of `h_0` is on `1 ⊗ γ_{e_0}`; its map takes factors off `Γ`, and goes the general way.
+shortcuts: `Thetas` for the differential and `CellMap` for the map of a class on cells `x ⊗ γ_K` with
+`|K| ≤ 1`. The others go the general way.
 
 * **Classical data.** `Retract` is `τ = 1`, where a resolution over `A_C` is one over `A`, with its
   equivalence to a classical one. `Retract::extend` takes a `ResolutionHomomorphism` to the
@@ -137,13 +137,46 @@ The class of `h_0` is on `1 ⊗ γ_{e_0}`; its map takes factors off `Γ`, and g
   over `P_{2p}` its other terms can change by `τ^p d γ_M`. No equation there sees that, but it adds a
   coboundary to an obstruction on `P_{2p+1}`. `Tensored::completed` solves for it. It first
   matters in stem 27.
-* **Starting values of `CellMap`.** A cochain on `P_{s+2p}` with values in `Γ_{2p}` and a given
-  coboundary. Any will do: only `Φ_0` reaches filtration 0 from the cells of filtration `s`, so all
-  solutions lift the same cocycle and are chain homotopic.
 * **Checks.** All three give the page through stem 14, the same ranks of multiplication by `h_0`, …,
   `h_4` in every tridegree through stem 18, `⟨h_0, h_1, h_0⟩ = τ h_1²` and `⟨h_1, h_0, h_1⟩ = h_0 h_2`.
   `Θ` completes, with its constant terms, on all cells of filtration at most 8 in degree at most 32.
   Products of extended classical classes are the classical ones at `τ = 1` through stem 15.
+
+### What is solved over the quotient
+
+Let `E ⊂ A_C` be the exterior algebra on the `Q_i`, `M = F_2[τ]` and `B = A_C // E`, the doubled
+classical algebra with τ adjoined.
+
+* **The object.** `G = B ⊗^L_A M` has homology `Tor^E(M, M) = Γ[τ]`, and `Ext_{A_C}(M, M) = Ext_B(G, M)`
+  by change of rings. `(Γ ⊗ P, Θ)` is a free resolution of `G` over `B`: `Θ` is `B ⊗_A D`, and has no
+  `Q_i` because `B` has none. The equation for the `θ_p` is `Θ² = 0`.
+* **Maps.** A class `x` acts on `G` by `B ⊗_A Φ`, so its map too has a form without the `Q_i`: a cycle
+  for `[Θ, −]`. If `x` is on cells `x' ⊗ γ_K` with `|K| ≤ m`, it is a differential operator of order `m`
+  on `Γ`, fixed by its values on the `γ_L` with `|L| ≤ m`:
+
+      Φ_p : Γ_l ⊗ P_a → Γ_{l + 2p − m} ⊗ P_{a − 2p − s}.
+
+  For `m = 0`, a classical class, it is linear over `Γ`. For `h_0`, on `1 ⊗ γ_0`, it is
+  `∂_0 + Σ τ^p Φ_p` with `Φ_p` linear over `Γ`: `Q_0` is primitive, so `∂_0` commutes with the action,
+  and `[∂_0, θ_p] = ∂_0 θ_p` is what the `Φ_p` make up for.
+* **What is lost.** Not every endomorphism of `G` over `B` is `B ⊗_A` of something. Those that are
+  respect the coaction of `G` on itself. So a solution of `[Θ, Φ] = 0` with the right cocycle need not
+  be the map of the class, and a choice of `Φ_p` need not extend to `Φ_{p+1}`.
+* **When it matters.** Each `Φ_p` is chosen up to a cocycle. Products are linear in `Φ`, so it is enough
+  to change it by one basis element at a time. Compared exactly with the maps solved over `A_C`:
+
+  | order `m` | range (stem, filtration) | classes | changes tried | no extension | wrong product |
+  |---|---|---|---|---|---|
+  | 0, 1 | 18, 9 | 35 | 219 | 0 | 0 |
+  | 0, 1 | 18, 9, solved 10 further | 35 | 448 | 0 | 0 |
+  | 0, 1 | 24, 12 | 55 | 513 | 0 | 0 |
+  | 2, 3 | 18, 9 | 15 | 276 | 8 | 1 |
+
+  At most 12 changes were tried for each `p` in the third row, 10 in the fourth, and 40 in the second.
+  The wrong product is `h_0^3` on the class in stem 17, filtration 4, weight 10. For the class in stem
+  15, filtration 4, weight 8, of order 3, the first choice of `Φ_1` does not extend and others do. So
+  the shortcut stops at `m = 1`. That it is right there is observed, not proved. For `m ≥ 2` the
+  coaction has to be part of the equation.
 
 ### The transfer
 

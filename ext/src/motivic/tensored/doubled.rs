@@ -18,7 +18,7 @@ use sseq::coordinates::Bidegree;
 
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
-    koszul_lift::{Acting, Classical, D1Source},
+    koszul_lift::{Acting, Classical, D1Source, gen_degree},
     motivic::lift::Factor,
     nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
@@ -33,9 +33,11 @@ pub type Elt = Vec<(Gen, Bits)>;
 pub(crate) type Sum = FxHashMap<Gen, Bits>;
 pub(crate) type DashMap<K, V> = dashmap::DashMap<K, V, FxBuildHasher>;
 
-/// The degree of a cell with $|K|$ even, halved.
-pub(crate) fn half_degree(g: &Gen) -> i32 {
-    g.1.0 + qdeg(&g.2) + (qmono_len(&g.2) / 2) as i32
+/// The halved degree of the operation that takes a cell to one of degree `t`, which must have the
+/// same parity.
+pub(crate) fn operation_degree(t: i32, g: &Gen) -> i32 {
+    debug_assert_eq!((t - gen_degree(g)) % 2, 0);
+    (t - gen_degree(g)) / 2
 }
 
 /// $\gamma_K \gamma_L$, if not zero.
@@ -48,6 +50,27 @@ pub(crate) fn times(k: &QMono, l: &QMono) -> Option<QMono> {
         *a += b;
     }
     Some(out)
+}
+
+/// The $J \leq K$ with $|J|$ at most `len`.
+fn below(k: &QMono, len: u32) -> Vec<QMono> {
+    let mut out = vec![QMono::default()];
+    for (i, &e) in k.iter().enumerate().filter(|x| *x.1 > 0) {
+        for n in 0..out.len() {
+            let j = out[n];
+            for e in 1..=(e as u32).min(len - qmono_len(&j)) {
+                let mut j = j;
+                j[i] = e as _;
+                out.push(j);
+            }
+        }
+    }
+    out
+}
+
+/// $K - J$.
+fn minus(k: &QMono, j: &QMono) -> QMono {
+    std::array::from_fn(|i| k[i] - j[i])
 }
 
 /// The monomials $\gamma_K$ with $|K|$ = `len` and halved degree `degree`.
@@ -110,7 +133,7 @@ fn add_to(sum: &mut Sum, g: Gen, c: Bits) {
 /// The nonzero coefficients of `sum`.
 pub(crate) fn collect(sum: Sum) -> Elt {
     let mut out: Elt = sum.into_iter().filter(|(_, v)| !vanishes(v)).collect();
-    out.sort_unstable_by_key(|(g, _)| (half_degree(g), *g));
+    out.sort_unstable_by_key(|(g, _)| (gen_degree(g), *g));
     out
 }
 
@@ -411,6 +434,41 @@ impl<'a, B: Backbone + Sync> Context<'a, B> {
         out.entry(g).or_insert_with(|| self.products.zero(d))[i / 64] ^= 1 << (i % 64);
     }
 
+    /// Adds $e \gamma_K$ to `out`, for $e$ of degree `t`: each term $P(R)(x' \otimes \gamma_L)$ of $e$
+    /// gives $P(R_1)(x' \otimes \gamma_L \cdot \chi(P(R_2)) \gamma_K)$ for $R = R_1 + R_2$.
+    fn times_gamma(&self, out: &mut Sum, t: i32, e: &Elt, k: QMono) {
+        let start = std::time::Instant::now();
+        // R_2 by its degree, for all the degrees that occur.
+        let top = (e.iter().map(|(g2, _)| operation_degree(t, g2))).max();
+        let acting: Vec<Acting> = (0..=top.unwrap_or(-1))
+            .map(|d2| self.source.acting(k, d2))
+            .collect();
+        for (g2, w) in e.iter() {
+            let d = operation_degree(t, g2);
+            for (d2, acting) in (0..=d).zip(&acting) {
+                for (i, _, ks) in acting.iter() {
+                    let contraction = self.products.contraction(d2, *i, d);
+                    let mut part = self.products.zero(d - d2);
+                    for j in ones(w).map(|j| contraction[j]).filter(|&j| j != u32::MAX) {
+                        part[j as usize / 64] ^= 1 << (j % 64);
+                    }
+                    if vanishes(&part) {
+                        continue;
+                    }
+                    for l in ks.iter().filter_map(|k2| times(&g2.2, k2)) {
+                        match out.entry((g2.0, g2.1, l)) {
+                            Entry::Occupied(mut e) => xor(e.get_mut(), &part),
+                            Entry::Vacant(e) => {
+                                e.insert(part.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.count(2, start, 1);
+    }
+
     /// The classical differential of $x$.
     pub(crate) fn differential(&self, x: Classical) -> Elt {
         let mut out = Sum::default();
@@ -494,9 +552,9 @@ impl<'a, B: Backbone + Sync> Context<'a, B> {
 /// The values of a lift found so far.
 #[derive(Default)]
 pub struct Values {
-    /// $X_p(x \otimes 1)$, by $p$ and $x$.
-    pub(crate) base: DashMap<(u32, Classical), Arc<Elt>>,
-    /// $X_p$ on the cells with $K \neq 0$.
+    /// $X_p$ on the cells that determine it.
+    pub(crate) base: DashMap<(u32, Gen), Arc<Elt>>,
+    /// $X_p$ on others.
     pub(crate) cells: DashMap<(u32, Gen), Arc<Elt>>,
 }
 
@@ -525,7 +583,7 @@ pub trait DoubledLift<B: Backbone + Sync>: Sync {
     /// The values found so far.
     fn values(&self) -> &Values;
 
-    /// How much this lowers filtration at $p = 0$, and the halved degree.
+    /// How much this lowers the filtration of $P$ at $p = 0$, and the degree.
     fn shift(&self) -> (i32, i32);
 
     /// The pairs $(L, R)$, in the order they are applied. One is `This` followed by the
@@ -538,9 +596,18 @@ pub trait DoubledLift<B: Backbone + Sync>: Sync {
         Factor<'_, dyn DoubledLift<B> + '_>,
     )>;
 
-    /// $X_p(x \otimes 1)$, if it is not to be solved for. Asked only where the target has
-    /// filtration at least zero, and must answer where it is zero.
-    fn given(&self, p: u32, x: Classical) -> Option<Arc<Elt>>;
+    /// The order of $X$ as a differential operator on $\Gamma$: it is determined by the values on the
+    /// $x \otimes \gamma_L$ with $|L|$ at most this, and is linear over $\Gamma$ if this is zero.
+    ///
+    /// The differential is linear over $\Gamma$, so that the equation holds everywhere if it does on
+    /// those cells.
+    fn order(&self) -> u32 {
+        0
+    }
+
+    /// $X_p$ on a cell with $|L|$ at most [`Self::order`], if it is not to be solved for. Asked only
+    /// where the target has filtration at least zero, and must answer where it is zero.
+    fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>>;
 }
 
 impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
@@ -555,75 +622,58 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         }
     }
 
-    /// The filtration $X_p$ takes that of $x$ to.
-    fn target_filtration(&self, p: u32, x: Classical) -> i32 {
-        x.0 - 2 * p as i32 - self.shift().0
+    /// The filtration of $P$ that $X_p$ takes that of a cell to.
+    fn target_filtration(&self, p: u32, g: Gen) -> i32 {
+        g.0 - 2 * p as i32 - self.shift().0
     }
 
     /// $X_p(x \otimes 1)$.
     pub fn value(&self, p: u32, x: Classical) -> Arc<Elt> {
-        let a = self.target_filtration(p, x);
-        if a < 0 {
-            return Arc::default();
-        }
-        if let Some(v) = self.values().base.get(&(p, x)) {
+        self.on_cell(p, (x.0, x.1, QMono::default()))
+    }
+
+    /// $X_p$ on a cell with $|L|$ at most [`Self::order`].
+    fn on_generator(&self, p: u32, g: Gen) -> Arc<Elt> {
+        if let Some(v) = self.values().base.get(&(p, g)) {
             return Arc::clone(&v);
         }
-        let made = self.given(p, x).unwrap_or_else(|| {
-            assert!(a > 0, "X_{p} on {x:?} must be given");
-            Arc::new(self.solve(p, x))
+        let made = self.given(p, g).unwrap_or_else(|| {
+            assert!(
+                self.target_filtration(p, g) > 0,
+                "X_{p} on {g:?} must be given"
+            );
+            Arc::new(self.solve(p, g))
         });
-        self.values().base.insert((p, x), Arc::clone(&made));
+        self.values().base.insert((p, g), Arc::clone(&made));
         made
     }
 
-    /// $X_p$ on any cell: each term $P(R)(x' \otimes \gamma_L)$ of $X_p(x \otimes 1)$
-    /// gives $P(R_1)(x' \otimes \gamma_L \cdot \chi(P(R_2)) \gamma_K)$ for $R = R_1 + R_2$.
+    /// $X_p$ on any cell.
+    ///
+    /// For $X$ linear over $\Gamma$ this is $X_p(x \otimes 1) \cdot \gamma_K$. For one of order $m$ it
+    /// is $\sum_J X_p^J(x) \cdot \gamma_{K - J}$ over $|J| \leq m$, with
+    /// $X_p^J(x) = \sum_{J'} X_p(x \otimes \gamma_{J'}) \cdot \gamma_{J - J'}$.
     pub fn on_cell(&self, p: u32, g: Gen) -> Arc<Elt> {
-        let x = (g.0, g.1);
-        if qmono_len(&g.2) == 0 {
-            return self.value(p, x);
-        }
-        if self.target_filtration(p, x) < 0 {
+        if self.target_filtration(p, g) < 0 {
             return Arc::default();
+        }
+        if qmono_len(&g.2) <= self.order() {
+            return self.on_generator(p, g);
         }
         if let Some(v) = self.values().cells.get(&(p, g)) {
             return Arc::clone(&v);
         }
-        let base = self.value(p, x);
-        let context = self.context();
-        let t = x.1.0 - self.shift().1;
-        let start = std::time::Instant::now();
         let mut out = Sum::default();
-        // R_2 by its degree, for all the degrees that occur.
-        let top = (base.iter().map(|(g2, _)| t - half_degree(g2))).max();
-        let acting: Vec<Acting> = (0..=top.unwrap_or(-1))
-            .map(|d2| context.source.acting(g.2, d2))
-            .collect();
-        for (g2, w) in base.iter() {
-            let d = t - half_degree(g2);
-            for (d2, acting) in (0..=d).zip(&acting) {
-                for (i, _, ks) in acting.iter() {
-                    let contraction = context.products.contraction(d2, *i, d);
-                    let mut part = context.products.zero(d - d2);
-                    for j in ones(w).map(|j| contraction[j]).filter(|&j| j != u32::MAX) {
-                        part[j as usize / 64] ^= 1 << (j % 64);
-                    }
-                    if vanishes(&part) {
-                        continue;
-                    }
-                    for k in ks.iter().filter_map(|k2| times(&g2.2, k2)) {
-                        match out.entry((g2.0, g2.1, k)) {
-                            Entry::Occupied(mut e) => xor(e.get_mut(), &part),
-                            Entry::Vacant(e) => {
-                                e.insert(part.clone());
-                            }
-                        }
-                    }
+        for j in below(&g.2, self.order()) {
+            for j2 in below(&j, self.order()) {
+                // gamma_{J - J'} gamma_{K - J}
+                if let Some(k) = times(&minus(&j, &j2), &minus(&g.2, &j)) {
+                    let base = self.on_generator(p, (g.0, g.1, j2));
+                    let t = gen_degree(&(g.0, g.1, j2)) - self.shift().1;
+                    self.context().times_gamma(&mut out, t, &base, k);
                 }
             }
         }
-        context.count(2, start, 1);
         let out = Arc::new(collect(out));
         self.values().cells.insert((p, g), Arc::clone(&out));
         out
@@ -634,10 +684,10 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         let context = self.context();
         let right = self.on_cell(p, g);
         let start = std::time::Instant::now();
-        let t = half_degree(&g) - self.shift().1;
+        let t = gen_degree(&g) - self.shift().1;
         let mut pairs = 0;
-        for right in right.chunk_by(|a, b| half_degree(&a.0) == half_degree(&b.0)) {
-            let dw = t - half_degree(&right[0].0);
+        for right in right.chunk_by(|a, b| gen_degree(&a.0) == gen_degree(&b.0)) {
+            let dw = operation_degree(t, &right[0].0);
             pairs += context.products.multiply(out, (dc, c), (dw, right));
         }
         context.count(1, start, pairs);
@@ -651,18 +701,18 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
     }
 
     /// The part at $\tau^p$ of the equation on `x`, without the differential of $X_p(x)$.
-    fn composites(&self, p: u32, x: Classical) -> Sum {
+    fn composites(&self, p: u32, x: Gen) -> Sum {
         let mut jobs: Vec<(&dyn DoubledLift<B>, u32, i32, Arc<Elt>)> = Vec::new();
         for (l, r) in &self.composite() {
             let known = if matches!(l, Factor::This) { p } else { p + 1 };
             let (l, r) = (self.factor(l), self.factor(r));
-            let t = x.1.0 - l.shift().1;
-            jobs.extend((0..known).map(|i| (r, p - i, t, l.value(i, x))));
+            let t = gen_degree(&x) - l.shift().1;
+            jobs.extend((0..known).map(|i| (r, p - i, t, l.on_cell(i, x))));
         }
         let jobs: Vec<_> = (jobs.iter())
             .flat_map(|(r, j, t, e)| {
                 e.iter()
-                    .map(move |(g, c)| (*r, *j, t - half_degree(g), *g, c))
+                    .map(move |(g, c)| (*r, *j, operation_degree(*t, g), *g, c))
             })
             .collect();
         jobs.into_maybe_par_iter()
@@ -676,9 +726,9 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
             })
     }
 
-    /// $X_p(x \otimes 1)$ as a preimage of [`Self::composites`].
-    fn solve(&self, p: u32, x: Classical) -> Elt {
-        let t = x.1.0 - self.shift().1;
+    /// $X_p(x)$ as a preimage of [`Self::composites`].
+    fn solve(&self, p: u32, x: Gen) -> Elt {
+        let t = gen_degree(&x) - self.shift().1;
         let mut rest = self.composites(p, x);
         let a = self.target_filtration(p, x);
         let mut out = Sum::default();
@@ -689,7 +739,7 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
             let Some(k) = rest.keys().map(|g| (qdeg(&g.2), g.2)).min().map(|k| k.1) else {
                 break;
             };
-            let d = t - half_degree(&(0, (0, 0), k));
+            let d = operation_degree(t, &(0, (0, 0), k));
             self.divide(&mut rest, &mut out, (a, d, k), t);
             assert!(
                 !rest.iter().any(|(g, v)| g.2 == k && !vanishes(v)),
@@ -781,7 +831,7 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
             context.count(4, start, 1);
             for (y, c) in c {
                 let g = (a, y, k);
-                differential.multiply(rest, t - half_degree(&g), &c, 0, g);
+                differential.multiply(rest, operation_degree(t, &g), &c, 0, g);
                 add_to(out, g, c);
             }
         }
@@ -799,7 +849,9 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
                 *q = p.min((x.0 - s) as u32 / 2).max(*q);
             }
         };
-        let missing = |i: u32, x: Classical| !self.values().base.contains_key(&(i, x));
+        let missing = |i: u32, x: Classical| {
+            !(self.values().base).contains_key(&(i, (x.0, x.1, QMono::default())))
+        };
         let mut levels: BTreeMap<i32, FxHashMap<Classical, u32>> = BTreeMap::new();
         for (x, p) in want {
             ask(&mut levels, x, p);

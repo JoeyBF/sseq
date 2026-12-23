@@ -445,38 +445,34 @@ impl<B: Backbone + Sync> MotivicResolution for Tensored<'_, B> {
         self.thetas.is_some().then_some(self)
     }
 
-    /// For a class on cells $x \otimes 1$. A cocycle on $x \otimes \gamma_K$ with $K \neq 0$, like
-    /// that of $h_0$, gives a map that takes factors off $\Gamma$, which is not determined by its
-    /// values on the $x \otimes 1$.
+    /// For a class on cells $x \otimes \gamma_K$ with $|K| \leq 1$; see [`CellMap::prepare`].
     fn quick_map(&self, class: &Class) -> Option<Box<dyn Shortcut + '_>> {
         let thetas = self.thetas.as_ref()?;
         let cells: Vec<Gen> = class.cocycle.iter().map(|&g| self.cell(g)).collect();
-        if cells.is_empty() || cells.iter().any(|g| qmono_len(&g.2) > 0) {
+        if cells.iter().any(|g| qmono_len(&g.2) > 1) {
             return None;
         }
-        let map = CellMap::new(
-            thetas,
-            cells.iter().map(|g| (g.0, g.1)).collect(),
-            (self.max.s() - class.b.s()).max(0) as u32 / 2,
-        );
-        map.prepare(self.max.t()).ok()?;
+        let weight = cells.iter().map(gen_weight).min()?;
+        let map = CellMap::new(thetas, cells, self.max.s());
+        if let Err(p) = map.prepare(self.max.t()) {
+            panic!("no map for {class:?} at tau^{p}");
+        }
         Some(Box::new(QuickMap {
             resolution: self,
             map,
-            tau: (gen_weight(&cells[0]) - class.weight) as u32,
+            tau: (weight - class.weight) as u32,
         }))
     }
 }
 
 impl<B: Backbone + Sync> Tensored<'_, B> {
-    /// The constant terms $\tau^p g'$ on `g` of a series lowering filtration by `s` and the halved
-    /// degree by `t` at $p = 0$.
+    /// The constant terms $\tau^p g'$ on `g` of a series over the classical algebra.
     fn constants_of(&self, lift: &dyn DoubledLift<B>, g: BidegreeGenerator) -> Constants {
         let ((s, t), cell) = (lift.shift(), self.cell(g));
         let mut out = Vec::new();
         for p in 0..=(cell.0 - s).max(0) as u32 / 2 {
             for (cell2, _) in lift.on_cell(p, cell).iter() {
-                if gen_degree(cell2) == gen_degree(&cell) - 2 * t {
+                if gen_degree(cell2) == gen_degree(&cell) - t {
                     out.push((self.generators[cell2], p));
                 }
             }
