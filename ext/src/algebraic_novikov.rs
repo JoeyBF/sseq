@@ -158,7 +158,7 @@ impl ChiTable {
     }
 
     /// $\chi(\xi^R)$.
-    fn conjugate(&self, r: &[u32]) -> Vec<PackedXi> {
+    pub(crate) fn conjugate(&self, r: &[u32]) -> Vec<PackedXi> {
         let mut poly: Vec<PackedXi> = vec![0];
         for (chi_xi, &e) in self.chi_xi[1..].iter().zip(r) {
             for bit in (0..32).filter(|bit| e >> bit & 1 == 1) {

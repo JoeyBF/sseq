@@ -1749,6 +1749,8 @@ pub struct D1Source<'r, B> {
     /// The up-action by $(S, |K|, \deg)$, built a block at a time and shared by the threads.
     blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<UpBlock>>,
     chi: ChiTable,
+    /// $\chi(\xi^S)$ for the $S$ that [`Self::acting`] met.
+    conjugates: dashmap::DashMap<PackedXi, Arc<[PackedXi]>>,
     /// [`Self::act`] by $(R, K)$, cleared past [`ACT_LIMIT`] entries.
     acted: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>, rustc_hash::FxBuildHasher>,
     /// Entries put in `acted` since it was last cleared, and how many times it was cleared.
@@ -1779,6 +1781,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             memo: ActMemo::default(),
             blocks: Default::default(),
             chi: ChiTable::new(max_t / 2),
+            conjugates: Default::default(),
             acted: Default::default(),
             acted_count: Default::default(),
         }
@@ -1896,6 +1899,41 @@ impl<'r, B: Backbone> D1Source<'r, B> {
         }
         self.acted.insert((r, k), Arc::clone(&v));
         v
+    }
+
+    /// [`Self::act`] on `k` of all the `rs`, the $R$ of one degree in order, as the position of
+    /// each acting nontrivially and what it gives.
+    pub fn acting(&self, rs: &[PackedXi], k: QMono) -> Vec<(usize, Arc<[QMono]>)> {
+        let mut all: FxHashMap<PackedXi, Vec<QMono>> = FxHashMap::default();
+        for &s in rs {
+            let ks = self.up(s, k);
+            if ks.is_empty() {
+                continue;
+            }
+            let conjugates = match self.conjugates.get(&s) {
+                Some(v) => Arc::clone(&v),
+                None => {
+                    let v: Arc<[PackedXi]> = self.chi.conjugate(&unpack(s)).into();
+                    self.conjugates.insert(s, Arc::clone(&v));
+                    v
+                }
+            };
+            for &r in conjugates.iter() {
+                all.entry(r).or_default().extend(&ks);
+            }
+        }
+        (rs.iter().enumerate())
+            .filter_map(|(i, r)| {
+                let mut ks = all.remove(r)?;
+                ks.sort_unstable();
+                let ks: Arc<[QMono]> = ks
+                    .chunk_by(|a, b| a == b)
+                    .filter(|run| run.len() % 2 == 1)
+                    .map(|run| run[0])
+                    .collect();
+                (!ks.is_empty()).then_some((i, ks))
+            })
+            .collect()
     }
 
     /// The terms of $D_1$ on `g`, passed to `out`; only those with $R_1 = 0$, which give

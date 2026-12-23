@@ -505,10 +505,9 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         if let Some(v) = self.acting.get(&(k, d)) {
             return Arc::clone(&v);
         }
-        let v: Acting = (self.products.exponents[d as usize].iter().enumerate())
-            .map(|(i, &r)| (i, self.source.act(r, k)))
-            .filter(|(_, ks)| !ks.is_empty())
-            .collect();
+        let v: Acting = (self.source)
+            .acting(&self.products.exponents[d as usize], k)
+            .into();
         self.acting.insert((k, d), Arc::clone(&v));
         v
     }
@@ -967,15 +966,18 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         }
         m.segment(1, 1).add_identity();
         m.row_reduce();
-        let mut span = Subspace::new(TWO, n);
-        for row in self.coboundary(p, a - 1, low).iter() {
-            span.add_vector(row);
+        let kernel = m.compute_kernel();
+        let image = self.coboundary(p, a - 1, low);
+        // The rank of the image, and of the image with the restricted kernel.
+        let mut both = Matrix::new(TWO, image.rows() + kernel.dimension(), n);
+        for (i, row) in image.iter().enumerate() {
+            both.row_mut(i).add(row, 1);
         }
-        let boundaries = span.dimension();
-        for z in m.compute_kernel().iter() {
-            span.add_vector(z.restrict(0, n));
+        let boundaries = both.row_reduce();
+        for (i, z) in kernel.iter().enumerate() {
+            both.row_mut(boundaries + i).add(z.restrict(0, n), 1);
         }
-        span.dimension() - boundaries
+        both.row_reduce() - boundaries
     }
 
     /// Thread-seconds and work so far by step, and the terms of the $\theta_p$ in memory.
