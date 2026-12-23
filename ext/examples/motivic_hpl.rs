@@ -12,7 +12,7 @@ use ext::{
     },
     koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
-    motivic_theta::Thetas,
+    motivic_theta::{Start, Thetas},
     save::ZarrSaveStore,
     tau_lift::Gen,
 };
@@ -434,7 +434,7 @@ impl Hpl<'_> {
                 *most = f.max(*most);
             }
         }
-        thetas.fill(want.into_iter().collect());
+        thetas.lift().fill(want.into_iter().collect());
     }
 
     /// [`Self::push`], lifting by [`Self::base`] what [`Self::fill_bases`] has not.
@@ -694,16 +694,18 @@ fn main() -> anyhow::Result<()> {
     let theta_orders = Orders::new(&lift, &d1, 0).with_transport(&act);
     let thetas = std::env::var("HPL_THETA").ok().map(|p| {
         let p = p.parse().expect("HPL_THETA is a power of tau");
-        let mut thetas = Thetas::new(&theta_orders, &source, &sbb, p, top_t / 2);
         // HPL_THETA_CHOOSE=[p:i,...]: starting values solved for, with these classes added.
-        if let Ok(flips) = std::env::var("HPL_THETA_CHOOSE") {
-            let flips: Vec<(u32, usize)> = flips
-                .split(',')
-                .filter_map(|f| f.split_once(':'))
-                .map(|(p, i)| (p.parse().unwrap(), i.parse().unwrap()))
-                .collect();
-            thetas = thetas.choosing(box_n, flips);
-        }
+        let start = match std::env::var("HPL_THETA_CHOOSE") {
+            Ok(flips) => Start::Solved {
+                max_n: box_n,
+                flips: (flips.split(','))
+                    .filter_map(|f| f.split_once(':'))
+                    .map(|(p, i)| (p.parse().unwrap(), i.parse().unwrap()))
+                    .collect(),
+            },
+            Err(_) => Start::Recursion(&theta_orders),
+        };
+        let thetas = Thetas::new(&source, &sbb, p, top_t / 2, start);
         thetas.prepare(first);
         thetas
     });

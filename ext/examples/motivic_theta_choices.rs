@@ -1,10 +1,9 @@
 //! The choices of starting values the equation for the $\\theta_p$ leaves.
 
 use ext::{
-    koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders},
+    koszul_lift::D1Source,
     motivic_sphere::SavedBackbone,
-    motivic_theta::Thetas,
-    tau_lift::Gen,
+    motivic_theta::{Start, Thetas},
 };
 
 /// Usage: `motivic_theta_choices <save copy> <max stem> <max p>`. Prints [`Thetas::choices`] for
@@ -18,16 +17,12 @@ fn main() -> anyhow::Result<()> {
     let max_h = max_n + 2;
     let top_t = box_n + max_h + 1;
     let sbb = SavedBackbone::read(&dir, max_h + 1, |a| top_t.min((box_n + a) / 2 + 2))?;
-    let lift = KoszulLift::new_box(&sbb, max_h, top_t, box_n, Build::Bare);
     let source = D1Source::new(&sbb, max_h, top_t);
-    let d1 = |g: Gen| -> D1Terms {
-        let mut v = Vec::new();
-        source.terms(g, false, &mut |r, g2| v.push((r, g2)));
-        v.into()
+    let start = Start::Solved {
+        max_n: box_n,
+        flips: vec![],
     };
-    let act = |r, k| source.act(r, k);
-    let orders = Orders::new(&lift, &d1, 0).with_transport(&act);
-    let thetas = Thetas::new(&orders, &source, &sbb, max_p, top_t / 2);
+    let thetas = Thetas::new(&source, &sbb, max_p, top_t / 2, start);
     for p in 1..=max_p {
         let max_t = (max_n + 2 * p as i32 + 1) / 2;
         let left: Vec<(i32, usize)> = (10..=max_t)

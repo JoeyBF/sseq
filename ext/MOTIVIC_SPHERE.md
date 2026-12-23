@@ -68,6 +68,13 @@ them `θ_p`. In `A_C/(Q_0, Q_1, …)`, the doubled classical algebra with τ adj
 time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with starting values from
 `Orders`; adding `HPL_THETA_CHOOSE=` solves for those too, so that nothing comes from `Orders`.
 
+The solver is shared with other lifts (`motivic_lift.rs`). A `MotivicLift` is a series `Σ τ^p X_p`
+satisfying `Σ L R = 0` over the pairs its `composite` lists: `(Θ, Θ)` for a differential, `(Φ, Θ')`
+and `(Θ, Φ)` for a chain map, and also `(Φ, Ψ)` for a homotopy. `Thetas` is the only one outside the
+tests, and adds the starting values. A chain map needs its own: with zero for all of them,
+multiplication by `h_1` lifts below stem 52, but `h_2` and `h_3` are obstructed at `τ^1`, on
+generators in stems 22 and 50.
+
 * **The equation on `P_{2p+1}`.** Modulo boundaries `Γ ⊗ P_0` is `Γ`, where `θ_j(P(R)(γ_L ⊗ x'))` is
   `P(R)(γ_L θ_j(x'))`, so it is solved without lifting `θ_{p-i}` to any cell.
 * **Starting values.** On `P_{2p+1}` the equation leaves a class in `H^{2p+1}(P; Γ_{2p})` free.
@@ -80,7 +87,7 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
 * **Check.** The generators equal those of the recursion at stems 120, 140, 160, 200 and 220, and
   the pages through stems 240 and 260 agree with the one before on the stems they share.
 * **Preimages.** Each classical preimage is found one signature of Nassau's algorithm at a time
-  (`Thetas::divide`). On signature `S` in degree `d` the differential is, modulo later signatures,
+  (`divide`). On signature `S` in degree `d` the differential is, modulo later signatures,
   the signature-zero block of degree `d − |S|`, so only those are inverted: 0.02 GB of inverses at
   stem 220, against 3.6 GB for dense ones, and 9 s of reductions against 1,255 s. The generators do
   not depend on which preimages are taken; `delta.csv` does.
@@ -89,7 +96,7 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
   the terms: 0.3 GB at stem 220, against 4.1 GB for bit rows. Past `MAX_TABLE` the rest are computed
   as they are needed.
 * **Order.** All the chains take each step together, and the values a step reads are computed before
-  it, by power of `τ` and then by filtration (`Thetas::fill`). Threads that meet the same missing
+  it, by power of `τ` and then by filtration (`fill`). Threads that meet the same missing
   value otherwise each compute it: with 10 threads at stem 220 that added about 30% to the products.
 * **`δ_1`.** With `HPL_CHAIN_SIDE=1` and no `HPL_D3`, step 1 of the transfer comes from `θ_1`. It
   gives the same differential, entry for entry, as `motivic_d3_ctau` at stems 120 and 160.
