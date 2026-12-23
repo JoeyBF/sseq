@@ -1804,7 +1804,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
     }
 
     /// The monomials $K'$ that the down-action of $P(S)$ takes to `k`.
-    fn up(&self, s: PackedXi, k: QMono) -> Vec<QMono> {
+    pub fn up(&self, s: PackedXi, k: QMono) -> Vec<QMono> {
         if s == 0 {
             return vec![k];
         }

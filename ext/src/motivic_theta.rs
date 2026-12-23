@@ -13,7 +13,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
-    koszul_lift::{ActFn, Classical, Orders, Prepared, splits},
+    koszul_lift::{Classical, D1Source, Orders, Prepared, splits},
     tau_lift::{Backbone, Gen, qdeg},
 };
 
@@ -25,6 +25,18 @@ type DashMap<K, V> = dashmap::DashMap<K, V, FxBuildHasher>;
 /// The degree of a cell with $|K|$ even, halved.
 fn half_degree(g: &Gen) -> i32 {
     g.1.0 + qdeg(&g.2) + (qmono_len(&g.2) / 2) as i32
+}
+
+/// $\gamma_K \gamma_L$, if not zero.
+fn times(k: &QMono, l: &QMono) -> Option<QMono> {
+    let mut out = *k;
+    for (a, &b) in out.iter_mut().zip(l) {
+        if *a & b != 0 {
+            return None;
+        }
+        *a += b;
+    }
+    Some(out)
 }
 
 /// The monomials $\gamma_K$ with $|K|$ = `len` and halved degree `degree`.
@@ -61,6 +73,14 @@ struct Sigma {
     inverse: QuasiInverse,
 }
 
+/// The starting values solved for.
+struct Chosen {
+    /// The stem they are solved through, and the classes added, as `(p, index)`.
+    max_n: i32,
+    flips: Vec<(u32, usize)>,
+    values: Vec<OnceLock<FxHashMap<Classical, Arc<Elt>>>>,
+}
+
 /// The parts $\theta_p \colon P_a \to \Gamma_{2p} \otimes P_{a-2p-1}$ of the lifted differential.
 ///
 /// In $A_\mathbb{C} / (Q_0, Q_1, \ldots)$, the classical algebra doubled with $\tau$ adjoined,
@@ -73,17 +93,20 @@ struct Sigma {
 /// whenever $a > 2p + 1$, so `seeded` must be at least $2p + 1$ for the largest $p$ asked for.
 pub struct Thetas<'a, B> {
     orders: &'a Orders<'a>,
-    act: &'a ActFn<'a>,
+    source: &'a D1Source<'a, B>,
     bb: &'a B,
     algebra: MilnorAlgebra,
     max_p: u32,
     theta: DashMap<(u32, Classical), Arc<Elt>>,
+    /// [`Self::by_exponents`] by $(p, x)$.
+    #[allow(clippy::type_complexity)]
+    grouped: DashMap<(u32, Classical), Arc<[(PackedXi, Vec<Gen>)]>>,
     /// $\theta_p$ on the cells with $K \neq 0$.
     cells: DashMap<(u32, Gen), Arc<Elt>>,
-    sigma: DashMap<(i32, i32), Arc<OnceLock<Sigma>>>,
-    actions: DashMap<(PackedXi, QMono), Arc<[QMono]>>,
-    /// After [`Self::choose`], $\theta_p$ on $P_{2p+1}$ by $p$, in place of [`Orders`].
-    chosen: Option<Vec<FxHashMap<Classical, Arc<Elt>>>>,
+    sigma: DashMap<(i32, i32), Arc<Sigma>>,
+    /// After [`Self::choosing`], $\theta_p$ on $P_{2p+1}$ by $p$, in place of [`Orders`], filled
+    /// by [`Self::prepare`].
+    chosen: Option<Chosen>,
     /// Nanoseconds and work in: seeds (terms), products (pairs), transport (cells), reducing
     /// (columns), solving (components).
     stats: [[std::sync::atomic::AtomicU64; 2]; 5],
@@ -93,7 +116,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
     /// The $\theta_p$ for $p$ at most `max_p` on generators of halved degree at most `max_t`.
     pub fn new(
         orders: &'a Orders<'a>,
-        act: &'a ActFn<'a>,
+        source: &'a D1Source<'a, B>,
         bb: &'a B,
         max_p: u32,
         max_t: i32,
@@ -102,14 +125,14 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         algebra.compute_basis(max_t);
         Self {
             orders,
-            act,
+            source,
             bb,
             algebra,
             max_p,
             theta: Default::default(),
+            grouped: Default::default(),
             cells: Default::default(),
             sigma: Default::default(),
-            actions: Default::default(),
             chosen: None,
             stats: Default::default(),
         }
@@ -181,7 +204,12 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             if x.0 > 2 * p as i32 + 1 {
                 self.solve(p, x)
             } else {
-                return chosen[p as usize].get(&x).cloned().unwrap_or_default();
+                let values = chosen.values[p as usize].get();
+                return values
+                    .expect("prepare comes first")
+                    .get(&x)
+                    .cloned()
+                    .unwrap_or_default();
             }
         } else if x.0 <= 2 * self.max_p as i32 + 1 {
             let start = std::time::Instant::now();
@@ -212,23 +240,25 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         if let Some(v) = self.cells.get(&(p, g)) {
             return Arc::clone(&v);
         }
-        let base = self.theta(p, x);
+        let base = self.by_exponents(p, x);
         let start = std::time::Instant::now();
         let mut out = Elt::default();
-        for (g2, v) in base.iter() {
-            for (i, _) in v.iter_nonzero() {
-                let r = self.exponents(x.1.0 - half_degree(g2), i);
-                for r1 in splits(r) {
-                    for k2 in (self.act)(r - r1, g.2).iter() {
-                        let mut k = g2.2;
-                        let mut odd = true;
-                        for j in 0..k.len() {
-                            odd &= k[j] & k2[j] == 0;
-                            k[j] += k2[j];
-                        }
-                        if odd {
-                            self.add(&mut out, (g2.0, g2.1, k), r1);
-                        }
+        // The splits of different R share their parts: each is looked up once.
+        let mut acted: FxHashMap<PackedXi, Arc<[QMono]>> = FxHashMap::default();
+        let mut labels: FxHashMap<PackedXi, (i32, usize)> = FxHashMap::default();
+        for (r, cells) in base.iter() {
+            for r2 in splits(*r) {
+                let ks = acted.entry(r2).or_insert_with(|| self.source.act(r2, g.2));
+                if ks.is_empty() {
+                    continue;
+                }
+                let r1 = r - r2;
+                let (d, i) = *labels.entry(r1).or_insert_with(|| self.label(r1));
+                for g2 in cells {
+                    for k in ks.iter().filter_map(|k2| times(&g2.2, k2)) {
+                        out.entry((g2.0, g2.1, k))
+                            .or_insert_with(|| FpVector::new(TWO, self.algebra.dimension(d)))
+                            .add_basis_element(i, 1);
                     }
                 }
             }
@@ -238,6 +268,23 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let out = Arc::new(out);
         self.cells.insert((p, g), Arc::clone(&out));
         out
+    }
+
+    /// The terms $P(R) g$ of $\theta_p(x \otimes 1)$, by $R$.
+    fn by_exponents(&self, p: u32, x: Classical) -> Arc<[(PackedXi, Vec<Gen>)]> {
+        if let Some(v) = self.grouped.get(&(p, x)) {
+            return Arc::clone(&v);
+        }
+        let mut by_r: FxHashMap<PackedXi, Vec<Gen>> = FxHashMap::default();
+        for (g, v) in self.theta(p, x).iter() {
+            for (i, _) in v.iter_nonzero() {
+                let r = self.exponents(x.1.0 - half_degree(g), i);
+                by_r.entry(r).or_default().push(*g);
+            }
+        }
+        let v: Arc<[_]> = by_r.into_iter().collect();
+        self.grouped.insert((p, x), Arc::clone(&v));
+        v
     }
 
     /// Adds $c \cdot \theta_p(g)$ to `out`, for $c$ of halved degree `dc`.
@@ -265,18 +312,10 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         self.count(1, start, pairs);
     }
 
-    /// $\sum_i \theta_i \theta_{p-i}(x)$ over `from` $\leq i < p$.
-    fn composites(&self, p: u32, x: Classical, from: u32) -> Elt {
+    /// $\sum_{i < p} \theta_i \theta_{p-i}(x)$.
+    fn composites(&self, p: u32, x: Classical) -> Elt {
         let t = x.1.0;
-        let left: Vec<Arc<Elt>> = (0..p)
-            .map(|i| {
-                if i < from {
-                    Arc::default()
-                } else {
-                    self.theta(i, x)
-                }
-            })
-            .collect();
+        let left: Vec<Arc<Elt>> = (0..p).map(|i| self.theta(i, x)).collect();
         let jobs: Vec<(u32, Gen, &FpVector)> = left
             .iter()
             .enumerate()
@@ -305,7 +344,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
     /// $\theta_p(x \otimes 1)$ as a preimage of $\sum_{i < p} \theta_i \theta_{p-i}(x)$.
     fn solve(&self, p: u32, x: Classical) -> Elt {
         let t = x.1.0;
-        let mut rest = self.composites(p, x, 0);
+        let mut rest = self.composites(p, x);
         let a = x.0 - 2 * p as i32 - 1;
         let mut out = Elt::default();
         // d(c (x' (x) gamma_L)) is dc (x) gamma_L and terms on monomials of higher degree, so the
@@ -342,8 +381,12 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         d: i32,
         v: &[((i32, u32), FpVector)],
     ) -> Vec<((i32, u32), FpVector)> {
-        let cell = Arc::clone(&self.sigma.entry((a, d)).or_default());
-        let s = cell.get_or_init(|| self.reduce(a, d));
+        let found = self.sigma.get(&(a, d)).map(|s| Arc::clone(&s));
+        // No lock is held while reducing, so two threads may both do it.
+        let s = found.unwrap_or_else(|| {
+            let s = Arc::new(self.reduce(a, d));
+            Arc::clone(&self.sigma.entry((a, d)).or_insert(s))
+        });
         let start = std::time::Instant::now();
         let mut w = FpVector::new(TWO, s.target_dim);
         for (g, c) in v {
@@ -409,32 +452,6 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         }
     }
 
-    /// $P(R) \gamma_K$, from $\sum P(R_1) \chi(P(R_2)) = 0$ over the splits of $R \neq 0$.
-    fn untwisted(&self, r: PackedXi, k: QMono) -> Arc<[QMono]> {
-        if r == 0 {
-            return Arc::new([k]);
-        }
-        if let Some(v) = self.actions.get(&(r, k)) {
-            return Arc::clone(&v);
-        }
-        let mut all = Vec::new();
-        for r1 in splits(r) {
-            if r1 != r {
-                for &k2 in (self.act)(r - r1, k).iter() {
-                    all.extend_from_slice(&self.untwisted(r1, k2));
-                }
-            }
-        }
-        all.sort_unstable();
-        let v: Arc<[QMono]> = all
-            .chunk_by(|a, b| a == b)
-            .filter(|run| run.len() % 2 == 1)
-            .map(|run| run[0])
-            .collect();
-        self.actions.insert((r, k), Arc::clone(&v));
-        v
-    }
-
     /// The basis $(x, \gamma_L)$, $|L| = 2p$, of $\mathrm{Hom}_P(P_a, \Gamma_{2p})$ on generators
     /// of degree at most `max_t`.
     fn cochains(&self, p: u32, a: i32, max_t: i32) -> Vec<(Classical, QMono)> {
@@ -462,7 +479,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             for z in 0..self.bb.num_gens(a + 1, t) as u32 {
                 for (r, x) in self.bb.terms(a + 1, t, z) {
                     for k in monomials(2 * p, x.0 - p as i32) {
-                        for &k2 in self.untwisted(r, k).iter() {
+                        for k2 in self.source.up(r, k) {
                             let (i, j) = (source[&((a, x), k)], target[&((a + 1, (t, z)), k2)]);
                             m.row_mut(i).add_basis_element(j, 1);
                         }
@@ -473,30 +490,38 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         m
     }
 
-    /// Solves the equation for the $\theta_p$ on $P_{2p+1}$ too, $\gamma_{2p}$-valued since
-    /// $\Gamma \otimes P_0$ is that modulo boundaries, on generators of stem at most `max_n`.
-    /// It is solvable for $\theta_p$ only if the choices made for lower $p$ allow it. `flips` are
-    /// classes, as `(p, index)`, to add to the solution found; $\theta_1$ is the nonzero class.
-    pub fn choose(&mut self, max_n: i32, flips: &[(u32, usize)]) -> Result<(), String> {
-        self.chosen = Some(vec![Default::default(); self.max_p as usize + 1]);
-        for p in 1..=self.max_p {
-            let a = 2 * p as i32 + 1;
-            let max_t = (max_n + a + 1) / 2;
-            let (rows, cols) = (self.cochains(p, a, max_t), self.cochains(p, a + 1, max_t));
-            let index: FxHashMap<_, _> = cols.iter().enumerate().map(|(j, &c)| (c, j)).collect();
-            let mut want = FpVector::new(TWO, cols.len());
-            let mut ys: Vec<Classical> = cols.iter().map(|c| c.0).collect();
-            ys.dedup();
-            for y in ys {
-                for (g, v) in self.composites(p, y, 1) {
-                    for (i, _) in v.iter_nonzero() {
-                        let r = self.exponents(y.1.0 - half_degree(&g), i);
-                        for &k in self.untwisted(r, g.2).iter() {
-                            want.add_basis_element(index[&(y, k)], 1);
-                        }
-                    }
-                }
+    /// Has the starting values solved for, on generators of stem at most `max_n`, in place of
+    /// taking them from [`Orders`]. `flips` are classes, as `(p, index)`, to add to the solution
+    /// found; $\theta_1$ is the nonzero class.
+    pub fn choosing(mut self, max_n: i32, flips: Vec<(u32, usize)>) -> Self {
+        self.chosen = Some(Chosen {
+            max_n,
+            flips,
+            values: (0..=self.max_p).map(|_| OnceLock::new()).collect(),
+        });
+        self
+    }
+
+    /// Readies the $\theta_p$ for $p$ at most `max_p`. With [`Self::choosing`], solves the
+    /// equation for them on $P_{2p+1}$, $\Gamma_{2p}$-valued since $\Gamma \otimes P_0$ is that
+    /// modulo boundaries. Not to be called from several threads at once.
+    ///
+    /// # Panics
+    ///
+    /// If the choices made for lower $p$ leave no solution.
+    pub fn prepare(&self, max_p: u32) {
+        let Some(chosen) = &self.chosen else {
+            return;
+        };
+        for p in 1..=max_p {
+            if chosen.values[p as usize].get().is_some() {
+                continue;
             }
+            let start = std::time::Instant::now();
+            let a = 2 * p as i32 + 1;
+            let max_t = (chosen.max_n + a + 1) / 2;
+            let (rows, cols) = (self.cochains(p, a, max_t), self.cochains(p, a + 1, max_t));
+            let mut want = self.obstruction(p, &cols);
             let mut m = AugmentedMatrix::<2>::new(TWO, rows.len(), [cols.len(), rows.len()]);
             let d = self.coboundary(p, a, max_t);
             for i in 0..rows.len() {
@@ -511,9 +536,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             for (i, _) in c.iter_nonzero() {
                 want.as_slice_mut().add(d.row(i), 1);
             }
-            if !want.is_zero() {
-                return Err(format!("theta_{p} has no solution"));
-            }
+            assert!(want.is_zero(), "theta_{p} has no solution");
             let image = self.coboundary(p, a - 1, max_t);
             let mut span = Subspace::new(TWO, rows.len());
             for row in image.iter() {
@@ -529,7 +552,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 }
             }
             for (i, z) in classes.iter().enumerate() {
-                if p == 1 || flips.contains(&(p, i)) {
+                if p == 1 || chosen.flips.contains(&(p, i)) {
                     c.add(z, 1);
                 }
             }
@@ -539,15 +562,85 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 self.add(on.entry(x).or_default(), (0, (0, 0), k), 0);
             }
             eprintln!(
-                "theta_{p}: {} unknowns, {} classes to choose from, {} generators nonzero",
+                "theta_{p}: {} unknowns, {} classes to choose from, {} generators nonzero, {:.1?}",
                 rows.len(),
                 classes.len(),
-                on.len()
+                on.len(),
+                start.elapsed()
             );
-            self.chosen.as_mut().unwrap()[p as usize] =
-                on.into_iter().map(|(x, e)| (x, Arc::new(e))).collect();
+            let values = on.into_iter().map(|(x, e)| (x, Arc::new(e))).collect();
+            let _ = chosen.values[p as usize].set(values);
         }
-        Ok(())
+    }
+
+    /// $\sum_{0 < i < p} \theta_i \theta_{p-i}$ on $P_{2p+2}$ in $\Gamma_{2p} \otimes P_0$ modulo
+    /// boundaries, in the basis `cols` of [`Self::cochains`].
+    ///
+    /// Modulo boundaries $\theta_j(P(R)(\gamma_L \otimes x')) = P(R)(\gamma_L \theta_j(x'))$, with
+    /// $\theta_j(x')$ a starting value.
+    fn obstruction(&self, p: u32, cols: &[(Classical, QMono)]) -> FpVector {
+        let index: FxHashMap<_, _> = cols.iter().enumerate().map(|(j, &c)| (c, j)).collect();
+        let mut ys: Vec<Classical> = cols.iter().map(|c| c.0).collect();
+        ys.dedup();
+        if p > 1 {
+            self.fill(p - 1, &ys);
+        }
+        let hit: Vec<Vec<usize>> = ys
+            .into_maybe_par_iter()
+            .map(|y| {
+                let mut hit = Vec::new();
+                for i in 1..p {
+                    for (g, v) in self.theta(i, y).iter() {
+                        let right = self.theta(p - i, (g.0, g.1));
+                        let ks: Vec<QMono> =
+                            right.keys().filter_map(|m| times(&g.2, &m.2)).collect();
+                        if ks.is_empty() {
+                            continue;
+                        }
+                        for (l, _) in v.iter_nonzero() {
+                            let r = self.exponents(y.1.0 - half_degree(g), l);
+                            for &k in &ks {
+                                hit.extend(
+                                    self.source.up(r, k).into_iter().map(|k| index[&(y, k)]),
+                                );
+                            }
+                        }
+                    }
+                }
+                hit
+            })
+            .collect();
+        let mut out = FpVector::new(TWO, cols.len());
+        for j in hit.into_iter().flatten() {
+            out.add_basis_element(j, 1);
+        }
+        out
+    }
+
+    /// Computes $\theta_i$ for $1 \leq i \leq$ `max_i` on `ys`, of one filtration, and the
+    /// generators their differentials reach, one filtration at a time, so that no two threads
+    /// need the same value.
+    fn fill(&self, max_i: u32, ys: &[Classical]) {
+        let mut levels = vec![ys.to_vec()];
+        while let Some(&(a, _)) = levels.last().unwrap().first() {
+            let mut next: Vec<Classical> = (levels.last().unwrap().iter())
+                .flat_map(|x| self.bb.terms(x.0, x.1.0, x.1.1))
+                .map(|(_, y)| (a - 1, y))
+                .collect();
+            next.sort_unstable();
+            next.dedup();
+            if a <= 3 {
+                break;
+            }
+            levels.push(next);
+        }
+        for i in 1..=max_i {
+            for level in levels.iter().rev() {
+                level.into_maybe_par_iter().for_each(|&x| {
+                    self.theta(i, x);
+                });
+            }
+        }
     }
 
     /// The dimension of the cohomology of degree $2p + 1$ of

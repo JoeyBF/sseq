@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
     };
     let act = |r, k| source.act(r, k);
     let orders = Orders::new(&lift, &d1, 0).with_transport(&act);
-    let thetas = Thetas::new(&orders, &act, &sbb, max_p, top_t / 2);
+    let thetas = Thetas::new(&orders, &source, &sbb, max_p, top_t / 2);
     for p in 1..=max_p {
         let max_t = (max_n + 2 * p as i32 + 1) / 2;
         let left: Vec<(i32, usize)> = (10..=max_t)

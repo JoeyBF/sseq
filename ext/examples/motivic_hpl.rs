@@ -115,6 +115,9 @@ impl Hpl<'_> {
     fn raise(&mut self, cap: u32) {
         if cap > self.cap {
             self.orders.raise(cap);
+            if let Some(thetas) = self.thetas {
+                thetas.prepare(cap);
+            }
             self.bases.clear();
             self.cap = cap;
         }
@@ -613,7 +616,7 @@ fn main() -> anyhow::Result<()> {
     let theta_orders = Orders::new(&lift, &d1, 0).with_transport(&act);
     let thetas = std::env::var("HPL_THETA").ok().map(|p| {
         let p = p.parse().expect("HPL_THETA is a power of tau");
-        let mut thetas = Thetas::new(&theta_orders, &act, &sbb, p, top_t / 2);
+        let mut thetas = Thetas::new(&theta_orders, &source, &sbb, p, top_t / 2);
         // HPL_THETA_CHOOSE=[p:i,...]: starting values solved for, with these classes added.
         if let Ok(flips) = std::env::var("HPL_THETA_CHOOSE") {
             let flips: Vec<(u32, usize)> = flips
@@ -621,10 +624,9 @@ fn main() -> anyhow::Result<()> {
                 .filter_map(|f| f.split_once(':'))
                 .map(|(p, i)| (p.parse().unwrap(), i.parse().unwrap()))
                 .collect();
-            thetas
-                .choose(box_n, &flips)
-                .unwrap_or_else(|e| panic!("{e}"));
+            thetas = thetas.choosing(box_n, flips);
         }
+        thetas.prepare(first);
         thetas
     });
     let mut hpl = Hpl {

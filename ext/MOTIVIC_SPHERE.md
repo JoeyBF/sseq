@@ -68,6 +68,8 @@ them `θ_p`. In `A_C/(Q_0, Q_1, …)`, the doubled classical algebra with τ adj
 time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with starting values from
 `Orders`; adding `HPL_THETA_CHOOSE=` solves for those too, so that nothing comes from `Orders`.
 
+* **The equation on `P_{2p+1}`.** Modulo boundaries `Γ ⊗ P_0` is `Γ`, where `θ_j(P(R)(γ_L ⊗ x'))` is
+  `P(R)(γ_L θ_j(x'))`, so it is solved without lifting `θ_{p-i}` to any cell.
 * **Starting values.** On `P_{2p+1}` the equation leaves a class in `H^{2p+1}(P; Γ_{2p})` free.
   * For `p = 1` it is one-dimensional and `θ_1` is the nonzero class.
   * For `p ≥ 2` the free classes sit near the top of the range solved through and vanish below it:
@@ -75,13 +77,13 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
     (`motivic_theta_choices`).
   * Not proved: that the choices never matter near the top. Adding classes (all or some, `p ≤ 5`)
     left the generators and the differential unchanged at stems 120 and 140.
-* **Check.** The generators equal those of the recursion at stems 120, 140 and 160.
+* **Check.** The generators equal those of the recursion at stems 120, 140, 160 and 200.
 
 | stem | CPU, `Orders` | CPU, `Thetas` | memory, `Orders` | memory, `Thetas` |
 |---|---|---|---|---|
-| 120 | 89 s | 39 s | 2.9 GB | 0.7 GB |
-| 140 | 663 s | 237 s | 12.9 GB | 2.3 GB |
-| 160 | 5,036 s | 1,131 s | 40.7 GB | 5.9 GB |
+| 120 | 89 s | 28 s | 2.9 GB | 0.7 GB |
+| 140 | 663 s | 161 s | 12.9 GB | 2.1 GB |
+| 160 | 5,036 s | 869 s | 40.7 GB | 5.4 GB |
 
 ### The transfer
 
