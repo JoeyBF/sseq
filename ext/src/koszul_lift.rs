@@ -2142,8 +2142,10 @@ fn product(lift: &KoszulLift, d1: i32, i1: usize, d2: i32, i2: usize) -> Box<[(u
 /// once may both compute it.
 ///
 /// Products in $A_\mathbb{C}$ only raise the power of $\tau$, so the part of $D_m(g)$ at
-/// $\tau^p$ depends only on the parts at $\tau^{p'}$, $p' \le p$. After [`Self::raise`], an entry
-/// exact to a lower power is completed by computing only the powers it lacks.
+/// $\tau^p$ depends only on the parts at $\tau^{p'}$, $p' \le p$. Each $D_m$ is computed to the
+/// power asked for, and one exact to a lower power is completed by computing only the powers it
+/// lacks. In a product, a factor $\tau^{p_1}$ on the left leaves only $\tau^{p - p_1}$ to ask of the
+/// right.
 pub struct Orders<'a> {
     lift: &'a KoszulLift,
     d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
@@ -2156,11 +2158,11 @@ pub struct Orders<'a> {
     products: dashmap::DashMap<(i32, usize, i32), ProductRow, rustc_hash::FxBuildHasher>,
     /// The cells some $D_m$ was computed on.
     pub touched: dashmap::DashSet<Gen>,
-    /// [`Self::grouped`] by $(m, x)$.
+    /// [`Self::grouped`] by $(m, x)$, with the power of $\tau$ it is exact to.
     #[allow(clippy::type_complexity)]
     grouped: dashmap::DashMap<
         (usize, Gen),
-        Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]>,
+        (Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]>, u32),
         rustc_hash::FxBuildHasher,
     >,
     /// With [`Self::with_transport`], $\chi(P(R))$ acting on $\gamma_K$, by which $D_m$ on a
@@ -2213,8 +2215,7 @@ impl<'a> Orders<'a> {
         }
     }
 
-    /// Makes the differential exact modulo $\tau^{\mathtt{cap} + 1}$, keeping what is computed:
-    /// each $D_m$ asked for again gains only its terms above the old power.
+    /// Makes [`Self::total`] exact modulo $\tau^{\mathtt{cap} + 1}$, keeping what is computed.
     pub fn raise(&mut self, cap: u32) {
         assert!(
             cap >= self.max_pow,
@@ -2222,7 +2223,6 @@ impl<'a> Orders<'a> {
             self.max_pow
         );
         self.max_pow = cap;
-        self.grouped.clear();
     }
 
     /// Computes $D_m$ on the cells with $K \ne 0$ from $D_m$ on the cell with $K = 0$ by
@@ -2234,27 +2234,37 @@ impl<'a> Orders<'a> {
     }
 
     /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
-    /// the elements `e(g')` of total degree that of $g'$, at the powers of $\tau$ from `lowest`.
+    /// the elements `e(g', p)` of total degree that of $g'$, exact to $\tau^p$, at the powers of
+    /// $\tau$ in `lowest..=cap`.
     fn left(
         &self,
         c: &TElem,
         t: i32,
-        lowest: u32,
-        e: impl Fn(&Self, Gen) -> Arc<TElem> + Sync,
+        (lowest, cap): (u32, u32),
+        e: impl Fn(&Self, Gen, u32) -> Arc<TElem> + Sync,
     ) -> TElem {
         use maybe_rayon::prelude::*;
+        // The least power on g' leaves this much for E(g').
+        let rest = |cv: &TauCoef| {
+            let least = cv.iter().find(|(_, v)| !v.is_zero()).map(|(&p, _)| p);
+            least.and_then(|p| cap.checked_sub(p))
+        };
         let parts: Vec<(&Gen, &TauCoef)> = c.iter().collect();
         if parts.len() < LEFT_PAR {
             let mut out = TElem::default();
             for (g2, cv) in parts {
-                self.left_one(&mut out, *g2, cv, t, lowest, &e(self, *g2));
+                if let Some(p) = rest(cv) {
+                    self.left_one(&mut out, *g2, cv, t, (lowest, cap), &e(self, *g2, p));
+                }
             }
             return out;
         }
         parts
             .into_maybe_par_iter()
             .fold(TElem::default, |mut out, (g2, cv)| {
-                self.left_one(&mut out, *g2, cv, t, lowest, &e(self, *g2));
+                if let Some(p) = rest(cv) {
+                    self.left_one(&mut out, *g2, cv, t, (lowest, cap), &e(self, *g2, p));
+                }
                 out
             })
             .reduce(TElem::default, |mut a, b| {
@@ -2270,12 +2280,19 @@ impl<'a> Orders<'a> {
             })
     }
 
-    /// Adds $c \cdot E$ at the powers of $\tau$ from `lowest` to `out`, for `cv` the coefficient
+    /// Adds $c \cdot E$ at the powers of $\tau$ in `lowest..=cap` to `out`, for `cv` the coefficient
     /// of the cell `g2` in an element of total degree `t` and `eg` the element $E$ of total
     /// degree that of `g2`.
-    fn left_one(&self, out: &mut TElem, g2: Gen, cv: &TauCoef, t: i32, lowest: u32, eg: &TElem) {
+    fn left_one(
+        &self,
+        out: &mut TElem,
+        g2: Gen,
+        cv: &TauCoef,
+        t: i32,
+        (lowest, cap): (u32, u32),
+        eg: &TElem,
+    ) {
         let lift = self.lift;
-        let max_pow = self.max_pow;
         let mut acc: Vec<Option<FpVector>> = Vec::new();
         let dc = t - gen_degree(&g2);
         let t2 = gen_degree(&g2);
@@ -2284,7 +2301,7 @@ impl<'a> Orders<'a> {
             let dim = lift.algebra.dimension(dc + dw);
             let dim2 = lift.algebra.dimension(dw);
             acc.clear();
-            acc.resize(max_pow as usize + 1, None);
+            acc.resize(cap as usize + 1, None);
             for (&p1, v1) in cv {
                 for (i1, _) in v1.iter_nonzero() {
                     let row: ProductRow =
@@ -2292,7 +2309,7 @@ impl<'a> Orders<'a> {
                             (0..dim2).map(|_| std::sync::OnceLock::new()).collect()
                         }));
                     for (&p2, v2) in w {
-                        if p1 + p2 > max_pow {
+                        if p1 + p2 > cap {
                             continue;
                         }
                         let from = lowest.saturating_sub(p1 + p2);
@@ -2301,7 +2318,7 @@ impl<'a> Orders<'a> {
                             let start = terms.partition_point(|&(_, k)| k < from);
                             for &(idx, k) in &terms[start..] {
                                 let pow = p1 + p2 + k;
-                                if pow > max_pow {
+                                if pow > cap {
                                     break;
                                 }
                                 acc[pow as usize]
@@ -2320,21 +2337,21 @@ impl<'a> Orders<'a> {
         }
     }
 
-    /// $D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
-    pub fn d(&self, m: usize, g: Gen) -> Arc<TElem> {
-        if m == 0 || m > g.0 as usize || (m / 2) as u32 > self.max_pow {
+    /// $D_m(g)$, exact modulo $\tau^{\mathtt{cap} + 1}$; what it holds above that is unspecified.
+    pub fn d(&self, m: usize, g: Gen, cap: u32) -> Arc<TElem> {
+        if m == 0 || m > g.0 as usize || (m / 2) as u32 > cap {
             return Arc::default();
         }
         // ORDERS_RECOMPUTE_K=1: D_m on a cell with K != 0 is transported afresh each time it is
         // asked for rather than memoised, keeping only the classical generators' D_m.
         if *RECOMPUTE_K && m >= 2 && g.2.iter().any(|&x| x > 0) {
             if let Some(act) = self.act {
-                return Arc::new(self.transported_from(act, m, g, 0));
+                return Arc::new(self.transported_from(act, m, g, (0, cap)));
             }
         }
         let prev = self.memo.get(&(m, g)).map(|v| (Arc::clone(&v.0), v.1));
         if let Some((v, exact)) = &prev {
-            if *exact == self.max_pow {
+            if *exact >= cap {
                 return Arc::clone(v);
             }
         }
@@ -2342,7 +2359,7 @@ impl<'a> Orders<'a> {
         self.touched.insert(g);
         let t = gen_degree(&g);
         let new = if let Some(act) = self.act.filter(|_| m >= 2 && g.2.iter().any(|&x| x > 0)) {
-            self.transported_from(act, m, g, lowest)
+            self.transported_from(act, m, g, (lowest, cap))
         } else if m == 1 && lowest > 0 {
             TElem::default()
         } else if m == 1 {
@@ -2357,8 +2374,8 @@ impl<'a> Orders<'a> {
         } else {
             let mut arg = TElem::default();
             for i in 1..m {
-                let inner = self.d(m - i, g);
-                let term = self.left(&inner, t, lowest, |s, g2| s.d(i, g2));
+                let inner = self.d(m - i, g, cap);
+                let term = self.left(&inner, t, (lowest, cap), |s, g2, p| s.d(i, g2, p));
                 for (g3, c) in term {
                     for (pow, w) in c {
                         add_tau(&mut arg, g3, pow, &w);
@@ -2379,7 +2396,7 @@ impl<'a> Orders<'a> {
                 let one: TElem = [(gi, [(0u32, u)].into_iter().collect())]
                     .into_iter()
                     .collect();
-                let term = self.left(&one, t, lowest, |s, g2| s.d(m, g2));
+                let term = self.left(&one, t, (lowest, cap), |s, g2, p| s.d(m, g2, p));
                 for (g3, c) in term {
                     for (pow, w) in c {
                         add_tau(&mut arg, g3, pow, &w);
@@ -2417,16 +2434,25 @@ impl<'a> Orders<'a> {
             None => new,
         };
         let out = Arc::new(out);
-        self.memo.insert((m, g), (Arc::clone(&out), self.max_pow));
+        // Another thread may have computed it to a higher power meanwhile.
+        let mut entry = self.memo.entry((m, g)).or_default();
+        if entry.1 <= cap {
+            *entry = (Arc::clone(&out), cap);
+        }
         out
     }
 
     /// $D(g) = \sum_{m \ge 1} D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
     pub fn total(&self, g: Gen) -> TElem {
+        self.total_to(g, self.max_pow)
+    }
+
+    /// $D(g)$ modulo $\tau^{\mathtt{cap} + 1}$.
+    pub fn total_to(&self, g: Gen, cap: u32) -> TElem {
         let mut out = TElem::default();
         for m in 1..=g.0 as usize {
-            for (g2, c) in self.d(m, g).iter() {
-                for (&pow, w) in c {
+            for (g2, c) in self.d(m, g, cap).iter() {
+                for (&pow, w) in c.range(..=cap) {
                     add_tau(&mut out, *g2, pow, w);
                 }
             }
@@ -2471,14 +2497,20 @@ impl<'a> Orders<'a> {
     /// \gamma_{K'})$ for each split $R = R_1 + R_2$ and each $\gamma_{K'}$ in
     /// $\chi(P(R_2)) \gamma_K$.
     pub fn transported(&self, act: &ActFn<'_>, m: usize, g: Gen) -> TElem {
-        self.transported_from(act, m, g, 0)
+        self.transported_from(act, m, g, (0, self.max_pow))
     }
 
-    /// The terms of [`Self::transported`] at the powers of $\tau$ from `lowest`.
-    fn transported_from(&self, act: &ActFn<'_>, m: usize, g: Gen, lowest: u32) -> TElem {
+    /// The terms of [`Self::transported`] at the powers of $\tau$ in `lowest..=cap`.
+    fn transported_from(
+        &self,
+        act: &ActFn<'_>,
+        m: usize,
+        g: Gen,
+        (lowest, cap): (u32, u32),
+    ) -> TElem {
         let algebra = &self.lift.algebra;
         let x = (g.0, g.1, Default::default());
-        let grouped = self.grouped(m, x);
+        let grouped = self.grouped(m, x, cap);
         let t = gen_degree(&g);
         let mut out = TElem::default();
         // Many splits share R - R_1: each is looked up in the shared memo of `act` once.
@@ -2491,7 +2523,7 @@ impl<'a> Orders<'a> {
                     continue;
                 }
                 let p1: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
-                for &(g2, pow, q) in terms.iter().filter(|x| x.1 >= lowest) {
+                for &(g2, pow, q) in terms.iter().filter(|x| (lowest..=cap).contains(&x.1)) {
                     let mut c = MilnorBasisElement {
                         q_part: q,
                         p_part: PPart::from_slice(&p1),
@@ -2529,18 +2561,19 @@ impl<'a> Orders<'a> {
     }
 
     /// The terms of $D_m(x)$, for `x` a cell with $K = 0$, grouped by $R$: each
-    /// $\tau^e Q(E) P(R) g'$ as $(g', e, E)$.
-    fn grouped(&self, m: usize, x: Gen) -> Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]> {
-        if let Some(v) = self.grouped.get(&(m, x)) {
-            return Arc::clone(&v);
+    /// $\tau^e Q(E) P(R) g'$ as $(g', e, E)$, exact to $\tau^{\mathtt{cap}}$.
+    #[allow(clippy::type_complexity)]
+    fn grouped(&self, m: usize, x: Gen, cap: u32) -> Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]> {
+        if let Some(v) = self.grouped.get(&(m, x)).filter(|v| v.1 >= cap) {
+            return Arc::clone(&v.0);
         }
         let algebra = &self.lift.algebra;
-        let base = self.d(m, x);
+        let base = self.d(m, x, cap);
         let t0 = gen_degree(&x);
         let mut by_r: FxHashMap<PackedXi, Vec<(Gen, u32, u32)>> = FxHashMap::default();
         for (g2, coef) in base.iter() {
             let deg = t0 - gen_degree(g2);
-            for (&pow, v) in coef {
+            for (&pow, v) in coef.range(..=cap) {
                 for (i, _) in v.iter_nonzero() {
                     let e = algebra.basis_element_from_index(deg, i);
                     let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
@@ -2551,7 +2584,7 @@ impl<'a> Orders<'a> {
         let mut v: Vec<_> = by_r.into_iter().collect();
         v.sort_unstable_by_key(|(r, _)| *r);
         let v: Arc<[_]> = v.into();
-        self.grouped.insert((m, x), Arc::clone(&v));
+        self.grouped.insert((m, x), (Arc::clone(&v), cap));
         v
     }
 
@@ -2567,7 +2600,7 @@ impl<'a> Orders<'a> {
         cells.sort_unstable();
         let (mut same, mut differ) = (0, 0);
         for (m, g) in cells {
-            let want = self.d(m, g);
+            let want = self.d(m, g, self.max_pow);
             let got = self.transported(&|r, k| source.act(r, k), m, g);
             if *want == got {
                 same += 1;

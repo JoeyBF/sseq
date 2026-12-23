@@ -90,8 +90,10 @@ struct Hpl<'a> {
     orders: Orders<'a>,
     /// The terms of $D(x \otimes 1)$ with $\tau^e$, $e \ge 1$, for each classical generator.
     bases: FxHashMap<(i32, (i32, u32)), Arc<Prepared>>,
-    /// As `bases`, filled by [`Self::base`] from threads sharing the lift.
-    live: dashmap::DashMap<(i32, (i32, u32)), Arc<Prepared>, rustc_hash::FxBuildHasher>,
+    /// As `bases`, filled by [`Self::base`] from threads sharing the lift, each with the power of
+    /// $\tau$ it is exact to.
+    #[allow(clippy::type_complexity)]
+    live: dashmap::DashMap<(i32, (i32, u32)), (Arc<Prepared>, u32), rustc_hash::FxBuildHasher>,
     /// For a space at a level and a power $e$: source position to target positions of
     /// $\delta_e$ into that space.
     transposed: FxHashMap<(Key, u32), Arc<FxHashMap<u32, Vec<u32>>>>,
@@ -111,7 +113,6 @@ impl Hpl<'_> {
         if cap > self.cap {
             self.orders.raise(cap);
             self.bases.clear();
-            self.live.clear();
             self.cap = cap;
         }
     }
@@ -368,18 +369,19 @@ impl Hpl<'_> {
         self.push_ready(key, chain, f)
     }
 
-    /// $D(x \otimes 1)$ for the classical generator `x`, from `bases` or computed into `live`.
-    /// No lock is held while it is computed, so two threads may both compute it.
-    fn base(&self, x: (i32, (i32, u32))) -> Arc<Prepared> {
+    /// $D(x \otimes 1)$ exact to $\tau^{\mathtt{pow}}$ for the classical generator `x`, from `bases`
+    /// or computed into `live`. No lock is held while it is computed, so two threads may both
+    /// compute it.
+    fn base(&self, x: (i32, (i32, u32)), pow: u32) -> Arc<Prepared> {
         if let Some(b) = self.bases.get(&x) {
             return Arc::clone(b);
         }
-        if let Some(b) = self.live.get(&x) {
-            return Arc::clone(&b);
+        if let Some(b) = self.live.get(&x).filter(|b| b.1 >= pow) {
+            return Arc::clone(&b.0);
         }
-        let total = self.orders.total((x.0, x.1, Default::default()));
+        let total = self.orders.total_to((x.0, x.1, Default::default()), pow);
         let b = Arc::new(self.lift.prepare_transport(&total, x, 1));
-        self.live.insert(x, Arc::clone(&b));
+        self.live.insert(x, (Arc::clone(&b), pow));
         b
     }
 
@@ -401,7 +403,7 @@ impl Hpl<'_> {
         let src = self.space(a - 2 * f as i32 - 1, u - f as i32);
         let mut out = Vec::new();
         for &(g, c) in &placed {
-            let prep = &*self.base((g.0, g.1));
+            let prep = &*self.base((g.0, g.1), f);
             let mut terms: Vec<((Gen, usize), u32)> = self
                 .lift
                 .transport_prepared(self.source, prep, g)
@@ -1359,7 +1361,8 @@ impl ChainSide {
                 let e_ = e as i32;
                 let tkey: Key = (a + 2 * e_ + 1, u + e_, k - 2 * e_);
                 let mut c: Vec<Vec<u32>> = vec![Vec::new(); e as usize];
-                for f in 1..=e {
+                // From the highest power down, so that each lift is computed once.
+                for f in (1..=e).rev() {
                     let v = hpl.push_ready(tkey, &psi, f);
                     pushed.fetch_add(psi.len(), Relaxed);
                     c[(e - f) as usize] = xor(&c[(e - f) as usize], &v);
@@ -1380,7 +1383,7 @@ impl ChainSide {
                     };
                     let hv = h_transpose_with(&cols, &c[m as usize]);
                     transposed.fetch_add(hv.len(), Relaxed);
-                    for f in 1..=m {
+                    for f in (1..=m).rev() {
                         let v = hpl.push_ready(hkey, &hv, f);
                         pushed.fetch_add(hv.len(), Relaxed);
                         c[(m - f) as usize] = xor(&c[(m - f) as usize], &v);
