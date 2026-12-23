@@ -82,8 +82,9 @@ const MAX_NEW_GENS: usize = 10;
 /// in Lemma 2.4 is just the (reverse) lexicographic ordering of the P parts. This corresponds to
 /// the ordering of $\mathcal{P}$ where $P^s_t < P^{s'}_t$ if $s < s'$).
 #[derive(Clone)]
-struct MilnorSubalgebra {
-    profile: Vec<u8>,
+pub(crate) struct MilnorSubalgebra {
+    /// The $e_i$ for which entry $i$ of a signature is a residue mod $2^{e_i}$.
+    pub(crate) profile: Vec<u8>,
 }
 
 impl MilnorSubalgebra {
@@ -232,7 +233,9 @@ impl MilnorSubalgebra {
             .sum()
     }
 
-    fn optimal_for(b: Bidegree) -> Self {
+    /// The largest subalgebra of the sequence of [`SubalgebraIterator`] whose cohomology vanishes
+    /// at `b` and in the degrees below it that its signatures reach.
+    pub(crate) fn optimal_for(b: Bidegree) -> Self {
         let b_is_in_vanishing_region = |subalgebra: &Self| {
             let coeff = (1 << subalgebra.profile.len()) - 1;
             b.t() >= coeff * (b.s() + 1) + subalgebra.top_degree()

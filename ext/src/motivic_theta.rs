@@ -14,10 +14,12 @@ use fp::{
 };
 use maybe_rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use sseq::coordinates::Bidegree;
 
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
     koszul_lift::{Classical, D1Source, Orders, Prepared},
+    nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
 };
 
@@ -242,10 +244,75 @@ impl Products {
     }
 }
 
-/// The classical differential $P_a \to P_{a-1}$ in one degree, inverted.
-struct Sigma {
-    /// The generators of $P_a$ and of $P_{a-1}$, with where their blocks start.
-    source: Vec<((i32, u32), usize)>,
+/// The signatures of [Nassau's algorithm](https://arxiv.org/abs/1910.04063) for one subalgebra:
+/// the low bits of the exponents of $P(R)$ that its profile gives.
+struct Signatures {
+    profile: Vec<u8>,
+    /// By degree, for each $P(R)$: the rank of its signature $S$ in the order the differential
+    /// raises, and the index of $P(R - S)$ in its degree.
+    split: Vec<OnceLock<Box<[(u32, u32)]>>>,
+    /// By degree, the $R$ of signature zero.
+    zero: Vec<OnceLock<Box<[u32]>>>,
+}
+
+impl Signatures {
+    /// The signatures for `profile` on degrees below `degrees`.
+    fn new(profile: Vec<u8>, degrees: usize) -> Self {
+        Self {
+            profile,
+            split: (0..degrees).map(|_| OnceLock::new()).collect(),
+            zero: (0..degrees).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// The signature of a rank, whose digits are its entries with the first the lowest.
+    fn signature(&self, mut rank: u32) -> PackedXi {
+        let entries: Vec<u32> = (self.profile.iter())
+            .map(|&e| {
+                let entry = rank & ((1 << e) - 1);
+                rank >>= e;
+                entry
+            })
+            .collect();
+        pack(&entries)
+    }
+
+    /// See [`Self::split`].
+    fn split(&self, products: &Products, d: i32) -> &[(u32, u32)] {
+        self.split[d as usize].get_or_init(|| {
+            (products.exponents[d as usize].iter())
+                .map(|&r| {
+                    let (mut rank, mut shift) = (0, 0);
+                    for (&e, x) in self.profile.iter().zip(unpack(r)) {
+                        rank |= (x & ((1 << e) - 1)) << shift;
+                        shift += e as u32;
+                    }
+                    (rank, products.labels[&(r - self.signature(rank))].1 as u32)
+                })
+                .collect()
+        })
+    }
+
+    /// See [`Self::zero`].
+    fn zero(&self, products: &Products, d: i32) -> &[u32] {
+        self.zero[d as usize].get_or_init(|| {
+            (self.split(products, d).iter().enumerate())
+                .filter(|(_, s)| s.0 == 0)
+                .map(|(i, _)| i as u32)
+                .collect()
+        })
+    }
+}
+
+/// The classical differential $P_a \to P_{a-1}$ in one degree on the elements of signature zero,
+/// modulo the others, inverted.
+///
+/// On those of signature $S$, modulo the later ones, it is the same matrix $|S|$ degrees up.
+struct Block {
+    /// The $P(R) y$ of signature zero in $P_a$, as $y$ and the index of $R$.
+    source: Vec<((i32, u32), u32)>,
+    /// Where the $P(R) y$ of signature zero in $P_{a-1}$ start, by $y$; they are in the order of
+    /// [`Signatures::zero`].
     target: FxHashMap<(i32, u32), usize>,
     target_dim: usize,
     inverse: QuasiInverse,
@@ -280,7 +347,9 @@ pub struct Thetas<'a, B> {
     acting: DashMap<(QMono, i32), Acting>,
     /// $\theta_p$ on the cells with $K \neq 0$.
     cells: DashMap<(u32, Gen), Arc<Elt>>,
-    sigma: DashMap<(i32, i32), Arc<Sigma>>,
+    /// By profile, and by $a$, degree and profile.
+    signatures: DashMap<Vec<u8>, Arc<Signatures>>,
+    blocks: DashMap<(i32, i32, Vec<u8>), Arc<Block>>,
     /// After [`Self::choosing`], $\theta_p$ on $P_{2p+1}$ by $p$, in place of [`Orders`], filled
     /// by [`Self::prepare`].
     chosen: Option<Chosen>,
@@ -307,7 +376,8 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             theta: Default::default(),
             acting: Default::default(),
             cells: Default::default(),
-            sigma: Default::default(),
+            signatures: Default::default(),
+            blocks: Default::default(),
             chosen: None,
             stats: Default::default(),
         }
@@ -503,7 +573,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let t = x.1.0;
         let mut rest = self.composites(p, x);
         let a = x.0 - 2 * p as i32 - 1;
-        let mut out = Elt::default();
+        let mut out = Sum::default();
         // d(c (x' (x) gamma_L)) is dc (x) gamma_L and terms on monomials of higher degree, so the
         // lowest monomials are solved first, each over the classical complex.
         loop {
@@ -511,98 +581,164 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             let Some(k) = rest.keys().map(|g| (qdeg(&g.2), g.2)).min().map(|k| k.1) else {
                 break;
             };
-            let part: Vec<((i32, u32), Bits)> = rest
-                .iter()
-                .filter(|(g, _)| g.2 == k)
-                .map(|(g, v)| (g.1, v.clone()))
-                .collect();
             let d = t - qdeg(&k) - p as i32;
-            for (y, c) in self.preimage(a, d, &part) {
-                let g = (a, y, k);
-                self.multiply(&mut rest, t - half_degree(&g), &c, 0, g);
-                out.push((g, c));
-            }
+            self.divide(&mut rest, &mut out, (a, d, k), t);
             assert!(
                 !rest.iter().any(|(g, v)| g.2 == k && !vanishes(v)),
                 "theta_{p} on {x:?}: not a boundary at {k:?}"
             );
         }
-        out.sort_unstable_by_key(|(g, _)| (half_degree(g), *g));
-        out
+        collect(out)
     }
 
-    /// An element of $P_a$ of degree `d` whose classical differential is `v`, supported on the
-    /// first columns independent of those before them.
-    fn preimage(&self, a: i32, d: i32, v: &[((i32, u32), Bits)]) -> Vec<((i32, u32), Bits)> {
-        let found = self.sigma.get(&(a, d)).map(|s| Arc::clone(&s));
-        // No lock is held while reducing, so two threads may both do it.
-        let s = found.unwrap_or_else(|| {
-            let s = Arc::new(self.reduce(a, d));
-            Arc::clone(&self.sigma.entry((a, d)).or_insert(s))
-        });
-        let start = std::time::Instant::now();
-        let mut w = FpVector::new(TWO, s.target_dim);
-        for (g, c) in v {
-            let at = s.target[g];
-            ones(c).for_each(|i| w.add_basis_element(at + i, 1));
-        }
-        let mut z = FpVector::new(TWO, s.inverse.source_dimension());
-        s.inverse.apply(z.as_slice_mut(), 1, w.as_slice());
-        let out = s
-            .source
-            .iter()
-            .filter_map(|&(g, at)| {
-                let mut c = self.products.zero(d - g.0);
-                for (i, _) in z.slice(at, at + self.products.dim(d - g.0)).iter_nonzero() {
-                    c[i / 64] ^= 1 << (i % 64);
-                }
-                (!vanishes(&c)).then_some((g, c))
-            })
+    /// Adds to `out` an element $c \otimes \gamma_K$, $c$ in $P_a$ of degree `d`, whose
+    /// differential is that of `rest` on $\gamma_K$, and subtracts its differential from `rest`,
+    /// of halved degree `t`.
+    ///
+    /// The signatures are met in increasing order, each cleared by a preimage of its own signature
+    /// that changes only later ones.
+    fn divide(&self, rest: &mut Sum, out: &mut Sum, (a, d, k): (i32, i32, QMono), t: i32) {
+        let profile = MilnorSubalgebra::optimal_for(Bidegree::s_t(a, d)).profile;
+        let sigs =
+            Arc::clone(&self.signatures.entry(profile.clone()).or_insert_with(|| {
+                Arc::new(Signatures::new(profile, self.products.exponents.len()))
+            }));
+        let targets: Vec<(i32, u32)> = (0..=d)
+            .flat_map(|t| (0..self.bb.num_gens(a - 1, t) as u32).map(move |z| (t, z)))
             .collect();
-        self.count(4, start, 1);
-        out
-    }
-
-    /// Reduces the classical differential on $P_a$ in degree `d`.
-    fn reduce(&self, a: i32, d: i32) -> Sigma {
-        let start = std::time::Instant::now();
-        let blocks = |a: i32| {
-            let (mut v, mut n) = (Vec::new(), 0);
-            for t in 0..=d {
-                for z in 0..self.bb.num_gens(a, t) as u32 {
-                    v.push(((t, z), n));
-                    n += self.products.dim(d - t);
+        let mut after = None;
+        loop {
+            // The terms of the lowest signature left, as `(y, index of R - S)`.
+            let mut lowest = u32::MAX;
+            let mut terms: Vec<((i32, u32), u32)> = Vec::new();
+            for &y in &targets {
+                let Some(v) = rest.get(&(a - 1, y, k)) else {
+                    continue;
+                };
+                if vanishes(v) {
+                    continue;
+                }
+                let split = sigs.split(&self.products, d - y.0);
+                for i in ones(v) {
+                    let (rank, base) = split[i];
+                    if rank < lowest {
+                        lowest = rank;
+                        terms.clear();
+                    }
+                    if rank == lowest {
+                        terms.push((y, base));
+                    }
                 }
             }
-            (v, n)
+            if terms.is_empty() {
+                return;
+            }
+            assert!(
+                after.is_none_or(|r| r < lowest),
+                "not a boundary: P_{a} in degree {d}, signature {lowest} of {:?}",
+                sigs.profile
+            );
+            after = Some(lowest);
+            let signature = sigs.signature(lowest);
+            let down = if signature == 0 {
+                0
+            } else {
+                self.products.labels[&signature].0
+            };
+            let block = self.block(a, d - down, &sigs);
+            let start = std::time::Instant::now();
+            let mut w = FpVector::new(TWO, block.target_dim);
+            for (y, base) in terms {
+                let zero = sigs.zero(&self.products, d - down - y.0);
+                let at = zero.binary_search(&base).expect("a signature-zero index");
+                w.add_basis_element(block.target[&y] + at, 1);
+            }
+            let mut z = FpVector::new(TWO, block.inverse.source_dimension());
+            block.inverse.apply(z.as_slice_mut(), 1, w.as_slice());
+            let mut c: FxHashMap<(i32, u32), Bits> = FxHashMap::default();
+            for (i, _) in z.iter_nonzero() {
+                let (y, j) = block.source[i];
+                let r = self.products.exponents[(d - down - y.0) as usize][j as usize] + signature;
+                let j = self.products.labels[&r].1;
+                c.entry(y).or_insert_with(|| self.products.zero(d - y.0))[j / 64] ^= 1 << (j % 64);
+            }
+            self.count(4, start, 1);
+            for (y, c) in c {
+                let g = (a, y, k);
+                self.multiply(rest, t - half_degree(&g), &c, 0, g);
+                match out.entry(g) {
+                    Entry::Occupied(mut e) => xor(e.get_mut(), &c),
+                    Entry::Vacant(e) => {
+                        e.insert(c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The [`Block`] of $P_a \to P_{a-1}$ in degree `d`.
+    fn block(&self, a: i32, d: i32, sigs: &Signatures) -> Arc<Block> {
+        let key = (a, d, sigs.profile.clone());
+        if let Some(b) = self.blocks.get(&key) {
+            return Arc::clone(&b);
+        }
+        // No lock is held while reducing, so two threads may both do it.
+        let made = Arc::new(self.reduce(a, d, sigs));
+        Arc::clone(&self.blocks.entry(key).or_insert(made))
+    }
+
+    /// Makes [`Self::block`].
+    fn reduce(&self, a: i32, d: i32, sigs: &Signatures) -> Block {
+        let start = std::time::Instant::now();
+        let gens = |a: i32| {
+            (0..=d).flat_map(move |t| (0..self.bb.num_gens(a, t) as u32).map(move |z| (t, z)))
         };
-        let ((source, rows), (target, target_dim)) = (blocks(a), blocks(a - 1));
-        let target: FxHashMap<_, _> = target.into_iter().collect();
+        let source: Vec<((i32, u32), u32)> = gens(a)
+            .flat_map(|y| (sigs.zero(&self.products, d - y.0).iter()).map(move |&i| (y, i)))
+            .collect();
+        let mut target_dim = 0;
+        let mut target = FxHashMap::default();
+        for y in gens(a - 1) {
+            target.insert(y, target_dim);
+            target_dim += sigs.zero(&self.products, d - y.0).len();
+        }
+        let rows = source.len();
         let mut m = AugmentedMatrix::<2>::new(TWO, rows, [target_dim, rows]);
-        for &(y, at) in &source {
+        let mut at = 0;
+        for of_y in source.chunk_by(|a, b| a.0 == b.0) {
+            let y = of_y[0].0;
+            let dr = d - y.0;
             for (g, c) in self.theta(0, (a, y)).iter() {
-                let (from, dc, dr) = (target[&g.1], y.0 - g.1.0, d - y.0);
-                let len = self.products.dim(d - g.1.0);
+                let dc = y.0 - g.1.0;
                 let mut v = FpVector::new(TWO, self.products.dim(dc));
                 ones(c).for_each(|i| v.add_basis_element(i, 1));
-                for i in 0..self.products.dim(dr) {
-                    let mut row = m.row_segment_mut(at + i, 0, 0);
+                let zero = sigs.zero(&self.products, dr + dc);
+                let mut product = FpVector::new(TWO, self.products.dim(dr + dc));
+                for (row, &(_, i)) in of_y.iter().enumerate() {
+                    product.set_to_zero();
                     self.products.algebra.multiply_basis_element_by_element(
-                        row.slice_mut(from, from + len),
+                        product.as_slice_mut(),
                         1,
                         dr,
-                        i,
+                        i as usize,
                         dc,
                         v.as_slice(),
                     );
+                    let mut row = m.row_segment_mut(at + row, 0, 0);
+                    for (j, &l) in zero.iter().enumerate() {
+                        if product.entry(l as usize) != 0 {
+                            row.add_basis_element(target[&g.1] + j, 1);
+                        }
+                    }
                 }
             }
+            at += of_y.len();
         }
         m.segment(1, 1).add_identity();
         m.row_reduce();
         let inverse = m.compute_quasi_inverse();
         self.count(3, start, rows);
-        Sigma {
+        Block {
             source,
             target,
             target_dim,
@@ -695,23 +831,14 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 want.as_slice_mut().add(d.row(i), 1);
             }
             assert!(want.is_zero(), "theta_{p} has no solution");
-            let image = self.coboundary(p, a - 1, max_t);
-            let mut span = Subspace::new(TWO, rows.len());
-            for row in image.iter() {
-                span.add_vector(row);
-            }
-            let mut classes = Vec::new();
-            for z in kernel.iter() {
-                let mut z = z.to_owned();
-                span.reduce(z.as_slice_mut());
-                if !z.is_zero() {
-                    span.add_vector(z.as_slice());
-                    classes.push(z);
-                }
-            }
-            for (i, z) in classes.iter().enumerate() {
-                if p == 1 || chosen.flips.contains(&(p, i)) {
-                    c.add(z, 1);
+            let mut image = self.coboundary(p, a - 1, max_t);
+            let free = kernel.dimension() - image.row_reduce();
+            // theta_1 is the class that is not zero.
+            if p == 1 || chosen.flips.iter().any(|f| f.0 == p) {
+                for (i, z) in Self::classes(&kernel, &image).iter().enumerate() {
+                    if p == 1 || chosen.flips.contains(&(p, i)) {
+                        c.add(z, 1);
+                    }
                 }
             }
             let mut on: FxHashMap<Classical, Sum> = FxHashMap::default();
@@ -722,7 +849,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             eprintln!(
                 "theta_{p}: {} unknowns, {} classes to choose from, {} generators nonzero, {:.1?}",
                 rows.len(),
-                classes.len(),
+                free,
                 on.len(),
                 start.elapsed()
             );
@@ -732,6 +859,24 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 .collect();
             let _ = chosen.values[p as usize].set(values);
         }
+    }
+
+    /// A basis of `cocycles` modulo the rows of `image`.
+    fn classes(cocycles: &Subspace, image: &Matrix) -> Vec<FpVector> {
+        let mut span = Subspace::new(TWO, image.columns());
+        for row in image.iter() {
+            span.add_vector(row);
+        }
+        let mut classes = Vec::new();
+        for z in cocycles.iter() {
+            let mut z = z.to_owned();
+            span.reduce(z.as_slice_mut());
+            if !z.is_zero() {
+                span.add_vector(z.as_slice());
+                classes.push(z);
+            }
+        }
+        classes
     }
 
     /// $\sum_{0 < i < p} \theta_i \theta_{p-i}$ on $P_{2p+2}$ in $\Gamma_{2p} \otimes P_0$ modulo
@@ -850,7 +995,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let held = |e: &Elt| -> usize { e.iter().map(|(_, v)| 48 + 8 * v.len() + 16).sum() };
         let gb = |n: usize| n as f64 / 1e9;
         eprintln!(
-            "  held: theta {:.2} GB, cells {:.2} GB in {}, acting {:.2} GB in {}, sigma {:.2} GB",
+            "  held: theta {:.2} GB, cells {:.2} GB in {}, acting {:.2} GB in {}, blocks {:.2} GB",
             gb(self.theta.iter().map(|e| held(e.value())).sum()),
             gb(self.cells.iter().map(|e| held(e.value())).sum()),
             self.cells.iter().map(|e| e.value().len()).sum::<usize>(),
@@ -865,7 +1010,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 .sum()),
             self.acting.iter().map(|e| e.value().len()).sum::<usize>(),
             gb(self
-                .sigma
+                .blocks
                 .iter()
                 .map(|e| {
                     let q = &e.value().inverse;
