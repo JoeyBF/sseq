@@ -64,14 +64,12 @@ them `θ_p`. In `A_C/(Q_0, Q_1, …)`, the doubled classical algebra with τ adj
 
     d θ_p + θ_p d = Σ_{0<i<p} θ_i θ_{p-i},      θ_p : P_a → Γ_{2p} ⊗ P_{a-2p-1}.
 
-`Thetas` (`motivic_theta.rs`) solves this over the classical resolution, one monomial `γ_L` at a
+`Thetas` (`motivic/tensored/theta.rs`) solves this over the classical resolution, one monomial `γ_L` at a
 time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with starting values from
 `Orders`; adding `HPL_THETA_CHOOSE=` solves for those too, so that nothing comes from `Orders`.
 
-The solver is shared with other lifts (`motivic_lift.rs`). A `MotivicLift` is a series `Σ τ^p X_p`
-satisfying `Σ L R = 0` over the pairs its `composite` lists: `(Θ, Θ)` for a differential, `(Φ, Θ')`
-and `(Θ, Φ)` for a chain map, and also `(Φ, Ψ)` for a homotopy. The two outside the tests
-are `Thetas` and `CellMap` (section "Any resolution"), and each adds its starting values.
+The solver (`motivic/tensored/doubled.rs`) also does maps, in `CellMap`. Both are internal to the
+resolution on cells (section "Any resolution").
 
 * **The equation on `P_{2p+1}`.** Modulo boundaries `Γ ⊗ P_0` is `Γ`, where `θ_j(P(R)(γ_L ⊗ x'))` is
   `P(R)(γ_L θ_j(x'))`, so it is solved without lifting `θ_{p-i}` to any cell.
@@ -80,8 +78,13 @@ are `Thetas` and `CellMap` (section "Any resolution"), and each adds its startin
   * For `p ≥ 2` the free classes sit near the top of the range solved through and vanish below it:
     solved through stem 220, none is left for `θ_2` through stem 171 or `θ_3` through stem 123
     (`motivic_theta_choices`).
-  * Not proved: that the choices never matter near the top. Adding classes (all or some, `p ≤ 5`)
-    left the generators and the differential unchanged at stems 120 and 140.
+  * The right classes are those for which `Θ` is the part without a `Q_i` of a lift to all of `A_C`.
+    `θ_1 = 0` is not: it fails in stem 3. Neither is every `θ_2`: solved through stem 35, one of the
+    free classes is in stem 23 and must be there. Solving further decides it, 6 stems being
+    enough for that one.
+  * The transfer has not been seen to depend on them. Solving 60 stems further
+    (`HPL_THETA_MARGIN`) gives the same generators and differential at stems 120 and 140, as does 40
+    further at 160.
 * **Check.** The generators equal those of the recursion at stems 120, 140, 160, 200 and 220, and
   the pages through stems 240 and 260 agree with the one before on the stems they share.
 * **Preimages.** Each classical preimage is found one signature of Nassau's algorithm at a time
@@ -108,32 +111,39 @@ are `Thetas` and `CellMap` (section "Any resolution"), and each adds its startin
 
 ### Any resolution
 
-`motivic_resolution.rs` does the same for any free resolution over `A_C/τ`. A `MotivicResolution`
-gives its generators, their weights, the differential mod τ, and preimages under it. From these
-`Differential` lifts the differential to `A_C`, `Cohomology` reads the page off its constant terms by
-persistence, and `ClassMap` lifts the map a cocycle gives. There are two:
+The module `motivic` does the same for any free resolution over `A_C/τ`. A `MotivicResolution` gives
+its generators, their weights, the differential mod τ, and preimages under it. A `MotivicLift` is a map
+over `A_C` that solves an equation `Σ L R = 0`, a power of τ at a time:
 
-* `Minimal`, a minimal resolution over `A_C/τ` from a resolution engine.
-* `Tensored`, the cells `x ⊗ γ_K` over a classical resolution. Its preimages come from dense
-  reductions, so by itself it is for low stems. `with_thetas` takes the constant terms from `Thetas`
-  instead.
+* `Differential`, by `D D = 0`;
+* `ClassMap`, the map a class gives, by `Φ D' + D Φ = 0`;
+* `NullHomotopy`, of two of those with product zero, by `H D' + D H + Φ Ψ = 0`. Two give a Massey
+  product.
 
-`CellMap` (`motivic_map.rs`) is the version of `ClassMap` on cells with every `Q_i` zero, solved over
-the classical algebra.
+`Cohomology` reads `Ext` off the constant terms of a `Differential` by persistence. A resolution may
+have a `Shortcut` to the constant terms, which is all that and the products need.
 
-* **Starting values.** They solve a linear system: at `τ^p`, a cochain on `P_{s+2p}` with values in
-  `Γ_{2p}` and a given coboundary. Zero does not solve it in general, but any solution serves. Only
-  `Φ_0` reaches filtration 0 from the cells of filtration `s`, so all solutions lift the same cocycle
-  and are chain homotopic.
-* **Range.** A constant term of `θ_i` raises the stem by one, so the starting values at `τ^p` are
-  needed one stem further for each higher power, and `θ` as far.
-* **Which classes.** Cocycles on cells `x ⊗ 1`. That of `h_0` is on `1 ⊗ γ_{e_0}`; its map takes
-  factors off `Γ`, so it needs `ClassMap`.
-* **Checks.** The page is the same from all three through stem 14 (43 generators). Multiplication by
-  `h_1, …, h_4` has the same rank in every tridegree from `CellMap` as from `ClassMap` over the minimal
-  resolution, through stem 30. Two different choices of starting values give the same products.
-  `ClassMap` agrees between `Minimal` and `Tensored` for `h_0, …, h_3` through stem 30, and after
-  inverting τ with the classical products through stem 15.
+There are two resolutions. `Minimal` is one from a resolution engine. `Tensored` is that on the cells
+`x ⊗ γ_K`, whose preimages come from dense reductions, for low stems. Its `with_thetas` adds the
+shortcuts: `Thetas` for the differential and `CellMap` for the map of a class on cells `x ⊗ 1`.
+The class of `h_0` is on `1 ⊗ γ_{e_0}`; its map takes factors off `Γ`, and goes the general way.
+
+* **Classical data.** `Retract` is `τ = 1`, where a resolution over `A_C` is one over `A`, with its
+  equivalence to a classical one. `Retract::extend` takes a `ResolutionHomomorphism` to the
+  `ClassMap` that is the same at `τ = 1` and is divisible by no more powers of τ, unique up to
+  τ-torsion. This is not the relation `Tensored` has to its classical resolution, which is doubled:
+  there `τ = 1` gives `Sq⁰`.
+* **Completing `Θ`.** The general lifts need all of `D`, with `Θ` as its part without a `Q_i`. On cells
+  over `P_{2p}` its other terms can change by `τ^p d γ_M`. No equation there sees that, but it adds a
+  coboundary to an obstruction on `P_{2p+1}`. `Tensored::completed` solves for it. It first
+  matters in stem 27.
+* **Starting values of `CellMap`.** A cochain on `P_{s+2p}` with values in `Γ_{2p}` and a given
+  coboundary. Any will do: only `Φ_0` reaches filtration 0 from the cells of filtration `s`, so all
+  solutions lift the same cocycle and are chain homotopic.
+* **Checks.** All three give the page through stem 14, the same ranks of multiplication by `h_0`, …,
+  `h_4` in every tridegree through stem 18, `⟨h_0, h_1, h_0⟩ = τ h_1²` and `⟨h_1, h_0, h_1⟩ = h_0 h_2`.
+  `Θ` completes, with its constant terms, on all cells of filtration at most 8 in degree at most 32.
+  Products of extended classical classes are the classical ones at `τ = 1` through stem 15.
 
 ### The transfer
 

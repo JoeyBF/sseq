@@ -11,8 +11,8 @@ use ext::{
         cancel_pairs, needed_operations, pullback_column, set_keep_combos,
     },
     koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
-    motivic_sphere::{SavedBackbone, TauClass, TauExt},
     motivic::tensored::theta::{Start, Thetas},
+    motivic_sphere::{SavedBackbone, TauClass, TauExt},
     save::ZarrSaveStore,
     tau_lift::Gen,
 };
@@ -675,7 +675,10 @@ fn main() -> anyhow::Result<()> {
     let box_n = n_e1 + 3;
     let max_h = n_e1 + 2;
     let top_t = box_n + max_h + 1;
-    let sbb = SavedBackbone::read(&dir, max_h + 1, |a| top_t.min((box_n + a) / 2 + 2))?;
+    // HPL_THETA_MARGIN=<m>: solves for the starting values this many stems further, which rules out
+    // more of the choices that do not come from the lift over the whole algebra.
+    let margin: i32 = std::env::var("HPL_THETA_MARGIN").map_or(0, |v| v.parse().unwrap());
+    let sbb = SavedBackbone::read(&dir, max_h + 1, |a| top_t.min((box_n + margin + a) / 2 + 2))?;
     // The starting values solved for leave nothing to the lift over the whole algebra.
     let alone = ["HPL_THETA", "HPL_THETA_CHOOSE", "HPL_CHAIN_SIDE"]
         .iter()
@@ -697,7 +700,7 @@ fn main() -> anyhow::Result<()> {
         // HPL_THETA_CHOOSE=[p:i,...]: starting values solved for, with these classes added.
         let start = match std::env::var("HPL_THETA_CHOOSE") {
             Ok(flips) => Start::Solved {
-                max_n: box_n,
+                max_n: box_n + margin,
                 flips: (flips.split(','))
                     .filter_map(|f| f.split_once(':'))
                     .map(|(p, i)| (p.parse().unwrap(), i.parse().unwrap()))
