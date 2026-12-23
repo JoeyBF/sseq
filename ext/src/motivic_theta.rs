@@ -1,6 +1,6 @@
 //! The lifted differential with every $Q_i$ set to zero, solved over the classical Steenrod algebra.
 
-use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, hash_map::Entry};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -18,7 +18,7 @@ use sseq::coordinates::Bidegree;
 
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
-    koszul_lift::{Classical, D1Source, Orders, Prepared},
+    koszul_lift::{Acting, Classical, D1Source, Orders, Prepared},
     nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
 };
@@ -30,8 +30,6 @@ type Bits = Box<[u64]>;
 type Elt = Vec<(Gen, Bits)>;
 /// An [`Elt`] being added to.
 type Sum = FxHashMap<Gen, Bits>;
-/// The $P(R)$ of one degree, by index, acting nontrivially on a monomial, with what they give.
-type Acting = Arc<[(usize, Arc<[QMono]>)]>;
 type DashMap<K, V> = dashmap::DashMap<K, V, FxBuildHasher>;
 
 /// The degree of a cell with $|K|$ even, halved.
@@ -105,6 +103,14 @@ fn collect(sum: Sum) -> Elt {
     out
 }
 
+/// The products of one $P(R)$ with every $P(S)$ of one degree, as the indices of their terms: they
+/// have few, whatever the dimension they land in.
+struct Rows {
+    /// Where the terms of the `j`-th product start in `terms`, and after them where the last end.
+    start: Box<[u32]>,
+    terms: Box<[u16]>,
+}
+
 /// Bytes of products kept by [`Products`] before it computes the rest as they are needed.
 const MAX_TABLE: usize = 32 << 30;
 
@@ -133,9 +139,9 @@ struct Products {
     exponents: Vec<Vec<PackedXi>>,
     /// The degree and index of each $P(R)$.
     labels: FxHashMap<PackedXi, (i32, usize)>,
-    /// $P(R) P(S)$ for all $S$ of one degree, one after the other, by the degree of $R$, its
-    /// index and the degree of $S$.
-    tables: Slots<Bits>,
+    /// $P(R) P(S)$ for all $S$ of one degree, by the degree of $R$, its index and the degree of
+    /// $S$.
+    tables: Slots<Rows>,
     bytes: AtomicUsize,
     /// [`Self::contraction`] by its arguments, laid out as `tables`.
     contractions: Slots<Box<[u32]>>,
@@ -184,41 +190,78 @@ impl Products {
         vec![0; self.words(d)].into()
     }
 
-    /// $P(R) P(S)$, for the `i`-th $R$ of degree `dr` and the `j`-th $S$ of degree `ds`, added
-    /// to `out`.
-    fn product(&self, out: &mut [u64], dr: i32, i: usize, ds: i32, j: usize) {
-        let mut v = FpVector::new(TWO, self.dim(dr + ds));
+    /// The terms of $P(R) P(S)$, for the `i`-th $R$ of degree `dr` and the `j`-th $S$ of degree
+    /// `ds`, by way of `scratch`, zero in their degree.
+    fn product(
+        &self,
+        scratch: &mut FpVector,
+        (dr, i): (i32, usize),
+        (ds, j): (i32, usize),
+        mut out: impl FnMut(usize),
+    ) {
         self.algebra
-            .multiply_basis_elements(v.as_slice_mut(), 1, dr, i, ds, j);
-        for (l, _) in v.iter_nonzero() {
-            out[l / 64] ^= 1 << (l % 64);
-        }
+            .multiply_basis_elements(scratch.as_slice_mut(), 1, dr, i, ds, j);
+        scratch.iter_nonzero().for_each(|(l, _)| out(l));
+        scratch.set_to_zero();
     }
 
-    /// Adds the `i`-th $P(R)$ of degree `dr` times each of `right`, of degree `ds`, to the
-    /// elements that follow each other in `out`.
-    fn multiply(&self, out: &mut [u64], dr: i32, i: usize, ds: i32, right: &[(Gen, Bits)]) {
-        let (n, words) = (self.dim(ds), self.words(dr + ds));
+    /// The products of the `i`-th $P(R)$ of degree `dr` with degree `ds`, unless [`MAX_TABLE`] is
+    /// reached.
+    fn rows(&self, dr: i32, i: usize, ds: i32) -> Option<&Rows> {
         let slot = self.tables.get(dr, self.dim(dr), i, ds);
         if slot.get().is_none() && self.bytes.load(Relaxed) > MAX_TABLE {
-            for (out, (_, w)) in out.chunks_exact_mut(words).zip(right) {
-                ones(w).for_each(|j| self.product(out, dr, i, ds, j));
-            }
-            return;
+            return None;
         }
-        let table = slot.get_or_init(|| {
-            let mut table = vec![0; n * words];
-            for (j, row) in table.chunks_exact_mut(words).enumerate() {
-                self.product(row, dr, i, ds, j);
+        Some(slot.get_or_init(|| {
+            assert!(self.dim(dr + ds) <= 1 << 16, "indices past u16");
+            let mut scratch = FpVector::new(TWO, self.dim(dr + ds));
+            let (mut start, mut terms) = (vec![0], Vec::new());
+            for j in 0..self.dim(ds) {
+                self.product(&mut scratch, (dr, i), (ds, j), |l| terms.push(l as u16));
+                start.push(terms.len() as u32);
             }
-            self.bytes.fetch_add(8 * table.len(), Relaxed);
-            table.into()
-        });
-        for (out, (_, w)) in out.chunks_exact_mut(words).zip(right) {
-            for j in ones(w) {
-                xor(out, &table[j * words..(j + 1) * words]);
+            self.bytes
+                .fetch_add(4 * start.len() + 2 * terms.len(), Relaxed);
+            Rows {
+                start: start.into(),
+                terms: terms.into(),
             }
+        }))
+    }
+
+    /// Adds `c`, of degree `dr`, times each of `right`, of degree `ds`, to what `out` gives for
+    /// its cell. Returns the number of products of basis elements.
+    fn multiply(
+        &self,
+        out: &mut Sum,
+        (dr, c): (i32, &[u64]),
+        (ds, right): (i32, &[(Gen, Bits)]),
+    ) -> usize {
+        let left: Vec<(usize, Option<&Rows>)> =
+            ones(c).map(|i| (i, self.rows(dr, i, ds))).collect();
+        let mut pairs = 0;
+        for (g, w) in right {
+            let v = out.entry(*g).or_insert_with(|| self.zero(dr + ds));
+            for &(i, rows) in &left {
+                let Some(rows) = rows else {
+                    let mut scratch = FpVector::new(TWO, self.dim(dr + ds));
+                    for j in ones(w) {
+                        self.product(&mut scratch, (dr, i), (ds, j), |l| {
+                            v[l / 64] ^= 1 << (l % 64);
+                        });
+                    }
+                    continue;
+                };
+                for j in ones(w) {
+                    let terms = rows.start[j] as usize..rows.start[j + 1] as usize;
+                    for &l in &rows.terms[terms] {
+                        v[l as usize / 64] ^= 1 << (l % 64);
+                    }
+                }
+            }
+            pairs += left.len() * ones(w).count();
         }
+        pairs
     }
 
     /// For each $R$ of degree `d`, the index of $R - R_2$ or `u32::MAX` if that is not defined,
@@ -343,8 +386,6 @@ pub struct Thetas<'a, B> {
     products: Products,
     max_p: u32,
     theta: DashMap<(u32, Classical), Arc<Elt>>,
-    /// [`Self::acting`] by monomial and degree.
-    acting: DashMap<(QMono, i32), Acting>,
     /// $\theta_p$ on the cells with $K \neq 0$.
     cells: DashMap<(u32, Gen), Arc<Elt>>,
     /// By profile, and by $a$, degree and profile.
@@ -374,7 +415,6 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             products: Products::new(max_t),
             max_p,
             theta: Default::default(),
-            acting: Default::default(),
             cells: Default::default(),
             signatures: Default::default(),
             blocks: Default::default(),
@@ -469,12 +509,12 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         // R_2 by its degree, for all the degrees that occur.
         let top = (base.iter().map(|(g2, _)| x.1.0 - half_degree(g2))).max();
         let acting: Vec<Acting> = (0..=top.unwrap_or(-1))
-            .map(|d2| self.acting(g.2, d2))
+            .map(|d2| self.source.acting(g.2, d2))
             .collect();
         for (g2, w) in base.iter() {
             let d = x.1.0 - half_degree(g2);
             for (d2, acting) in (0..=d).zip(&acting) {
-                for (i, ks) in acting.iter() {
+                for (i, _, ks) in acting.iter() {
                     let contraction = self.products.contraction(d2, *i, d);
                     let mut part = self.products.zero(d - d2);
                     for j in ones(w).map(|j| contraction[j]).filter(|&j| j != u32::MAX) {
@@ -500,18 +540,6 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         out
     }
 
-    /// The $R$ of degree `d` for which $\chi(P(R)) \gamma_K$ is not zero.
-    fn acting(&self, k: QMono, d: i32) -> Acting {
-        if let Some(v) = self.acting.get(&(k, d)) {
-            return Arc::clone(&v);
-        }
-        let v: Acting = (self.source)
-            .acting(&self.products.exponents[d as usize], k)
-            .into();
-        self.acting.insert((k, d), Arc::clone(&v));
-        v
-    }
-
     /// Adds $c \cdot \theta_p(g)$ to `out`, for $c$ of halved degree `dc`.
     fn multiply(&self, out: &mut Sum, dc: i32, c: &[u64], p: u32, g: Gen) {
         let right = self.on_cell(p, g);
@@ -520,22 +548,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let mut pairs = 0;
         for right in right.chunk_by(|a, b| half_degree(&a.0) == half_degree(&b.0)) {
             let dw = t - half_degree(&right[0].0);
-            let words = self.products.words(dc + dw);
-            let mut acc = vec![0; right.len() * words];
-            let mut n = 0;
-            for i in ones(c) {
-                self.products.multiply(&mut acc, dc, i, dw, right);
-                n += 1;
-            }
-            for (v, (g3, w)) in acc.chunks_exact(words).zip(right) {
-                pairs += n * ones(w).count();
-                match out.entry(*g3) {
-                    Entry::Occupied(mut e) => xor(e.get_mut(), v),
-                    Entry::Vacant(e) => {
-                        e.insert(v.into());
-                    }
-                }
-            }
+            pairs += self.products.multiply(out, (dc, c), (dw, right));
         }
         self.count(1, start, pairs);
     }
@@ -888,7 +901,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let mut ys: Vec<Classical> = cols.iter().map(|c| c.0).collect();
         ys.dedup();
         if p > 1 {
-            self.fill(p - 1, &ys);
+            self.fill(ys.iter().map(|&y| (y, p - 1)).collect());
         }
         let hit: Vec<Vec<usize>> = ys
             .into_maybe_par_iter()
@@ -924,27 +937,58 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         out
     }
 
-    /// Computes $\theta_i$ for $1 \leq i \leq$ `max_i` on `ys`, of one filtration, and the
-    /// generators their differentials reach, one filtration at a time, so that no two threads
-    /// need the same value.
-    fn fill(&self, max_i: u32, ys: &[Classical]) {
-        let mut levels = vec![ys.to_vec()];
-        while let Some(&(a, _)) = levels.last().unwrap().first() {
-            let mut next: Vec<Classical> = (levels.last().unwrap().iter())
-                .flat_map(|x| self.bb.terms(x.0, x.1.0, x.1.1))
-                .map(|(_, y)| (a - 1, y))
-                .collect();
-            next.sort_unstable();
-            next.dedup();
-            if a <= 3 {
-                break;
+    /// Computes $\theta_i(x)$ for each `(x, p)` of `want` and $1 \leq i \leq p$, and what it takes,
+    /// so that no two threads need the same value: by $i$, then by filtration, each value in
+    /// parallel with those of its filtration only.
+    pub fn fill(&self, want: Vec<(Classical, u32)>) {
+        let mut levels: BTreeMap<i32, FxHashMap<Classical, u32>> = BTreeMap::new();
+        /// Asks for `x` through `p`, or as far as its filtration allows.
+        fn ask(levels: &mut BTreeMap<i32, FxHashMap<Classical, u32>>, x: Classical, p: u32) {
+            let p = p.min(((x.0 - 1) / 2).max(0) as u32);
+            if p > 0 {
+                let q = levels.entry(x.0).or_default().entry(x).or_default();
+                *q = p.max(*q);
             }
-            levels.push(next);
         }
-        for i in 1..=max_i {
-            for level in levels.iter().rev() {
-                level.into_maybe_par_iter().for_each(|&x| {
-                    self.theta(i, x);
+        for (x, p) in want {
+            ask(&mut levels, x, p);
+        }
+        let mut below = i32::MAX;
+        while let Some((&a, _)) = levels.range(..below).next_back() {
+            below = a;
+            let level = levels.get_mut(&a).unwrap();
+            level.retain(|&x, p| (1..=*p).any(|i| !self.theta.contains_key(&(i, x))));
+            let level: Vec<(Classical, u32)> = level.iter().map(|(&x, &p)| (x, p)).collect();
+            for (x, p) in level {
+                for (_, y) in self.bb.terms(x.0, x.1.0, x.1.1) {
+                    ask(&mut levels, (x.0 - 1, y), p);
+                }
+            }
+        }
+        let top = levels.values().flat_map(|l| l.values()).max().copied();
+        for p in 1..=top.unwrap_or(0) {
+            let todo = |level: &FxHashMap<Classical, u32>| -> Vec<Classical> {
+                (level.iter())
+                    .filter(|&(&x, &q)| q >= p && !self.theta.contains_key(&(p, x)))
+                    .map(|(&x, _)| x)
+                    .collect()
+            };
+            // The products theta_i theta_{p - i} read the second factor on the cells of the first.
+            let mut second: FxHashMap<Classical, u32> = FxHashMap::default();
+            for x in levels.values().flat_map(&todo) {
+                for i in 1..p {
+                    for (g, _) in self.theta(i, x).iter() {
+                        let q = second.entry((g.0, g.1)).or_default();
+                        *q = (*q).max(p - i);
+                    }
+                }
+            }
+            if !second.is_empty() {
+                self.fill(second.into_iter().collect());
+            }
+            for level in levels.values() {
+                todo(level).into_maybe_par_iter().for_each(|x| {
+                    self.theta(p, x);
                 });
             }
         }
@@ -997,20 +1041,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let held = |e: &Elt| -> usize { e.iter().map(|(_, v)| 48 + 8 * v.len() + 16).sum() };
         let gb = |n: usize| n as f64 / 1e9;
         eprintln!(
-            "  held: theta {:.2} GB, cells {:.2} GB in {}, acting {:.2} GB in {}, blocks {:.2} GB",
+            "  held: theta {:.2} GB, cells {:.2} GB in {}, acting {:?}, blocks {:.2} GB",
             gb(self.theta.iter().map(|e| held(e.value())).sum()),
             gb(self.cells.iter().map(|e| held(e.value())).sum()),
             self.cells.iter().map(|e| e.value().len()).sum::<usize>(),
-            gb(self
-                .acting
-                .iter()
-                .map(|e| e
-                    .value()
-                    .iter()
-                    .map(|(_, k)| 48 + 24 * k.len())
-                    .sum::<usize>())
-                .sum()),
-            self.acting.iter().map(|e| e.value().len()).sum::<usize>(),
+            self.source.acting_stats(),
             gb(self
                 .blocks
                 .iter()

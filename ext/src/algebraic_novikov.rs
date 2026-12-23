@@ -109,6 +109,7 @@ pub(crate) struct ChiTable {
     chi_xi: Vec<Vec<PackedXi>>,
     algebra: MilnorAlgebra,
     degrees: Vec<OnceLock<FxHashMap<PackedXi, Vec<PackedXi>>>>,
+    exponents: Vec<OnceLock<Vec<PackedXi>>>,
 }
 
 impl ChiTable {
@@ -130,6 +131,7 @@ impl ChiTable {
                 .collect(),
             algebra,
             degrees: (0..=max_degree).map(|_| OnceLock::new()).collect(),
+            exponents: (0..=max_degree).map(|_| OnceLock::new()).collect(),
         }
     }
 
@@ -154,6 +156,18 @@ impl ChiTable {
                 }
             }
             chi
+        })
+    }
+
+    /// The $R$ of degree `d`, in the order of the Milnor basis.
+    pub(crate) fn exponents(&self, d: i32) -> &[PackedXi] {
+        self.exponents[d as usize].get_or_init(|| {
+            (0..self.algebra.dimension(d))
+                .map(|i| {
+                    let e = self.algebra.basis_element_from_index(d, i);
+                    pack(&e.p_part.iter().collect::<Vec<u32>>())
+                })
+                .collect()
         })
     }
 

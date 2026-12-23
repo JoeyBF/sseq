@@ -30,10 +30,22 @@ pub type TauCoef = BTreeMap<u32, FpVector>;
 /// An element of the free $A_\mathbb{C}$-module on the generators.
 pub type TElem = FxHashMap<Gen, TauCoef>;
 
+/// Below this many $P(R)$ in one degree [`KoszulLift::transport_prepared`] acts by each alone, and
+/// from it on by all that act nontrivially in the degree: higher makes fewer entries of
+/// [`D1Source::acting`], each made for every operation of its degree.
+const FEW_OPERATIONS: usize = 4;
+
+/// The $P(R)$ of one degree acting nontrivially on a monomial: the index of $R$ in the Milnor
+/// basis, $R$, and what it gives.
+pub type Acting = Arc<[(usize, PackedXi, Arc<[QMono]>)]>;
+
 /// The terms of a $D(x \otimes 1)$ that give constants on the cells over $x$, by
 /// [`KoszulLift::prepare_transport`].
 pub struct Prepared {
     by_r: Vec<(PackedXi, Vec<(Gen, u32)>)>,
+    /// The positions in `by_r` by halved degree of $R$, and by $R$.
+    by_degree: BTreeMap<i32, Vec<u32>>,
+    position: FxHashMap<PackedXi, u32>,
 }
 
 impl Prepared {
@@ -43,9 +55,25 @@ impl Prepared {
         for (r, g, p) in terms {
             by_r.entry(r).or_default().push((g, p));
         }
+        Self::by_exponents(by_r)
+    }
+
+    /// The terms by their $R$.
+    fn by_exponents(by_r: FxHashMap<PackedXi, Vec<(Gen, u32)>>) -> Self {
         let mut by_r: Vec<_> = by_r.into_iter().collect();
         by_r.sort_unstable_by_key(|(r, _)| *r);
-        Self { by_r }
+        let mut by_degree: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
+        for (i, (r, _)) in by_r.iter().enumerate() {
+            by_degree.entry(rdeg(*r)).or_default().push(i as u32);
+        }
+        let position = (by_r.iter().enumerate())
+            .map(|(i, (r, _))| (*r, i as u32))
+            .collect();
+        Self {
+            by_r,
+            by_degree,
+            position,
+        }
     }
 
     /// The number of terms kept.
@@ -853,9 +881,7 @@ impl KoszulLift {
                 }
             }
         }
-        let mut by_r: Vec<_> = by_r.into_iter().collect();
-        by_r.sort_unstable_by_key(|(r, _)| *r);
-        Prepared { by_r }
+        Prepared::by_exponents(by_r)
     }
 
     /// [`Self::transport`] of the terms `prep` kept.
@@ -879,11 +905,8 @@ impl KoszulLift {
         s: PackedXi,
     ) -> Vec<(Gen, u32)> {
         let mut all: Vec<(Gen, u32)> = Vec::new();
-        for (r, terms) in &prep.by_r {
-            if !packed_fits(s, *r) {
-                continue;
-            }
-            for &k2 in source.act(*r - s, g.2).iter() {
+        let mut add = |terms: &[(Gen, u32)], k2s: &[QMono]| {
+            for k2 in k2s {
                 for &(g2, pow) in terms {
                     let mut k = g2.2;
                     let mut odd = true;
@@ -893,6 +916,23 @@ impl KoszulLift {
                     }
                     if odd {
                         all.push(((g2.0, g2.1, k), pow));
+                    }
+                }
+            }
+        };
+        let ds = rdeg(s);
+        for (&d, of_d) in prep.by_degree.range(ds..) {
+            if of_d.len() < FEW_OPERATIONS {
+                for &i in of_d {
+                    let (r, terms) = &prep.by_r[i as usize];
+                    if packed_fits(s, *r) {
+                        add(terms, &source.act(*r - s, g.2));
+                    }
+                }
+            } else {
+                for (_, r, k2s) in source.acting(g.2, d - ds).iter() {
+                    if let Some(&i) = prep.position.get(&(r + s)) {
+                        add(&prep.by_r[i as usize].1, k2s);
                     }
                 }
             }
@@ -1751,6 +1791,7 @@ pub struct D1Source<'r, B> {
     chi: ChiTable,
     /// $\chi(\xi^S)$ for the $S$ that [`Self::acting`] met.
     conjugates: dashmap::DashMap<PackedXi, Arc<[PackedXi]>>,
+    acting: dashmap::DashMap<(QMono, i32), Acting, rustc_hash::FxBuildHasher>,
     /// [`Self::act`] by $(R, K)$, cleared past [`ACT_LIMIT`] entries.
     acted: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>, rustc_hash::FxBuildHasher>,
     /// Entries put in `acted` since it was last cleared, and how many times it was cleared.
@@ -1782,6 +1823,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             blocks: Default::default(),
             chi: ChiTable::new(max_t / 2),
             conjugates: Default::default(),
+            acting: Default::default(),
             acted: Default::default(),
             acted_count: Default::default(),
         }
@@ -1901,9 +1943,12 @@ impl<'r, B: Backbone> D1Source<'r, B> {
         v
     }
 
-    /// [`Self::act`] on `k` of all the `rs`, the $R$ of one degree in order, as the position of
-    /// each acting nontrivially and what it gives.
-    pub fn acting(&self, rs: &[PackedXi], k: QMono) -> Vec<(usize, Arc<[QMono]>)> {
+    /// [`Self::act`] on `k` of every $P(R)$ of halved degree `d`.
+    pub fn acting(&self, k: QMono, d: i32) -> Acting {
+        if let Some(v) = self.acting.get(&(k, d)) {
+            return Arc::clone(&v);
+        }
+        let rs = self.chi.exponents(d);
         let mut all: FxHashMap<PackedXi, Vec<QMono>> = FxHashMap::default();
         for &s in rs {
             let ks = self.up(s, k);
@@ -1922,18 +1967,30 @@ impl<'r, B: Backbone> D1Source<'r, B> {
                 all.entry(r).or_default().extend(&ks);
             }
         }
-        (rs.iter().enumerate())
-            .filter_map(|(i, r)| {
-                let mut ks = all.remove(r)?;
-                ks.sort_unstable();
-                let ks: Arc<[QMono]> = ks
-                    .chunk_by(|a, b| a == b)
-                    .filter(|run| run.len() % 2 == 1)
-                    .map(|run| run[0])
-                    .collect();
-                (!ks.is_empty()).then_some((i, ks))
-            })
-            .collect()
+        let v: Acting = if all.is_empty() {
+            Arc::default()
+        } else {
+            (rs.iter().enumerate())
+                .filter_map(|(i, r)| {
+                    let mut ks = all.remove(r)?;
+                    ks.sort_unstable();
+                    let ks: Arc<[QMono]> = ks
+                        .chunk_by(|a, b| a == b)
+                        .filter(|run| run.len() % 2 == 1)
+                        .map(|run| run[0])
+                        .collect();
+                    (!ks.is_empty()).then_some((i, *r, ks))
+                })
+                .collect()
+        };
+        self.acting.insert((k, d), Arc::clone(&v));
+        v
+    }
+
+    /// How many `(monomial, degree)` [`Self::acting`] holds, and the operations in them.
+    pub fn acting_stats(&self) -> (usize, usize) {
+        let ops = self.acting.iter().map(|v| v.value().len()).sum();
+        (self.acting.len(), ops)
     }
 
     /// The terms of $D_1$ on `g`, passed to `out`; only those with $R_1 = 0$, which give

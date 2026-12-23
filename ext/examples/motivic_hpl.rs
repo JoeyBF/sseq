@@ -419,6 +419,24 @@ impl Hpl<'_> {
             .collect()
     }
 
+    /// Has [`Thetas`] compute what [`Self::push_ready`] reads for each `(key, chain, f)`, through
+    /// $\delta_f$.
+    fn fill<'c>(&self, pushes: impl Iterator<Item = (Key, &'c [u32], u32)>) {
+        let Some(thetas) = self.thetas else {
+            return;
+        };
+        let mut want: FxHashMap<(i32, (i32, u32)), u32> = FxHashMap::default();
+        for ((a, u, k), chain, f) in pushes {
+            let space = self.space(a, u);
+            for &p in chain {
+                let (g, _) = cell(self.q, &space, a, p, k);
+                let most = want.entry((g.0, g.1)).or_default();
+                *most = f.max(*most);
+            }
+        }
+        thetas.fill(want.into_iter().collect());
+    }
+
     /// [`Self::push`], lifting by [`Self::base`] what [`Self::fill_bases`] has not.
     fn push_ready(&self, key: Key, chain: &[u32], f: u32) -> Vec<u32> {
         let (a, u, k) = key;
@@ -1440,8 +1458,7 @@ impl ChainSide {
     }
 
     /// [`Self::sweep`] for every functional alive at the target of each `(key, e)` of `need`,
-    /// each chain a task of its own that lifts the classical generators it reaches as it reaches
-    /// them, so that no chain waits on another's lifts.
+    /// one step of all the chains at a time.
     fn sweep_all(&mut self, hpl: &Hpl, dual: &Exported, need: &[(Key, u32)]) {
         use maybe_rayon::prelude::*;
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -1465,36 +1482,55 @@ impl ChainSide {
             }
         }
         let (pushed, transposed) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let done: Vec<((Key, u32), usize, Vec<u32>)> = jobs
+        // All the chains take each step together, so that the lifts a step reads are computed
+        // before it, each once.
+        let target = |((a, u, k), e): (Key, u32)| -> Key {
+            let e = e as i32;
+            (a + 2 * e + 1, u + e, k - 2 * e)
+        };
+        hpl.fill(
+            jobs.iter()
+                .map(|(ke, _, psi)| (target(*ke), &psi[..], ke.1)),
+        );
+        let mut chains: Vec<Vec<Vec<u32>>> = (&jobs)
             .into_maybe_par_iter()
-            .map(|(ke, j, psi)| {
-                let ((a, u, k), e) = ke;
-                let e_ = e as i32;
-                let tkey: Key = (a + 2 * e_ + 1, u + e_, k - 2 * e_);
-                let mut c: Vec<Vec<u32>> = vec![Vec::new(); e as usize];
-                // From the highest power down, so that each lift is computed once.
-                for f in (1..=e).rev() {
-                    let v = hpl.push_ready(tkey, &psi, f);
-                    pushed.fetch_add(psi.len(), Relaxed);
-                    c[(e - f) as usize] = xor(&c[(e - f) as usize], &v);
-                }
-                for m in (1..e).rev() {
-                    if c[m as usize].is_empty() {
-                        continue;
-                    }
-                    let m_ = m as i32;
-                    let hkey: Key = (a + 2 * m_ + 1, u + m_, k - 2 * m_);
-                    let hv = hpl.h_transpose(hkey, &c[m as usize]);
-                    transposed.fetch_add(hv.len(), Relaxed);
-                    for f in (1..=m).rev() {
-                        let v = hpl.push_ready(hkey, &hv, f);
-                        pushed.fetch_add(hv.len(), Relaxed);
-                        c[(m - f) as usize] = xor(&c[(m - f) as usize], &v);
-                    }
-                }
-                (ke, j, std::mem::take(&mut c[0]))
+            .map(|(ke, _, psi)| {
+                pushed.fetch_add(psi.len() * ke.1 as usize, Relaxed);
+                let push = |m: u32| hpl.push_ready(target(*ke), psi, ke.1 - m);
+                (0..ke.1).map(push).collect()
             })
             .collect();
+        let top = jobs.iter().map(|(ke, ..)| ke.1).max().unwrap_or(0);
+        for m in (1..top).rev() {
+            let lifted: Vec<(usize, Key, Vec<u32>)> = (0..jobs.len())
+                .filter(|&i| chains[i].get(m as usize).is_some_and(|c| !c.is_empty()))
+                .collect::<Vec<_>>()
+                .into_maybe_par_iter()
+                .map(|i| {
+                    let key = target((jobs[i].0.0, m));
+                    (i, key, hpl.h_transpose(key, &chains[i][m as usize]))
+                })
+                .collect();
+            hpl.fill(lifted.iter().map(|(_, key, hv)| (*key, &hv[..], m)));
+            let pushes: Vec<(usize, Vec<Vec<u32>>)> = lifted
+                .into_maybe_par_iter()
+                .map(|(i, key, hv)| {
+                    transposed.fetch_add(hv.len(), Relaxed);
+                    pushed.fetch_add(hv.len() * m as usize, Relaxed);
+                    let push = |n: u32| hpl.push_ready(key, &hv, m - n);
+                    (i, (0..m).map(push).collect())
+                })
+                .collect();
+            for (i, vs) in pushes {
+                for (c, v) in chains[i].iter_mut().zip(vs) {
+                    *c = xor(c, &v);
+                }
+            }
+        }
+        let done = jobs
+            .into_iter()
+            .zip(chains)
+            .map(|((ke, j, _), mut c)| (ke, j, std::mem::take(&mut c[0])));
         self.pushed += pushed.into_inner();
         self.transposed += transposed.into_inner();
         let mut swept: FxHashMap<(Key, u32), Vec<(usize, Vec<u32>)>> = FxHashMap::default();
