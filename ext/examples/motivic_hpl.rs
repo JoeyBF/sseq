@@ -658,7 +658,13 @@ fn main() -> anyhow::Result<()> {
     let max_h = n_e1 + 2;
     let top_t = box_n + max_h + 1;
     let sbb = SavedBackbone::read(&dir, max_h + 1, |a| top_t.min((box_n + a) / 2 + 2))?;
-    let lift = KoszulLift::new_box(&sbb, max_h, top_t, box_n, Build::Bare);
+    // The starting values solved for leave nothing to the lift over the whole algebra.
+    let alone = ["HPL_THETA", "HPL_THETA_CHOOSE", "HPL_CHAIN_SIDE"]
+        .iter()
+        .all(|v| std::env::var(v).is_ok());
+    let build = if alone { Build::Unused } else { Build::Bare };
+    let lift = KoszulLift::new_box(&sbb, max_h, top_t, box_n, build);
+    eprintln!("lift box: rss {:.1} GB", rss_gb());
     let source = D1Source::new(&sbb, max_h, top_t);
     let d1 = |g: Gen| -> D1Terms {
         let mut v = Vec::new();
@@ -700,7 +706,11 @@ fn main() -> anyhow::Result<()> {
         cap: first,
         thetas: thetas.as_ref(),
     };
-    eprintln!("lift setup: {:.1?}", begin.elapsed());
+    eprintln!(
+        "lift setup: {:.1?}, rss {:.1} GB",
+        begin.elapsed(),
+        rss_gb()
+    );
 
     // The elements of E_1: each tower at each level it lives at, with filtration at most max_s.
     let mut id: FxHashMap<(i32, i32, u32, i32), u32> = FxHashMap::default();

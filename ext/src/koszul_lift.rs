@@ -1,6 +1,9 @@
 //! The first $\tau$-Bockstein differential on $\mathrm{Ext}_P(Q)$ in the Koszul gauge.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
@@ -11,8 +14,8 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     algebraic_novikov::{
-        ActMemo, Convention, PackedXi, QDOWN_VARS, QDown, QMono, XI_BITS, chi_table_shared,
-        monomials, pack, packed_fits, qmono_len, unpack, v_degree,
+        ActMemo, ChiTable, Convention, PackedXi, QDOWN_VARS, QDown, QMono, XI_BITS, monomials,
+        pack, packed_fits, qmono_len, unpack, v_degree,
     },
     tau_lift::{Backbone, Gen},
 };
@@ -130,7 +133,8 @@ pub fn gen_weight(g: &Gen) -> i32 {
 /// $\delta_1$.
 pub struct KoszulLift {
     /// $A/\tau$.
-    algebra: MilnorAlgebra,
+    /// Made when first used, which [`Build::Unused`] leaves to the caller.
+    algebra: LazyLock<MilnorAlgebra, Box<dyn FnOnce() -> MilnorAlgebra + Send>>,
     /// The generators by homological degree $a + |K|$ and motivic degree.
     pub gens: Vec<BTreeMap<i32, Vec<Gen>>>,
     /// The terms $P(R') \cdot g'$ of $D_1$ on each generator, for the legacy pages.
@@ -176,15 +180,26 @@ impl KoszulLift {
         max_n: i32,
         build: Build,
     ) -> Self {
-        let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
-        algebra.compute_basis(max_t);
+        let make: Box<dyn FnOnce() -> MilnorAlgebra + Send> = Box::new(move || {
+            let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
+            algebra.compute_basis(max_t);
+            algebra
+        });
+        let algebra = LazyLock::new(make);
+        if build != Build::Unused {
+            LazyLock::force(&algebra);
+        }
 
         let source = D1Source::new(res, max_h, max_t);
         let max_d = max_t / 2;
 
         // Generators, by homological degree and motivic degree.
         let mut gens: Vec<BTreeMap<i32, Vec<Gen>>> = Vec::new();
-        let top_h = if build == Build::Bare { -1 } else { max_h + 1 };
+        let top_h = if matches!(build, Build::Bare | Build::Unused) {
+            -1
+        } else {
+            max_h + 1
+        };
         for h in 0..=top_h {
             let mut by_t: BTreeMap<i32, Vec<Gen>> = BTreeMap::new();
             for a in 0..=h {
@@ -1694,6 +1709,8 @@ impl KoszulLift {
 /// What [`KoszulLift::new_box`] builds beyond the generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Build {
+    /// Nothing, for a lift whose terms all come from [`crate::motivic_theta::Thetas`].
+    Unused,
     /// Only the algebra and its tables, for [`KoszulLift::delta1_on`] with a [`D1Source`].
     Bare,
     /// The generators only, for [`KoszulLift::d3_by_cocycles`] with a [`D1Source`].
@@ -1731,7 +1748,7 @@ pub struct D1Source<'r, B> {
     memo: ActMemo,
     /// The up-action by $(S, |K|, \deg)$, built a block at a time and shared by the threads.
     blocks: dashmap::DashMap<(PackedXi, u32, i32), Arc<UpBlock>>,
-    chi: Arc<FxHashMap<PackedXi, Vec<PackedXi>>>,
+    chi: ChiTable,
     /// [`Self::act`] by $(R, K)$, cleared past [`ACT_LIMIT`] entries.
     acted: dashmap::DashMap<(PackedXi, QMono), Arc<[QMono]>, rustc_hash::FxBuildHasher>,
     /// Entries put in `acted` since it was last cleared, and how many times it was cleared.
@@ -1761,7 +1778,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             q_down: Default::default(),
             memo: ActMemo::default(),
             blocks: Default::default(),
-            chi: chi_table_shared(max_t / 2),
+            chi: ChiTable::new(max_t / 2),
             acted: Default::default(),
             acted_count: Default::default(),
         }
@@ -1862,7 +1879,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
             return Arc::clone(&v);
         }
         let mut all: Vec<QMono> = Vec::new();
-        for &s in self.chi.get(&r).into_iter().flatten() {
+        for &s in self.chi.get(r) {
             all.extend(self.up(s, k));
         }
         all.sort_unstable();
@@ -1893,7 +1910,7 @@ impl<'r, B: Backbone> D1Source<'r, B> {
                 if constants && r1 != 0 {
                     continue;
                 }
-                for &s in self.chi.get(&(r - r1)).into_iter().flatten() {
+                for &s in self.chi.get(r - r1) {
                     for &k2 in self.up(s, k).iter() {
                         out(r1, (a - 1, x, k2));
                     }

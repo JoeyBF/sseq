@@ -106,6 +106,24 @@ fn collect(sum: Sum) -> Elt {
 /// Bytes of products kept by [`Products`] before it computes the rest as they are needed.
 const MAX_TABLE: usize = 32 << 30;
 
+/// A slot for each degree $d$, $R$ of degree $d$ by index, and second degree, allocated for each
+/// pair of degrees when first asked for.
+struct Slots<T>(Vec<Vec<OnceLock<Box<[OnceLock<T>]>>>>);
+
+impl<T> Slots<T> {
+    /// The slots for degrees below `degrees`.
+    fn new(degrees: usize) -> Self {
+        let row = || (0..degrees).map(|_| OnceLock::new()).collect();
+        Self((0..degrees).map(|_| row()).collect())
+    }
+
+    /// The slot of the `i`-th of the `dim` $R$ of degree `d`, with second degree `with`.
+    fn get(&self, d: i32, dim: usize, i: usize, with: i32) -> &OnceLock<T> {
+        let slots = &self.0[d as usize][with as usize];
+        &slots.get_or_init(|| (0..dim).map(|_| OnceLock::new()).collect())[i]
+    }
+}
+
 /// The classical Milnor basis and its products, each computed once.
 struct Products {
     algebra: MilnorAlgebra,
@@ -115,10 +133,10 @@ struct Products {
     labels: FxHashMap<PackedXi, (i32, usize)>,
     /// $P(R) P(S)$ for all $S$ of one degree, one after the other, by the degree of $R$, its
     /// index and the degree of $S$.
-    tables: Vec<Vec<OnceLock<Bits>>>,
+    tables: Slots<Bits>,
     bytes: AtomicUsize,
     /// [`Self::contraction`] by its arguments, laid out as `tables`.
-    contractions: Vec<Vec<OnceLock<Box<[u32]>>>>,
+    contractions: Slots<Box<[u32]>>,
 }
 
 impl Products {
@@ -139,19 +157,9 @@ impl Products {
         let labels = (exponents.iter().enumerate())
             .flat_map(|(d, v)| v.iter().enumerate().map(move |(i, &r)| (r, (d as i32, i))))
             .collect();
-        /// An empty slot for each $R$ and each degree that goes with it.
-        fn slots<T>(exponents: &[Vec<PackedXi>]) -> Vec<Vec<OnceLock<T>>> {
-            (exponents.iter().enumerate())
-                .map(|(d, v)| {
-                    std::iter::repeat_with(OnceLock::new)
-                        .take(v.len() * (exponents.len() - d))
-                        .collect()
-                })
-                .collect()
-        }
         Self {
-            tables: slots(&exponents),
-            contractions: slots(&exponents),
+            tables: Slots::new(exponents.len()),
+            contractions: Slots::new(exponents.len()),
             bytes: AtomicUsize::new(0),
             algebra,
             exponents,
@@ -189,8 +197,7 @@ impl Products {
     /// elements that follow each other in `out`.
     fn multiply(&self, out: &mut [u64], dr: i32, i: usize, ds: i32, right: &[(Gen, Bits)]) {
         let (n, words) = (self.dim(ds), self.words(dr + ds));
-        let slot =
-            &self.tables[dr as usize][i * (self.exponents.len() - dr as usize) + ds as usize];
+        let slot = self.tables.get(dr, self.dim(dr), i, ds);
         if slot.get().is_none() && self.bytes.load(Relaxed) > MAX_TABLE {
             for (out, (_, w)) in out.chunks_exact_mut(words).zip(right) {
                 ones(w).for_each(|j| self.product(out, dr, i, ds, j));
@@ -215,8 +222,8 @@ impl Products {
     /// For each $R$ of degree `d`, the index of $R - R_2$ or `u32::MAX` if that is not defined,
     /// for the `i`-th $R_2$ of degree `d2`.
     fn contraction(&self, d2: i32, i: usize, d: i32) -> &[u32] {
-        let at = i * (self.exponents.len() - d2 as usize) + (d - d2) as usize;
-        self.contractions[d2 as usize][at].get_or_init(|| {
+        let slot = self.contractions.get(d2, self.dim(d2), i, d - d2);
+        slot.get_or_init(|| {
             let r2 = self.exponents[d2 as usize][i];
             let parts = unpack(r2);
             (self.exponents[d as usize].iter())
@@ -840,6 +847,32 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             let s = &mut sizes[e.key().0 as usize];
             *s = (s.0 + 1, s.1 + n, s.2.max(n));
         }
+        let held = |e: &Elt| -> usize { e.iter().map(|(_, v)| 48 + 8 * v.len() + 16).sum() };
+        let gb = |n: usize| n as f64 / 1e9;
+        eprintln!(
+            "  held: theta {:.2} GB, cells {:.2} GB in {}, acting {:.2} GB in {}, sigma {:.2} GB",
+            gb(self.theta.iter().map(|e| held(e.value())).sum()),
+            gb(self.cells.iter().map(|e| held(e.value())).sum()),
+            self.cells.iter().map(|e| e.value().len()).sum::<usize>(),
+            gb(self
+                .acting
+                .iter()
+                .map(|e| e
+                    .value()
+                    .iter()
+                    .map(|(_, k)| 48 + 24 * k.len())
+                    .sum::<usize>())
+                .sum()),
+            self.acting.iter().map(|e| e.value().len()).sum::<usize>(),
+            gb(self
+                .sigma
+                .iter()
+                .map(|e| {
+                    let q = &e.value().inverse;
+                    q.source_dimension() * q.target_dimension() / 8
+                })
+                .sum()),
+        );
         let table = self.products.bytes.load(Relaxed) as f64 / 1e9;
         out + &format!(" {table:.1} GB products; (generators, terms, longest) by p {sizes:?}")
     }

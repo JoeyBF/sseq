@@ -1,6 +1,9 @@
 //! The $C\tau$ Adams $E_2$ page from classical data, via Miller's square.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use algebra::{
     Algebra, MilnorAlgebra,
@@ -100,6 +103,76 @@ pub(crate) fn conjugates(max: usize) -> Vec<XiPoly> {
     chi
 }
 
+/// $\chi$ on the exponents of each degree, each degree tabled when first asked for.
+pub(crate) struct ChiTable {
+    /// The conjugate of each $\xi_j$, packed.
+    chi_xi: Vec<Vec<PackedXi>>,
+    algebra: MilnorAlgebra,
+    degrees: Vec<OnceLock<FxHashMap<PackedXi, Vec<PackedXi>>>>,
+}
+
+impl ChiTable {
+    /// The table through `max_degree`.
+    pub(crate) fn new(max_degree: i32) -> Self {
+        assert!(
+            max_degree < 1 << XI_BITS,
+            "exponents must fit a field of a PackedXi"
+        );
+        let top = (0..)
+            .take_while(|&i| v_degree(i) <= max_degree)
+            .last()
+            .unwrap_or(0);
+        let algebra = MilnorAlgebra::new(fp::prime::TWO, false);
+        algebra.compute_basis(max_degree);
+        Self {
+            chi_xi: (conjugates(top).iter())
+                .map(|p| p.iter().map(|m| pack(m)).collect())
+                .collect(),
+            algebra,
+            degrees: (0..=max_degree).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// The $R$ with $\xi^S$ in $\chi(\xi^R)$, for `s` of degree at most that of the table.
+    pub(crate) fn get(&self, s: PackedXi) -> &[PackedXi] {
+        let d = (unpack(s).iter().enumerate())
+            .map(|(j, &e)| e as i32 * v_degree(j + 1))
+            .sum::<i32>();
+        self.degree(d).get(&s).map_or(&[], Vec::as_slice)
+    }
+
+    /// The table in degree `d`. It is made on one thread, since those that wait for it may be
+    /// running tasks of the same pool.
+    fn degree(&self, d: i32) -> &FxHashMap<PackedXi, Vec<PackedXi>> {
+        self.degrees[d as usize].get_or_init(|| {
+            let mut chi: FxHashMap<PackedXi, Vec<PackedXi>> = FxHashMap::default();
+            for idx in 0..self.algebra.dimension(d) {
+                let e = self.algebra.basis_element_from_index(d, idx);
+                let r: Vec<u32> = e.p_part.iter().collect();
+                for m in self.conjugate(&r) {
+                    chi.entry(m).or_default().push(pack(&r));
+                }
+            }
+            chi
+        })
+    }
+
+    /// $\chi(\xi^R)$.
+    fn conjugate(&self, r: &[u32]) -> Vec<PackedXi> {
+        let mut poly: Vec<PackedXi> = vec![0];
+        for (chi_xi, &e) in self.chi_xi[1..].iter().zip(r) {
+            for bit in (0..32).filter(|bit| e >> bit & 1 == 1) {
+                let mut next = Vec::with_capacity(poly.len() * chi_xi.len());
+                for &x in &poly {
+                    next.extend(chi_xi.iter().map(|&y| x + (y << bit)));
+                }
+                poly = odd_terms(next);
+            }
+        }
+        poly
+    }
+}
+
 /// `chi[S]` lists the $R$ of degree at most `max_degree` with $\xi^S$ in $\chi(\xi^R)$, so that
 /// $\chi(P(S)) = \sum_{R \in \mathtt{chi}[S]} P(R)$.
 ///
@@ -107,65 +180,13 @@ pub(crate) fn conjugates(max: usize) -> Vec<XiPoly> {
 /// $\chi(\xi^R) = \prod_{j, i} (\chi\xi_{j+1})^{2^i}$ over the binary digits $2^i$ of $r_j$.
 pub(crate) fn chi_table(max_degree: i32) -> FxHashMap<PackedXi, Vec<PackedXi>> {
     use maybe_rayon::prelude::*;
-    assert!(
-        max_degree < 1 << XI_BITS,
-        "exponents must fit a field of a PackedXi"
-    );
-    let top = (0..)
-        .take_while(|&i| v_degree(i) <= max_degree)
-        .last()
-        .unwrap_or(0);
-    let chi_xi: Vec<Vec<PackedXi>> = conjugates(top)
-        .iter()
-        .map(|p| p.iter().map(|m| pack(m)).collect())
-        .collect();
-    let algebra = MilnorAlgebra::new(fp::prime::TWO, false);
-    algebra.compute_basis(max_degree);
-    // The highest degrees hold most of the work, so the parallelism is over basis elements.
-    let labels: Vec<(i32, usize)> = (0..=max_degree)
-        .flat_map(|d| (0..algebra.dimension(d)).map(move |idx| (d, idx)))
-        .collect();
-    let pairs: Vec<(i32, PackedXi, Vec<PackedXi>)> = labels
-        .into_maybe_par_iter()
-        .map(|(d, idx)| {
-            let r: Vec<u32> = algebra
-                .basis_element_from_index(d, idx)
-                .p_part
-                .iter()
-                .collect();
-            let mut poly: Vec<PackedXi> = vec![0];
-            for (j, &e) in r.iter().enumerate() {
-                for bit in 0..32 {
-                    if e >> bit & 1 == 1 {
-                        let mut next = Vec::with_capacity(poly.len() * chi_xi[j + 1].len());
-                        for &x in &poly {
-                            for &y in &chi_xi[j + 1] {
-                                next.push(x + (y << bit));
-                            }
-                        }
-                        poly = odd_terms(next);
-                    }
-                }
-            }
-            (d, pack(&r), poly)
-        })
-        .collect();
-    // chi keeps the degree, so the table is a union over degrees.
-    let by_degree: Vec<FxHashMap<PackedXi, Vec<PackedXi>>> = pairs
-        .chunk_by(|a, b| a.0 == b.0)
-        .collect::<Vec<_>>()
-        .into_maybe_par_iter()
-        .map(|pairs| {
-            let mut chi: FxHashMap<PackedXi, Vec<PackedXi>> = FxHashMap::default();
-            for (_, r, poly) in pairs {
-                for &m in poly {
-                    chi.entry(m).or_default().push(*r);
-                }
-            }
-            chi
-        })
-        .collect();
-    by_degree.into_iter().flatten().collect()
+    let table = ChiTable::new(max_degree);
+    (0..=max_degree).into_maybe_par_iter().for_each(|d| {
+        table.degree(d);
+    });
+    (table.degrees.into_iter())
+        .flat_map(|d| d.into_inner().expect("every degree was made"))
+        .collect()
 }
 
 /// [`chi_table`], built once per `max_degree` and shared by every caller in the process.
