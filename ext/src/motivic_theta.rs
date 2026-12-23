@@ -1059,3 +1059,223 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         out + &format!(" {table:.1} GB products; (generators, terms, longest) by p {sizes:?}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rustc_hash::FxHashSet;
+
+    use super::*;
+    use crate::{
+        chain_complex::{ChainComplex, FiniteChainComplex, FreeChainComplex},
+        koszul_lift::{Build, KoszulLift, gen_degree, gen_weight, splits},
+        resolution::Resolution,
+        tau_lift::Resolved,
+    };
+
+    /// The classes checked are those of stem and filtration at most these.
+    const MAX_N: i32 = 30;
+    const MAX_S: i32 = 16;
+
+    /// Runs `check` on the lift of the sphere through `max_n` and `max_s`, all of it.
+    fn with_thetas(
+        (max_n, max_s): (i32, i32),
+        check: impl FnOnce(&Thetas<'_, Resolved<'_, SmallResolution>>),
+    ) {
+        let max_t = (max_n + max_s) / 2 + 3;
+        let res = resolve(max_s + 3, max_t);
+        let bb = Resolved(&res);
+        let source = D1Source::new(&bb, max_s + 2, 2 * max_t);
+        let lift = KoszulLift::new_box(&bb, max_s + 2, 2 * max_t, max_n + 3, Build::Unused);
+        let d1 = |_| unreachable!("the starting values are solved for");
+        let orders = Orders::new(&lift, &d1, 0);
+        let max_p = (max_s / 2) as u32;
+        let thetas = Thetas::new(&orders, &source, &bb, max_p, max_t).choosing(max_n + 3, vec![]);
+        thetas.prepare(max_p);
+        check(&thetas);
+    }
+
+    type SmallResolution = Resolution<FiniteChainComplex<algebra::module::FDModule<MilnorAlgebra>>>;
+
+    /// The classical sphere through a few degrees.
+    fn resolve(max_s: i32, max_t: i32) -> SmallResolution {
+        let unit = Arc::new(crate::algebraic_novikov::unit_module());
+        let res = Resolution::new(Arc::new(FiniteChainComplex::ccdz(unit)));
+        res.compute_through_bidegree(Bidegree::s_t(max_s, max_t));
+        res
+    }
+
+    /// The terms $P(R) g$ of $\theta_p(x \otimes 1)$.
+    fn terms<B: Backbone + Sync>(
+        thetas: &Thetas<'_, B>,
+        p: u32,
+        x: Classical,
+    ) -> Vec<(PackedXi, Gen)> {
+        let mut out = Vec::new();
+        for (g, v) in thetas.theta(p, x).iter() {
+            let exponents = &thetas.products.exponents[(x.1.0 - half_degree(g)) as usize];
+            out.extend(ones(v).map(|i| (exponents[i], *g)));
+        }
+        out
+    }
+
+    /// $\sum_{i + j = p} \theta_i \theta_j = 0$, multiplied out one term at a time without the
+    /// tables the solver reads.
+    #[test]
+    fn differential_squares_to_zero() {
+        let (max_n, max_s) = (60, 14);
+        with_thetas((max_n, max_s), |thetas| {
+            let algebra = &thetas.products.algebra;
+            let mut nonzero = vec![0; thetas.max_p as usize + 1];
+            for a in 1..=max_s + 2 {
+                for t in 0..=(max_n + a) / 2 {
+                    for z in 0..thetas.bb.num_gens(a, t) as u32 {
+                        let x = (a, (t, z));
+                        for p in 0..=thetas.max_p {
+                            nonzero[p as usize] += terms(thetas, p, x).len();
+                            let mut sum: FxHashSet<(PackedXi, Gen)> = FxHashSet::default();
+                            for i in 0..=p {
+                                for (r, g) in terms(thetas, i, x) {
+                                    let (dr, ir) = thetas.products.labels[&r];
+                                    for (s, g2) in terms(thetas, p - i, (g.0, g.1)) {
+                                        for s2 in splits(s) {
+                                            let (ds, is) = thetas.products.labels[&(s - s2)];
+                                            let mut product =
+                                                FpVector::new(TWO, algebra.dimension(dr + ds));
+                                            algebra.multiply_basis_elements(
+                                                product.as_slice_mut(),
+                                                1,
+                                                dr,
+                                                ir,
+                                                ds,
+                                                is,
+                                            );
+                                            for k in thetas.source.act(s2, g.2).iter() {
+                                                let Some(k) = times(&g2.2, k) else {
+                                                    continue;
+                                                };
+                                                for (l, _) in product.iter_nonzero() {
+                                                    let r = thetas.products.exponents
+                                                        [(dr + ds) as usize][l];
+                                                    let term = (r, (g2.0, g2.1, k));
+                                                    if !sum.remove(&term) {
+                                                        sum.insert(term);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            assert!(sum.is_empty(), "p = {p} on {x:?}: {} terms", sum.len());
+                        }
+                    }
+                }
+            }
+            assert!(nonzero[..5].iter().all(|&n| n > 0), "vacuous: {nonzero:?}");
+        });
+    }
+
+    /// The homology of the constant terms of $D$ on cells, as `(n, s, w, order)` with 0 for no
+    /// torsion, in stems at most `max_n` and filtrations at most `max_s`.
+    fn homology<B: Backbone + Sync>(
+        thetas: &Thetas<'_, B>,
+        (max_n, max_s): (i32, i32),
+    ) -> Vec<(i32, i32, i32, i32)> {
+        // By motivic degree and filtration, from the highest weight down: tau lowers it.
+        let mut cells: BTreeMap<(i32, i32), Vec<Gen>> = BTreeMap::new();
+        for a in 0..=max_s + 1 {
+            for t in 0..=(max_n + 1 + a) / 2 {
+                for z in 0..thetas.bb.num_gens(a, t) as u32 {
+                    for len in 0..=(max_s + 1 - a) as u32 {
+                        for d in 0..=(max_n + 1 + a) / 2 - t {
+                            for k in monomials(len, d) {
+                                let g = (a, (t, z), k);
+                                let s = a + len as i32;
+                                cells.entry((gen_degree(&g), s)).or_default().push(g);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for v in cells.values_mut() {
+            v.sort_unstable_by_key(|g| (-gen_weight(g), *g));
+        }
+        let mut killed: FxHashMap<Gen, i32> = FxHashMap::default();
+        let mut cycles: Vec<Gen> = Vec::new();
+        for (&(t, s), sources) in &cells {
+            let targets = cells.get(&(t, s + 1)).map_or(&[][..], |v| v);
+            let column: FxHashMap<Gen, usize> =
+                sources.iter().enumerate().map(|(i, &g)| (g, i)).collect();
+            let mut coboundary: Vec<Vec<usize>> = vec![Vec::new(); sources.len()];
+            for (j, g) in targets.iter().enumerate() {
+                for p in 0..=(g.0 - 1).max(0) as u32 / 2 {
+                    for (g2, _) in thetas.on_cell(p, *g).iter() {
+                        if half_degree(g2) == half_degree(g) {
+                            assert_eq!(gen_weight(g) - gen_weight(g2), p as i32);
+                            coboundary[column[g2]].push(j);
+                        }
+                    }
+                }
+            }
+            // Column reduction with the last target as pivot, which is the persistence algorithm.
+            let mut by_pivot: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+            for (g, mut c) in sources.iter().zip(coboundary) {
+                while let Some(other) = c.last().and_then(|last| by_pivot.get(last)) {
+                    let (old, other): (FxHashSet<_>, FxHashSet<_>) =
+                        (c.into_iter().collect(), other.iter().copied().collect());
+                    c = old.symmetric_difference(&other).copied().collect();
+                    c.sort_unstable();
+                }
+                match c.last() {
+                    Some(&last) => {
+                        killed.insert(targets[last], gen_weight(&targets[last]) - gen_weight(g));
+                        by_pivot.insert(last, c);
+                    }
+                    None => cycles.push(*g),
+                }
+            }
+        }
+        let mut out: Vec<_> = (cycles.iter())
+            .map(|g| {
+                let s = g.0 + qmono_len(&g.2) as i32;
+                let order = killed.get(g).copied().unwrap_or(i32::MAX);
+                (gen_degree(g) - s, s, gen_weight(g), order)
+            })
+            .filter(|&(n, s, _, order)| n <= max_n && s <= max_s && order > 0)
+            .map(|(n, s, w, order)| (n, s, w, if order == i32::MAX { 0 } else { order }))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The motivic $E_2$ page in low stems, and classical Ext once $\tau$ is inverted.
+    #[test]
+    fn homology_is_motivic_ext() {
+        with_thetas((MAX_N, MAX_S), |thetas| {
+            let found = homology(thetas, (MAX_N, MAX_S));
+            let mut expected: Vec<(i32, i32, i32, i32)> =
+                include_str!("../tests/data/motivic_e2_stem_30.csv")
+                    .lines()
+                    .skip(1)
+                    .map(|line| {
+                        let v: Vec<i32> = (line.split(','))
+                            .map(|x| if x == "free" { 0 } else { x.parse().unwrap() })
+                            .collect();
+                        (v[0], v[1], v[2], v[3])
+                    })
+                    .collect();
+            expected.sort_unstable();
+            assert_eq!(found, expected);
+
+            let classical = resolve(MAX_S, MAX_N + MAX_S);
+            for n in 0..=MAX_N {
+                for s in 0..=MAX_S {
+                    let free = (found.iter()).filter(|c| (c.0, c.1, c.3) == (n, s, 0));
+                    let b = Bidegree::n_s(n, s);
+                    assert_eq!(free.count(), classical.number_of_gens_in_bidegree(b), "{b}");
+                }
+            }
+        });
+    }
+}
