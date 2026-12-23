@@ -1,8 +1,12 @@
 //! The lifted differential with every $Q_i$ set to zero, solved over the classical Steenrod algebra.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::hash_map::Entry;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
-use algebra::{Algebra, MilnorAlgebra, milnor_algebra::MilnorBasisElement};
+use algebra::{Algebra, MilnorAlgebra};
 use fp::{
     matrix::{AugmentedMatrix, Matrix, QuasiInverse, Subspace},
     prime::TWO,
@@ -13,13 +17,19 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
-    koszul_lift::{Classical, D1Source, Orders, Prepared, splits},
+    koszul_lift::{Classical, D1Source, Orders, Prepared},
     tau_lift::{Backbone, Gen, qdeg},
 };
 
-/// $\sum c_g \cdot g$ over cells $g = x' \otimes \gamma_L$, each $c_g$ in the classical Milnor
-/// basis with $Sq(R)$ for $P(R)$.
-type Elt = FxHashMap<Gen, FpVector>;
+/// An element of the classical Milnor algebra in one degree, with $Sq(R)$ for $P(R)$, a bit for
+/// each basis element.
+type Bits = Box<[u64]>;
+/// $\sum c_g \cdot g$ over cells $g = x' \otimes \gamma_L$, sorted by degree of $g$.
+type Elt = Vec<(Gen, Bits)>;
+/// An [`Elt`] being added to.
+type Sum = FxHashMap<Gen, Bits>;
+/// The $P(R)$ of one degree, by index, acting nontrivially on a monomial, with what they give.
+type Acting = Arc<[(usize, Arc<[QMono]>)]>;
 type DashMap<K, V> = dashmap::DashMap<K, V, FxBuildHasher>;
 
 /// The degree of a cell with $|K|$ even, halved.
@@ -64,6 +74,167 @@ fn monomials(len: u32, degree: i32) -> Vec<QMono> {
     out
 }
 
+/// The positions of the nonzero bits.
+fn ones(v: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    v.iter().enumerate().flat_map(|(j, &limb)| {
+        let first = (limb != 0).then_some(limb);
+        std::iter::successors(first, |l| Some(l & (l - 1)).filter(|&l| l != 0))
+            .map(move |l| 64 * j + l.trailing_zeros() as usize)
+    })
+}
+
+/// Adds `b` to `a`.
+#[inline(always)]
+fn xor(a: &mut [u64], b: &[u64]) {
+    for (a, b) in a.iter_mut().zip(b) {
+        *a ^= b;
+    }
+}
+
+/// Whether every bit is zero.
+fn vanishes(v: &[u64]) -> bool {
+    v.iter().all(|&l| l == 0)
+}
+
+/// The nonzero coefficients of `sum`.
+fn collect(sum: Sum) -> Elt {
+    let mut out: Elt = sum.into_iter().filter(|(_, v)| !vanishes(v)).collect();
+    out.sort_unstable_by_key(|(g, _)| (half_degree(g), *g));
+    out
+}
+
+/// Bytes of products kept by [`Products`] before it computes the rest as they are needed.
+const MAX_TABLE: usize = 32 << 30;
+
+/// The classical Milnor basis and its products, each computed once.
+struct Products {
+    algebra: MilnorAlgebra,
+    /// The $R$ of each basis element, by degree.
+    exponents: Vec<Vec<PackedXi>>,
+    /// The degree and index of each $P(R)$.
+    labels: FxHashMap<PackedXi, (i32, usize)>,
+    /// $P(R) P(S)$ for all $S$ of one degree, one after the other, by the degree of $R$, its
+    /// index and the degree of $S$.
+    tables: Vec<Vec<OnceLock<Bits>>>,
+    bytes: AtomicUsize,
+    /// [`Self::contraction`] by its arguments, laid out as `tables`.
+    contractions: Vec<Vec<OnceLock<Box<[u32]>>>>,
+}
+
+impl Products {
+    /// The products landing in degree at most `max_t`.
+    fn new(max_t: i32) -> Self {
+        let algebra = MilnorAlgebra::new(TWO, false);
+        algebra.compute_basis(max_t);
+        let exponents: Vec<Vec<PackedXi>> = (0..=max_t)
+            .map(|d| {
+                (0..algebra.dimension(d))
+                    .map(|i| {
+                        let e = algebra.basis_element_from_index(d, i);
+                        pack(&e.p_part.iter().collect::<Vec<u32>>())
+                    })
+                    .collect()
+            })
+            .collect();
+        let labels = (exponents.iter().enumerate())
+            .flat_map(|(d, v)| v.iter().enumerate().map(move |(i, &r)| (r, (d as i32, i))))
+            .collect();
+        /// An empty slot for each $R$ and each degree that goes with it.
+        fn slots<T>(exponents: &[Vec<PackedXi>]) -> Vec<Vec<OnceLock<T>>> {
+            (exponents.iter().enumerate())
+                .map(|(d, v)| {
+                    std::iter::repeat_with(OnceLock::new)
+                        .take(v.len() * (exponents.len() - d))
+                        .collect()
+                })
+                .collect()
+        }
+        Self {
+            tables: slots(&exponents),
+            contractions: slots(&exponents),
+            bytes: AtomicUsize::new(0),
+            algebra,
+            exponents,
+            labels,
+        }
+    }
+
+    /// The number of basis elements in degree `d`.
+    fn dim(&self, d: i32) -> usize {
+        self.exponents[d as usize].len()
+    }
+
+    /// The number of words of an element of degree `d`.
+    fn words(&self, d: i32) -> usize {
+        self.dim(d).div_ceil(64)
+    }
+
+    /// Zero in degree `d`.
+    fn zero(&self, d: i32) -> Bits {
+        vec![0; self.words(d)].into()
+    }
+
+    /// $P(R) P(S)$, for the `i`-th $R$ of degree `dr` and the `j`-th $S$ of degree `ds`, added
+    /// to `out`.
+    fn product(&self, out: &mut [u64], dr: i32, i: usize, ds: i32, j: usize) {
+        let mut v = FpVector::new(TWO, self.dim(dr + ds));
+        self.algebra
+            .multiply_basis_elements(v.as_slice_mut(), 1, dr, i, ds, j);
+        for (l, _) in v.iter_nonzero() {
+            out[l / 64] ^= 1 << (l % 64);
+        }
+    }
+
+    /// Adds the `i`-th $P(R)$ of degree `dr` times each of `right`, of degree `ds`, to the
+    /// elements that follow each other in `out`.
+    fn multiply(&self, out: &mut [u64], dr: i32, i: usize, ds: i32, right: &[(Gen, Bits)]) {
+        let (n, words) = (self.dim(ds), self.words(dr + ds));
+        let slot =
+            &self.tables[dr as usize][i * (self.exponents.len() - dr as usize) + ds as usize];
+        if slot.get().is_none() && self.bytes.load(Relaxed) > MAX_TABLE {
+            for (out, (_, w)) in out.chunks_exact_mut(words).zip(right) {
+                ones(w).for_each(|j| self.product(out, dr, i, ds, j));
+            }
+            return;
+        }
+        let table = slot.get_or_init(|| {
+            let mut table = vec![0; n * words];
+            for (j, row) in table.chunks_exact_mut(words).enumerate() {
+                self.product(row, dr, i, ds, j);
+            }
+            self.bytes.fetch_add(8 * table.len(), Relaxed);
+            table.into()
+        });
+        for (out, (_, w)) in out.chunks_exact_mut(words).zip(right) {
+            for j in ones(w) {
+                xor(out, &table[j * words..(j + 1) * words]);
+            }
+        }
+    }
+
+    /// For each $R$ of degree `d`, the index of $R - R_2$ or `u32::MAX` if that is not defined,
+    /// for the `i`-th $R_2$ of degree `d2`.
+    fn contraction(&self, d2: i32, i: usize, d: i32) -> &[u32] {
+        let at = i * (self.exponents.len() - d2 as usize) + (d - d2) as usize;
+        self.contractions[d2 as usize][at].get_or_init(|| {
+            let r2 = self.exponents[d2 as usize][i];
+            let parts = unpack(r2);
+            (self.exponents[d as usize].iter())
+                .map(|&r| {
+                    let whole = unpack(r);
+                    let fits = (parts.iter().enumerate())
+                        .all(|(j, &e)| e <= whole.get(j).copied().unwrap_or_default());
+                    if fits {
+                        self.labels[&(r - r2)].1 as u32
+                    } else {
+                        u32::MAX
+                    }
+                })
+                .collect()
+        })
+    }
+}
+
 /// The classical differential $P_a \to P_{a-1}$ in one degree, inverted.
 struct Sigma {
     /// The generators of $P_a$ and of $P_{a-1}$, with where their blocks start.
@@ -95,12 +266,11 @@ pub struct Thetas<'a, B> {
     orders: &'a Orders<'a>,
     source: &'a D1Source<'a, B>,
     bb: &'a B,
-    algebra: MilnorAlgebra,
+    products: Products,
     max_p: u32,
     theta: DashMap<(u32, Classical), Arc<Elt>>,
-    /// [`Self::by_exponents`] by $(p, x)$.
-    #[allow(clippy::type_complexity)]
-    grouped: DashMap<(u32, Classical), Arc<[(PackedXi, Vec<Gen>)]>>,
+    /// [`Self::acting`] by monomial and degree.
+    acting: DashMap<(QMono, i32), Acting>,
     /// $\theta_p$ on the cells with $K \neq 0$.
     cells: DashMap<(u32, Gen), Arc<Elt>>,
     sigma: DashMap<(i32, i32), Arc<Sigma>>,
@@ -121,16 +291,14 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         max_p: u32,
         max_t: i32,
     ) -> Self {
-        let algebra = MilnorAlgebra::new(TWO, false);
-        algebra.compute_basis(max_t);
         Self {
             orders,
             source,
             bb,
-            algebra,
+            products: Products::new(max_t),
             max_p,
             theta: Default::default(),
-            grouped: Default::default(),
+            acting: Default::default(),
             cells: Default::default(),
             sigma: Default::default(),
             chosen: None,
@@ -140,35 +308,14 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
 
     /// Adds the time since `start` and `work` to a counter.
     fn count(&self, kind: usize, start: std::time::Instant, work: usize) {
-        use std::sync::atomic::Ordering::Relaxed;
         self.stats[kind][0].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
         self.stats[kind][1].fetch_add(work as u64, Relaxed);
     }
 
-    /// The label of $P(R)$, and its halved degree.
-    fn label(&self, r: PackedXi) -> (i32, usize) {
-        let p: Vec<_> = unpack(r).into_iter().map(|x| x as _).collect();
-        let mut e = MilnorBasisElement {
-            q_part: 0,
-            p_part: algebra::milnor_algebra::PPart::from_slice(&p),
-            degree: 0,
-        };
-        self.algebra.compute_degree(&mut e);
-        (e.degree, self.algebra.basis_element_to_index(&e))
-    }
-
-    /// The packed $R$ of a label.
-    fn exponents(&self, d: i32, i: usize) -> PackedXi {
-        let e = self.algebra.basis_element_from_index(d, i);
-        pack(&e.p_part.iter().collect::<Vec<u32>>())
-    }
-
     /// Adds the basis element $P(R) \cdot g$.
-    fn add(&self, out: &mut Elt, g: Gen, r: PackedXi) {
-        let (d, i) = self.label(r);
-        out.entry(g)
-            .or_insert_with(|| FpVector::new(TWO, self.algebra.dimension(d)))
-            .add_basis_element(i, 1);
+    fn add(&self, out: &mut Sum, g: Gen, r: PackedXi) {
+        let (d, i) = self.products.labels[&r];
+        out.entry(g).or_insert_with(|| self.products.zero(d))[i / 64] ^= 1 << (i % 64);
     }
 
     /// The terms $\tau^p P(R) g$, $1 \leq p \leq$ `pow`, of $D(x \otimes 1)$ modulo the $Q_i$.
@@ -177,9 +324,8 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let mut terms = Vec::new();
         for p in 1..=pow {
             for (g, v) in self.theta(p, x).iter() {
-                for (i, _) in v.iter_nonzero() {
-                    terms.push((self.exponents(t - half_degree(g), i), *g, p));
-                }
+                let exponents = &self.products.exponents[(t - half_degree(g)) as usize];
+                terms.extend(ones(v).map(|i| (exponents[i], *g, p)));
             }
         }
         Prepared::new(terms)
@@ -195,11 +341,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             return Arc::clone(&v);
         }
         let made = Arc::new(if p == 0 {
-            let mut out = Elt::default();
+            let mut out = Sum::default();
             for (r, y) in self.bb.terms(x.0, x.1.0, x.1.1) {
                 self.add(&mut out, (x.0 - 1, y, Default::default()), r);
             }
-            out
+            collect(out)
         } else if let Some(chosen) = &self.chosen {
             if x.0 > 2 * p as i32 + 1 {
                 self.solve(p, x)
@@ -215,11 +361,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             let start = std::time::Instant::now();
             let terms = self.orders.q_free(p, x);
             self.count(0, start, terms.len());
-            let mut out = Elt::default();
+            let mut out = Sum::default();
             for (r, g) in terms {
                 self.add(&mut out, g, r);
             }
-            out
+            collect(out)
         } else {
             self.solve(p, x)
         });
@@ -240,99 +386,103 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         if let Some(v) = self.cells.get(&(p, g)) {
             return Arc::clone(&v);
         }
-        let base = self.by_exponents(p, x);
+        let base = self.theta(p, x);
         let start = std::time::Instant::now();
-        let mut out = Elt::default();
-        // The splits of different R share their parts: each is looked up once.
-        let mut acted: FxHashMap<PackedXi, Arc<[QMono]>> = FxHashMap::default();
-        let mut labels: FxHashMap<PackedXi, (i32, usize)> = FxHashMap::default();
-        for (r, cells) in base.iter() {
-            for r2 in splits(*r) {
-                let ks = acted.entry(r2).or_insert_with(|| self.source.act(r2, g.2));
-                if ks.is_empty() {
-                    continue;
-                }
-                let r1 = r - r2;
-                let (d, i) = *labels.entry(r1).or_insert_with(|| self.label(r1));
-                for g2 in cells {
+        let mut out = Sum::default();
+        // R_2 by its degree, for all the degrees that occur.
+        let top = (base.iter().map(|(g2, _)| x.1.0 - half_degree(g2))).max();
+        let acting: Vec<Acting> = (0..=top.unwrap_or(-1))
+            .map(|d2| self.acting(g.2, d2))
+            .collect();
+        for (g2, w) in base.iter() {
+            let d = x.1.0 - half_degree(g2);
+            for (d2, acting) in (0..=d).zip(&acting) {
+                for (i, ks) in acting.iter() {
+                    let contraction = self.products.contraction(d2, *i, d);
+                    let mut part = self.products.zero(d - d2);
+                    for j in ones(w).map(|j| contraction[j]).filter(|&j| j != u32::MAX) {
+                        part[j as usize / 64] ^= 1 << (j % 64);
+                    }
+                    if vanishes(&part) {
+                        continue;
+                    }
                     for k in ks.iter().filter_map(|k2| times(&g2.2, k2)) {
-                        out.entry((g2.0, g2.1, k))
-                            .or_insert_with(|| FpVector::new(TWO, self.algebra.dimension(d)))
-                            .add_basis_element(i, 1);
+                        match out.entry((g2.0, g2.1, k)) {
+                            Entry::Occupied(mut e) => xor(e.get_mut(), &part),
+                            Entry::Vacant(e) => {
+                                e.insert(part.clone());
+                            }
+                        }
                     }
                 }
             }
         }
-        out.retain(|_, v| !v.is_zero());
         self.count(2, start, 1);
-        let out = Arc::new(out);
+        let out = Arc::new(collect(out));
         self.cells.insert((p, g), Arc::clone(&out));
         out
     }
 
-    /// The terms $P(R) g$ of $\theta_p(x \otimes 1)$, by $R$.
-    fn by_exponents(&self, p: u32, x: Classical) -> Arc<[(PackedXi, Vec<Gen>)]> {
-        if let Some(v) = self.grouped.get(&(p, x)) {
+    /// The $R$ of degree `d` for which $\chi(P(R)) \gamma_K$ is not zero.
+    fn acting(&self, k: QMono, d: i32) -> Acting {
+        if let Some(v) = self.acting.get(&(k, d)) {
             return Arc::clone(&v);
         }
-        let mut by_r: FxHashMap<PackedXi, Vec<Gen>> = FxHashMap::default();
-        for (g, v) in self.theta(p, x).iter() {
-            for (i, _) in v.iter_nonzero() {
-                let r = self.exponents(x.1.0 - half_degree(g), i);
-                by_r.entry(r).or_default().push(*g);
-            }
-        }
-        let v: Arc<[_]> = by_r.into_iter().collect();
-        self.grouped.insert((p, x), Arc::clone(&v));
+        let v: Acting = (self.products.exponents[d as usize].iter().enumerate())
+            .map(|(i, &r)| (i, self.source.act(r, k)))
+            .filter(|(_, ks)| !ks.is_empty())
+            .collect();
+        self.acting.insert((k, d), Arc::clone(&v));
         v
     }
 
     /// Adds $c \cdot \theta_p(g)$ to `out`, for $c$ of halved degree `dc`.
-    fn multiply(&self, out: &mut Elt, dc: i32, c: &FpVector, p: u32, g: Gen) {
+    fn multiply(&self, out: &mut Sum, dc: i32, c: &[u64], p: u32, g: Gen) {
         let right = self.on_cell(p, g);
         let start = std::time::Instant::now();
         let t = half_degree(&g);
         let mut pairs = 0;
-        for (g3, w) in right.iter() {
-            let dw = t - half_degree(g3);
-            let dim = self.algebra.dimension(dc + dw);
-            let acc = out.entry(*g3).or_insert_with(|| FpVector::new(TWO, dim));
-            for (i, _) in c.iter_nonzero() {
-                self.algebra.multiply_basis_element_by_element(
-                    acc.as_slice_mut(),
-                    1,
-                    dc,
-                    i,
-                    dw,
-                    w.as_slice(),
-                );
+        for right in right.chunk_by(|a, b| half_degree(&a.0) == half_degree(&b.0)) {
+            let dw = t - half_degree(&right[0].0);
+            let words = self.products.words(dc + dw);
+            let mut acc = vec![0; right.len() * words];
+            let mut n = 0;
+            for i in ones(c) {
+                self.products.multiply(&mut acc, dc, i, dw, right);
+                n += 1;
             }
-            pairs += c.iter_nonzero().count() * w.iter_nonzero().count();
+            for (v, (g3, w)) in acc.chunks_exact(words).zip(right) {
+                pairs += n * ones(w).count();
+                match out.entry(*g3) {
+                    Entry::Occupied(mut e) => xor(e.get_mut(), v),
+                    Entry::Vacant(e) => {
+                        e.insert(v.into());
+                    }
+                }
+            }
         }
         self.count(1, start, pairs);
     }
 
     /// $\sum_{i < p} \theta_i \theta_{p-i}(x)$.
-    fn composites(&self, p: u32, x: Classical) -> Elt {
+    fn composites(&self, p: u32, x: Classical) -> Sum {
         let t = x.1.0;
         let left: Vec<Arc<Elt>> = (0..p).map(|i| self.theta(i, x)).collect();
-        let jobs: Vec<(u32, Gen, &FpVector)> = left
+        let jobs: Vec<(u32, Gen, &Bits)> = left
             .iter()
             .enumerate()
             .flat_map(|(i, e)| e.iter().map(move |(g, c)| (p - i as u32, *g, c)))
             .collect();
         jobs.into_maybe_par_iter()
-            .fold(Elt::default, |mut acc, (j, g, c)| {
+            .fold(Sum::default, |mut acc, (j, g, c)| {
                 self.multiply(&mut acc, t - half_degree(&g), c, j, g);
                 acc
             })
-            .reduce(Elt::default, |mut a, b| {
+            .reduce(Sum::default, |mut a, b| {
                 for (g, v) in b {
                     match a.entry(g) {
-                        std::collections::hash_map::Entry::Occupied(mut e) => {
-                            e.get_mut().add(&v, 1)
-                        }
-                        std::collections::hash_map::Entry::Vacant(e) => {
+                        Entry::Occupied(mut e) => xor(e.get_mut(), &v),
+                        Entry::Vacant(e) => {
                             e.insert(v);
                         }
                     }
@@ -350,11 +500,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         // d(c (x' (x) gamma_L)) is dc (x) gamma_L and terms on monomials of higher degree, so the
         // lowest monomials are solved first, each over the classical complex.
         loop {
-            rest.retain(|_, v| !v.is_zero());
+            rest.retain(|_, v| !vanishes(v));
             let Some(k) = rest.keys().map(|g| (qdeg(&g.2), g.2)).min().map(|k| k.1) else {
                 break;
             };
-            let part: Vec<((i32, u32), FpVector)> = rest
+            let part: Vec<((i32, u32), Bits)> = rest
                 .iter()
                 .filter(|(g, _)| g.2 == k)
                 .map(|(g, v)| (g.1, v.clone()))
@@ -363,24 +513,20 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             for (y, c) in self.preimage(a, d, &part) {
                 let g = (a, y, k);
                 self.multiply(&mut rest, t - half_degree(&g), &c, 0, g);
-                out.insert(g, c);
+                out.push((g, c));
             }
             assert!(
-                !rest.iter().any(|(g, v)| g.2 == k && !v.is_zero()),
+                !rest.iter().any(|(g, v)| g.2 == k && !vanishes(v)),
                 "theta_{p} on {x:?}: not a boundary at {k:?}"
             );
         }
+        out.sort_unstable_by_key(|(g, _)| (half_degree(g), *g));
         out
     }
 
     /// An element of $P_a$ of degree `d` whose classical differential is `v`, supported on the
     /// first columns independent of those before them.
-    fn preimage(
-        &self,
-        a: i32,
-        d: i32,
-        v: &[((i32, u32), FpVector)],
-    ) -> Vec<((i32, u32), FpVector)> {
+    fn preimage(&self, a: i32, d: i32, v: &[((i32, u32), Bits)]) -> Vec<((i32, u32), Bits)> {
         let found = self.sigma.get(&(a, d)).map(|s| Arc::clone(&s));
         // No lock is held while reducing, so two threads may both do it.
         let s = found.unwrap_or_else(|| {
@@ -391,7 +537,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         let mut w = FpVector::new(TWO, s.target_dim);
         for (g, c) in v {
             let at = s.target[g];
-            w.slice_mut(at, at + c.len()).add(c.as_slice(), 1);
+            ones(c).for_each(|i| w.add_basis_element(at + i, 1));
         }
         let mut z = FpVector::new(TWO, s.inverse.source_dimension());
         s.inverse.apply(z.as_slice_mut(), 1, w.as_slice());
@@ -399,8 +545,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             .source
             .iter()
             .filter_map(|&(g, at)| {
-                let c = z.slice(at, at + self.algebra.dimension(d - g.0)).to_owned();
-                (!c.is_zero()).then_some((g, c))
+                let mut c = self.products.zero(d - g.0);
+                for (i, _) in z.slice(at, at + self.products.dim(d - g.0)).iter_nonzero() {
+                    c[i / 64] ^= 1 << (i % 64);
+                }
+                (!vanishes(&c)).then_some((g, c))
             })
             .collect();
         self.count(4, start, 1);
@@ -415,7 +564,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             for t in 0..=d {
                 for z in 0..self.bb.num_gens(a, t) as u32 {
                     v.push(((t, z), n));
-                    n += self.algebra.dimension(d - t);
+                    n += self.products.dim(d - t);
                 }
             }
             (v, n)
@@ -426,16 +575,18 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         for &(y, at) in &source {
             for (g, c) in self.theta(0, (a, y)).iter() {
                 let (from, dc, dr) = (target[&g.1], y.0 - g.1.0, d - y.0);
-                let len = self.algebra.dimension(d - g.1.0);
-                for i in 0..self.algebra.dimension(dr) {
+                let len = self.products.dim(d - g.1.0);
+                let mut v = FpVector::new(TWO, self.products.dim(dc));
+                ones(c).for_each(|i| v.add_basis_element(i, 1));
+                for i in 0..self.products.dim(dr) {
                     let mut row = m.row_segment_mut(at + i, 0, 0);
-                    self.algebra.multiply_basis_element_by_element(
+                    self.products.algebra.multiply_basis_element_by_element(
                         row.slice_mut(from, from + len),
                         1,
                         dr,
                         i,
                         dc,
-                        c.as_slice(),
+                        v.as_slice(),
                     );
                 }
             }
@@ -556,7 +707,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                     c.add(z, 1);
                 }
             }
-            let mut on: FxHashMap<Classical, Elt> = FxHashMap::default();
+            let mut on: FxHashMap<Classical, Sum> = FxHashMap::default();
             for (i, _) in c.iter_nonzero() {
                 let (x, k) = rows[i];
                 self.add(on.entry(x).or_default(), (0, (0, 0), k), 0);
@@ -568,7 +719,10 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 on.len(),
                 start.elapsed()
             );
-            let values = on.into_iter().map(|(x, e)| (x, Arc::new(e))).collect();
+            let values = on
+                .into_iter()
+                .map(|(x, e)| (x, Arc::new(collect(e))))
+                .collect();
             let _ = chosen.values[p as usize].set(values);
         }
     }
@@ -592,13 +746,15 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 for i in 1..p {
                     for (g, v) in self.theta(i, y).iter() {
                         let right = self.theta(p - i, (g.0, g.1));
-                        let ks: Vec<QMono> =
-                            right.keys().filter_map(|m| times(&g.2, &m.2)).collect();
+                        let ks: Vec<QMono> = right
+                            .iter()
+                            .filter_map(|(m, _)| times(&g.2, &m.2))
+                            .collect();
                         if ks.is_empty() {
                             continue;
                         }
-                        for (l, _) in v.iter_nonzero() {
-                            let r = self.exponents(y.1.0 - half_degree(g), l);
+                        for l in ones(v) {
+                            let r = self.products.exponents[(y.1.0 - half_degree(g)) as usize][l];
                             for &k in &ks {
                                 hit.extend(
                                     self.source.up(r, k).into_iter().map(|k| index[&(y, k)]),
@@ -672,7 +828,6 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
 
     /// Thread-seconds and work so far by step, and the terms of the $\theta_p$ in memory.
     pub fn report(&self) -> String {
-        use std::sync::atomic::Ordering::Relaxed;
         let mut out = String::from("theta:");
         let steps = ["seed terms", "pairs", "cells", "columns reduced", "solves"];
         for (name, [ns, work]) in steps.iter().zip(&self.stats) {
@@ -681,10 +836,11 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         }
         let mut sizes = vec![(0, 0, 0); self.max_p as usize + 1];
         for e in self.theta.iter() {
-            let n: usize = e.value().values().map(|v| v.iter_nonzero().count()).sum();
+            let n: usize = e.value().iter().map(|(_, v)| ones(v).count()).sum();
             let s = &mut sizes[e.key().0 as usize];
             *s = (s.0 + 1, s.1 + n, s.2.max(n));
         }
-        out + &format!(" (generators, terms, longest) by p {sizes:?}")
+        let table = self.products.bytes.load(Relaxed) as f64 / 1e9;
+        out + &format!(" {table:.1} GB products; (generators, terms, longest) by p {sizes:?}")
     }
 }
