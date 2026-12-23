@@ -57,6 +57,32 @@ the recursion and agree on every cell compared.
   * Check: all cells at stems 30 and 45; 863,233 pairs at stem 60; up to τ^6.
   * `KoszulLift::transport_prepared`.
 
+### The lift without the `Q_i`
+
+The transfer reads only the Q-free terms of `D`. Those at `τ^p` all come from `D_{2p+1}`; call
+them `θ_p`. In `A_C/(Q_0, Q_1, …)`, the doubled classical algebra with τ adjoined, `D² = 0` reads
+
+    d θ_p + θ_p d = Σ_{0<i<p} θ_i θ_{p-i},      θ_p : P_a → Γ_{2p} ⊗ P_{a-2p-1}.
+
+`Thetas` (`motivic_theta.rs`) solves this over the classical resolution, one monomial `γ_L` at a
+time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with starting values from
+`Orders`; adding `HPL_THETA_CHOOSE=` solves for those too, so that nothing comes from `Orders`.
+
+* **Starting values.** On `P_{2p+1}` the equation leaves a class in `H^{2p+1}(P; Γ_{2p})` free.
+  * For `p = 1` it is one-dimensional and `θ_1` is the nonzero class.
+  * For `p ≥ 2` the free classes sit near the top of the range solved through and vanish below it:
+    solved through stem 220, none is left for `θ_2` through stem 171 or `θ_3` through stem 123
+    (`motivic_theta_choices`).
+  * Not proved: that the choices never matter near the top. Adding classes (all or some, `p ≤ 5`)
+    left the generators and the differential unchanged at stems 120 and 140.
+* **Check.** The generators equal those of the recursion at stems 120, 140 and 160.
+
+| stem | CPU, `Orders` | CPU, `Thetas` | memory, `Orders` | memory, `Thetas` |
+|---|---|---|---|---|
+| 120 | 89 s | 39 s | 2.9 GB | 0.7 GB |
+| 140 | 663 s | 237 s | 12.9 GB | 2.3 GB |
+| 160 | 5,036 s | 1,131 s | 40.7 GB | 5.9 GB |
+
 ### The transfer
 
 Each `δ_e` maps the Cτ space `(a, u)` at level `k` to `(a + 2e + 1, u + e)` at level `k − 2e`.

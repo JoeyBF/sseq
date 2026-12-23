@@ -34,6 +34,17 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// The terms $\tau^p P(R) g$, given as $(R, g, p)$.
+    pub fn new(terms: Vec<(PackedXi, Gen, u32)>) -> Self {
+        let mut by_r: FxHashMap<PackedXi, Vec<(Gen, u32)>> = FxHashMap::default();
+        for (r, g, p) in terms {
+            by_r.entry(r).or_default().push((g, p));
+        }
+        let mut by_r: Vec<_> = by_r.into_iter().collect();
+        by_r.sort_unstable_by_key(|(r, _)| *r);
+        Self { by_r }
+    }
+
     /// The number of terms kept.
     pub fn len(&self) -> usize {
         self.by_r.iter().map(|(_, v)| v.len()).sum()
@@ -84,7 +95,7 @@ fn rdeg(r: PackedXi) -> i32 {
 }
 
 /// The sub-exponent vectors $R' \leq R$, packed.
-fn splits(r: PackedXi) -> Vec<PackedXi> {
+pub(crate) fn splits(r: PackedXi) -> Vec<PackedXi> {
     let mut out = vec![0];
     for (j, e) in unpack(r).into_iter().enumerate() {
         let unit = pack(&[vec![0; j], vec![1]].concat());
@@ -2490,6 +2501,25 @@ impl<'a> Orders<'a> {
     /// How many entries of $D$ are memoised.
     pub fn memo_len(&self) -> usize {
         self.memo.len()
+    }
+
+    /// The terms $P(R) g$ of $D_{2p+1}(x \otimes 1)$ at $\tau^p$ without any $Q_i$.
+    pub fn q_free(&self, p: u32, x: Classical) -> Vec<(PackedXi, Gen)> {
+        let g = (x.0, x.1, Default::default());
+        let t = gen_degree(&g);
+        let mut out = Vec::new();
+        for (g2, coef) in self.d(2 * p as usize + 1, g, p).iter() {
+            for (i, _) in coef.get(&p).into_iter().flat_map(|v| v.iter_nonzero()) {
+                let e = self
+                    .lift
+                    .algebra
+                    .basis_element_from_index(t - gen_degree(g2), i);
+                if e.q_part == 0 {
+                    out.push((pack(&e.p_part.iter().collect::<Vec<u32>>()), *g2));
+                }
+            }
+        }
+        out
     }
 
     /// The candidate $D_m(x \otimes \gamma_K)$ from $D_m(x \otimes 1)$: each term

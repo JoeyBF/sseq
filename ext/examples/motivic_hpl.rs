@@ -12,6 +12,7 @@ use ext::{
     },
     koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
+    motivic_theta::Thetas,
     save::ZarrSaveStore,
     tau_lift::Gen,
 };
@@ -104,6 +105,8 @@ struct Hpl<'a> {
     timers: [std::time::Duration; 3],
     /// The power of $\tau$ `orders` and `bases` are exact to.
     cap: u32,
+    /// With `HPL_THETA`, what gives the lift in place of `orders`.
+    thetas: Option<&'a Thetas<'a, SavedBackbone>>,
 }
 
 impl Hpl<'_> {
@@ -114,6 +117,17 @@ impl Hpl<'_> {
             self.orders.raise(cap);
             self.bases.clear();
             self.cap = cap;
+        }
+    }
+
+    /// $D(x \otimes 1)$ exact to $\tau^{\mathtt{pow}}$ for the classical generator `x`.
+    fn lifted(&self, x: (i32, (i32, u32)), pow: u32) -> Prepared {
+        match self.thetas {
+            Some(thetas) => thetas.prepared(x, pow),
+            None => {
+                let total = self.orders.total_to((x.0, x.1, Default::default()), pow);
+                self.lift.prepare_transport(&total, x, 1)
+            }
         }
     }
 
@@ -133,15 +147,14 @@ impl Hpl<'_> {
             .collect();
         need.sort_unstable();
         need.dedup();
-        let (orders, lift) = (&self.orders, self.lift);
+        let this = &*self;
         let start = Instant::now();
         let n = need.len();
         let made: Vec<_> = need
             .into_maybe_par_iter()
             .map(|(a, x)| {
                 let t = Instant::now();
-                let base = orders.total((a, x, Default::default()));
-                let made = Arc::new(lift.prepare_transport(&base, (a, x), 1));
+                let made = Arc::new(this.lifted((a, x), this.cap));
                 ((a, x), made, t.elapsed())
             })
             .collect();
@@ -379,8 +392,7 @@ impl Hpl<'_> {
         if let Some(b) = self.live.get(&x).filter(|b| b.1 >= pow) {
             return Arc::clone(&b.0);
         }
-        let total = self.orders.total_to((x.0, x.1, Default::default()), pow);
-        let b = Arc::new(self.lift.prepare_transport(&total, x, 1));
+        let b = Arc::new(self.lifted(x, pow));
         self.live.insert(x, (Arc::clone(&b), pow));
         b
     }
@@ -597,6 +609,24 @@ fn main() -> anyhow::Result<()> {
         v.into()
     };
     let act = |r, k| source.act(r, k);
+    // HPL_THETA=<p>: the lift from `Thetas`, seeded for powers of tau through p.
+    let theta_orders = Orders::new(&lift, &d1, 0).with_transport(&act);
+    let thetas = std::env::var("HPL_THETA").ok().map(|p| {
+        let p = p.parse().expect("HPL_THETA is a power of tau");
+        let mut thetas = Thetas::new(&theta_orders, &act, &sbb, p, top_t / 2);
+        // HPL_THETA_CHOOSE=[p:i,...]: starting values solved for, with these classes added.
+        if let Ok(flips) = std::env::var("HPL_THETA_CHOOSE") {
+            let flips: Vec<(u32, usize)> = flips
+                .split(',')
+                .filter_map(|f| f.split_once(':'))
+                .map(|(p, i)| (p.parse().unwrap(), i.parse().unwrap()))
+                .collect();
+            thetas
+                .choose(box_n, &flips)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        thetas
+    });
     let mut hpl = Hpl {
         q: &q,
         bb: &bb,
@@ -611,6 +641,7 @@ fn main() -> anyhow::Result<()> {
         transported: 0,
         timers: Default::default(),
         cap: first,
+        thetas: thetas.as_ref(),
     };
     eprintln!("lift setup: {:.1?}", begin.elapsed());
 
@@ -1324,6 +1355,9 @@ impl ChainSide {
             hpl.cap,
             hpl.source.act_stats()
         );
+        if let Some(thetas) = hpl.thetas {
+            eprintln!("  {}", thetas.report());
+        }
     }
 
     /// [`Self::sweep`] for every functional alive at the target of each `(key, e)` of `need`,

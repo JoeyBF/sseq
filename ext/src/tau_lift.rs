@@ -185,7 +185,7 @@ impl Backbone for Bar {
 }
 
 /// The halved degree of a monomial in the $v_i$.
-fn qdeg(k: &QMono) -> i32 {
+pub(crate) fn qdeg(k: &QMono) -> i32 {
     k.iter()
         .enumerate()
         .map(|(i, &e)| e as i32 * v_degree(i))
