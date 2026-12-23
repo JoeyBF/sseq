@@ -186,6 +186,7 @@ pub mod koszul_lift;
 pub mod lift;
 pub mod motivic_lift;
 pub mod motivic_products;
+pub mod motivic_resolution;
 pub mod motivic_sphere;
 pub mod motivic_theta;
 pub mod novikov_lift;

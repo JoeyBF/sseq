@@ -88,7 +88,12 @@ impl<B: Backbone + Sync> MotivicLift<B> for Thetas<'_, B> {
         (1, 0)
     }
 
-    fn composite(&self) -> Vec<(Factor<'_, B>, Factor<'_, B>)> {
+    fn composite(
+        &self,
+    ) -> Vec<(
+        Factor<'_, dyn MotivicLift<B> + '_>,
+        Factor<'_, dyn MotivicLift<B> + '_>,
+    )> {
         vec![(Factor::This, Factor::This)]
     }
 
@@ -398,7 +403,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use algebra::{Algebra, MilnorAlgebra};
@@ -424,7 +429,7 @@ mod tests {
         check: impl FnOnce(&Thetas<'_, Resolved<'_, SmallResolution>>),
     ) {
         let max_t = (max_n + max_s) / 2 + 3;
-        let res = resolve(max_s + 3, max_t);
+        let res = resolve(MilnorAlgebra::new(TWO, false), max_s + 3, max_t);
         let bb = Resolved(&res);
         let source = D1Source::new(&bb, max_s + 2, 2 * max_t);
         let max_p = (max_s / 2) as u32;
@@ -437,14 +442,34 @@ mod tests {
         check(&thetas);
     }
 
-    type SmallResolution = Resolution<FiniteChainComplex<algebra::module::FDModule<MilnorAlgebra>>>;
+    pub(crate) type SmallResolution =
+        Resolution<FiniteChainComplex<algebra::module::FDModule<MilnorAlgebra>>>;
 
-    /// The classical sphere through a few degrees.
-    fn resolve(max_s: i32, max_t: i32) -> SmallResolution {
-        let unit = Arc::new(crate::algebraic_novikov::unit_module());
-        let res = Resolution::new(Arc::new(FiniteChainComplex::ccdz(unit)));
+    /// The resolution of $\mathbb{F}_2$ over `algebra` through a few degrees.
+    pub(crate) fn resolve(algebra: MilnorAlgebra, max_s: i32, max_t: i32) -> SmallResolution {
+        let mut unit = bivec::BiVec::new(0);
+        unit.push(1);
+        let unit = algebra::module::FDModule::new(Arc::new(algebra), "F2".into(), unit);
+        let res = Resolution::new(Arc::new(FiniteChainComplex::ccdz(Arc::new(unit))));
         res.compute_through_bidegree(Bidegree::s_t(max_s, max_t));
         res
+    }
+
+    /// The generators of the motivic $E_2$ page through [`MAX_N`] and [`MAX_S`], as
+    /// `(n, s, w, order)`, sorted, with 0 for no torsion.
+    pub(crate) fn page() -> Vec<(i32, i32, i32, i32)> {
+        let mut out: Vec<_> = include_str!("../tests/data/motivic_e2_stem_30.csv")
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let v: Vec<i32> = (line.split(','))
+                    .map(|x| if x == "free" { 0 } else { x.parse().unwrap() })
+                    .collect();
+                (v[0], v[1], v[2], v[3])
+            })
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// The terms $P(R) g$ of $X_p(x \otimes 1)$.
@@ -563,7 +588,12 @@ mod tests {
             (self.class.0, self.class.1.0)
         }
 
-        fn composite(&self) -> Vec<(Factor<'_, B>, Factor<'_, B>)> {
+        fn composite(
+            &self,
+        ) -> Vec<(
+            Factor<'_, dyn MotivicLift<B> + '_>,
+            Factor<'_, dyn MotivicLift<B> + '_>,
+        )> {
             let theta = self.thetas.lift();
             vec![
                 (Factor::This, Factor::Other(theta)),
@@ -684,21 +714,9 @@ mod tests {
     fn homology_is_motivic_ext() {
         with_thetas((MAX_N, MAX_S), |thetas| {
             let found = homology(thetas, (MAX_N, MAX_S));
-            let mut expected: Vec<(i32, i32, i32, i32)> =
-                include_str!("../tests/data/motivic_e2_stem_30.csv")
-                    .lines()
-                    .skip(1)
-                    .map(|line| {
-                        let v: Vec<i32> = (line.split(','))
-                            .map(|x| if x == "free" { 0 } else { x.parse().unwrap() })
-                            .collect();
-                        (v[0], v[1], v[2], v[3])
-                    })
-                    .collect();
-            expected.sort_unstable();
-            assert_eq!(found, expected);
+            assert_eq!(found, page());
 
-            let classical = resolve(MAX_S, MAX_N + MAX_S);
+            let classical = resolve(MilnorAlgebra::new(TWO, false), MAX_S, MAX_N + MAX_S);
             for n in 0..=MAX_N {
                 for s in 0..=MAX_S {
                     let free = (found.iter()).filter(|c| (c.0, c.1, c.3) == (n, s, 0));

@@ -474,12 +474,13 @@ pub struct Values {
     pub(crate) cells: DashMap<(u32, Gen), Arc<Elt>>,
 }
 
-/// A factor of a term of [`MotivicLift::composite`].
-pub enum Factor<'l, B> {
+/// A factor of a term of [`MotivicLift::composite`] or
+/// [`LinearLift::composite`](crate::motivic_resolution::LinearLift::composite).
+pub enum Factor<'l, L: ?Sized> {
     /// The lift the equation is for.
     This,
     /// One known without it.
-    Other(&'l (dyn MotivicLift<B> + 'l)),
+    Other(&'l L),
 }
 
 /// A series $X = \sum \tau^p X_p$ of maps
@@ -513,7 +514,12 @@ pub trait MotivicLift<B: Backbone + Sync>: Sync {
     /// The pairs $(L, R)$, in the order they are applied. One is `This` followed by the
     /// differential of the target, and any other with `This` second has the differential of the
     /// source first.
-    fn composite(&self) -> Vec<(Factor<'_, B>, Factor<'_, B>)>;
+    fn composite(
+        &self,
+    ) -> Vec<(
+        Factor<'_, dyn MotivicLift<B> + '_>,
+        Factor<'_, dyn MotivicLift<B> + '_>,
+    )>;
 
     /// $X_p(x \otimes 1)$, if it is not to be solved for. Asked only where the target has
     /// filtration at least zero, and must answer where it is zero.
@@ -522,7 +528,10 @@ pub trait MotivicLift<B: Backbone + Sync>: Sync {
 
 impl<'l, B: Backbone + Sync> dyn MotivicLift<B> + 'l {
     /// The lift `factor` stands for.
-    pub(crate) fn factor<'s>(&'s self, factor: &Factor<'s, B>) -> &'s (dyn MotivicLift<B> + 's) {
+    pub(crate) fn factor<'s>(
+        &'s self,
+        factor: &Factor<'s, dyn MotivicLift<B> + 's>,
+    ) -> &'s (dyn MotivicLift<B> + 's) {
         match factor {
             Factor::This => self,
             Factor::Other(lift) => *lift,

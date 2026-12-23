@@ -1259,7 +1259,7 @@ where
     dims
 }
 
-/// $\mathrm{Ext}_{A/\tau}(\mathbb{F}_2)$ by resolving over $A/\tau$ with Nassau's algorithm, keyed by
+/// $\mathrm{Ext}_{A/\tau}(\mathbb{F}_2)$ by resolving over $A/\tau$, keyed by
 /// (stem, s). This is the reference [`ctau_e2`] is checked against.
 pub fn ctau_e2_direct(max_n: i32, max_s: i32) -> BTreeMap<(i32, i32), usize> {
     use algebra::milnor_algebra::MilnorProfile;
@@ -1271,7 +1271,9 @@ pub fn ctau_e2_direct(max_n: i32, max_s: i32) -> BTreeMap<(i32, i32), usize> {
     let mut graded = BiVec::new(0);
     graded.push(1);
     let module = FDModule::new(algebra, "F2".into(), graded);
-    let res = crate::nassau::Resolution::new(Arc::new(module));
+    let cc: crate::chain_complex::FiniteChainComplex<_> =
+        crate::chain_complex::FiniteChainComplex::ccdz(Arc::new(module));
+    let res = crate::resolution::Resolution::new(Arc::new(cc));
     res.compute_through_stem(Bidegree::n_s(max_n, max_s));
     let mut out = BTreeMap::new();
     for b in res.iter_stem() {
