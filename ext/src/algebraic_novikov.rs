@@ -121,41 +121,51 @@ pub(crate) fn chi_table(max_degree: i32) -> FxHashMap<PackedXi, Vec<PackedXi>> {
         .collect();
     let algebra = MilnorAlgebra::new(fp::prime::TWO, false);
     algebra.compute_basis(max_degree);
-    let pairs: Vec<Vec<(PackedXi, PackedXi)>> = (0..=max_degree)
+    // The highest degrees hold most of the work, so the parallelism is over basis elements.
+    let labels: Vec<(i32, usize)> = (0..=max_degree)
+        .flat_map(|d| (0..algebra.dimension(d)).map(move |idx| (d, idx)))
+        .collect();
+    let pairs: Vec<(i32, PackedXi, Vec<PackedXi>)> = labels
         .into_maybe_par_iter()
-        .map(|d| {
-            let mut pairs = Vec::new();
-            for idx in 0..algebra.dimension(d) {
-                let r: Vec<u32> = algebra
-                    .basis_element_from_index(d, idx)
-                    .p_part
-                    .iter()
-                    .collect();
-                let mut poly: Vec<PackedXi> = vec![0];
-                for (j, &e) in r.iter().enumerate() {
-                    for bit in 0..32 {
-                        if e >> bit & 1 == 1 {
-                            let mut next = Vec::with_capacity(poly.len() * chi_xi[j + 1].len());
-                            for &x in &poly {
-                                for &y in &chi_xi[j + 1] {
-                                    next.push(x + (y << bit));
-                                }
+        .map(|(d, idx)| {
+            let r: Vec<u32> = algebra
+                .basis_element_from_index(d, idx)
+                .p_part
+                .iter()
+                .collect();
+            let mut poly: Vec<PackedXi> = vec![0];
+            for (j, &e) in r.iter().enumerate() {
+                for bit in 0..32 {
+                    if e >> bit & 1 == 1 {
+                        let mut next = Vec::with_capacity(poly.len() * chi_xi[j + 1].len());
+                        for &x in &poly {
+                            for &y in &chi_xi[j + 1] {
+                                next.push(x + (y << bit));
                             }
-                            poly = odd_terms(next);
                         }
+                        poly = odd_terms(next);
                     }
                 }
-                let packed_r = pack(&r);
-                pairs.extend(poly.into_iter().map(|m| (m, packed_r)));
             }
-            pairs
+            (d, pack(&r), poly)
         })
         .collect();
-    let mut chi: FxHashMap<PackedXi, Vec<PackedXi>> = FxHashMap::default();
-    for (m, r) in pairs.into_iter().flatten() {
-        chi.entry(m).or_default().push(r);
-    }
-    chi
+    // chi keeps the degree, so the table is a union over degrees.
+    let by_degree: Vec<FxHashMap<PackedXi, Vec<PackedXi>>> = pairs
+        .chunk_by(|a, b| a.0 == b.0)
+        .collect::<Vec<_>>()
+        .into_maybe_par_iter()
+        .map(|pairs| {
+            let mut chi: FxHashMap<PackedXi, Vec<PackedXi>> = FxHashMap::default();
+            for (_, r, poly) in pairs {
+                for &m in poly {
+                    chi.entry(m).or_default().push(*r);
+                }
+            }
+            chi
+        })
+        .collect();
+    by_degree.into_iter().flatten().collect()
 }
 
 /// [`chi_table`], built once per `max_degree` and shared by every caller in the process.

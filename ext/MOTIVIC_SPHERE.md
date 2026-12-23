@@ -77,13 +77,19 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
     (`motivic_theta_choices`).
   * Not proved: that the choices never matter near the top. Adding classes (all or some, `p ≤ 5`)
     left the generators and the differential unchanged at stems 120 and 140.
-* **Check.** The generators equal those of the recursion at stems 120, 140, 160 and 200.
+* **Check.** The generators equal those of the recursion at stems 120, 140, 160, 200 and 220.
+* **Products.** The same `P(R) P(S)` recur about 200 times at stem 160 and 800 at stem 200, so each
+  is computed once and applied as an XOR (`Products`). All of them take 0.3 GB at stem 160, 7.5 GB at
+  220 and 208 GB at 300; past `MAX_TABLE` the rest are computed as they are needed.
+* **`δ_1`.** With `HPL_CHAIN_SIDE=1` and no `HPL_D3`, step 1 of the transfer comes from `θ_1`. It
+  gives the same differential, entry for entry, as `motivic_d3_ctau` at stems 120 and 160.
 
 | stem | CPU, `Orders` | CPU, `Thetas` | memory, `Orders` | memory, `Thetas` |
 |---|---|---|---|---|
-| 120 | 89 s | 22 s | 2.9 GB | 0.6 GB |
-| 140 | 663 s | 105 s | 12.9 GB | 1.8 GB |
-| 160 | 5,036 s | 355 s | 40.7 GB | 4.2 GB |
+| 120 | 89 s | 12 s | 2.9 GB | 0.8 GB |
+| 140 | 663 s | 42 s | 12.9 GB | 1.7 GB |
+| 160 | 5,036 s | 105 s | 40.7 GB | 5.4 GB |
+| 220 | 8.55M s | 4,490 s | 727 GB | 56 GB |
 
 ### The transfer
 
@@ -254,7 +260,14 @@ This writes `generators.csv` (`n,s,w,order`, with `order` empty for τ-free). Be
 the transferred complex (`cells.csv`, `delta.csv`, `caps.csv` as `h,t,power`). `HPL_COMPLEX=<out
 dir>` redoes the persistence from that complex.
 
-With `d_3` from the faster run, for stem `N`:
+The same page by the lift without the `Q_i`, which is far faster:
+
+```
+HPL_THETA=8 HPL_THETA_CHOOSE= HPL_CHAIN_SIDE=1 RANKS=... \
+    target/release/examples/motivic_hpl <save copy> <N> 1 <out dir>
+```
+
+With `d_3` from `motivic_d3_ctau`, for stem `N`:
 
 ```
 D3_TWISTED=1 DELTA_OUT=d3.csv target/release/examples/motivic_d3_ctau <save copy> <N + 1> ranks.csv

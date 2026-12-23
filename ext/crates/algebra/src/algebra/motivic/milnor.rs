@@ -627,6 +627,10 @@ pub fn enum_basis(target: i32) -> Vec<Dual<Monomial>> {
         .max()
         .unwrap_or(0);
 
+    // The exponent of the last generator is forced by the others, so it is xi_1, the smallest that
+    // can be repeated.
+    gens.sort_unstable_by_key(|&(is_tau, index, deg)| (!is_tau && index == 1, -deg));
+
     let mut out = Vec::new();
     let mut e = 0u32;
     let mut r = vec![0u32; r_len];
@@ -652,6 +656,14 @@ fn enum_basis_dfs(
         return;
     }
     let (is_tau, index, deg) = gens[idx];
+    if idx + 1 == gens.len() && !is_tau {
+        if rem % deg == 0 {
+            r[index] = (rem / deg) as u32;
+            enum_basis_dfs(gens, idx + 1, 0, e, r, out);
+            r[index] = 0;
+        }
+        return;
+    }
     let max_mult = if is_tau { 1 } else { rem / deg };
     for m in 0..=max_mult {
         if m * deg > rem {

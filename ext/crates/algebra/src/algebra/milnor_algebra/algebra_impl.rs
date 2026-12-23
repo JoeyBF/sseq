@@ -66,7 +66,7 @@ impl<F: MilnorShape> Algebra for MilnorAlgebraInner<F> {
         } else {
             // Populate hash map for non-seqno-applicable cases
             self.basis_element_to_index_map
-                .extend(max_degree as usize, |d| {
+                .maybe_par_extend(max_degree as usize, |d| {
                     let mut map = HashMap::default();
                     let dim = self.dimension(d as i32);
                     map.reserve(dim);

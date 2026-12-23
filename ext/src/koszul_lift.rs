@@ -178,8 +178,6 @@ impl KoszulLift {
     ) -> Self {
         let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
         algebra.compute_basis(max_t);
-        let engine = MotivicMilnorAlgebra::new();
-        engine.compute_basis(max_t);
 
         let source = D1Source::new(res, max_h, max_t);
         let max_d = max_t / 2;
@@ -293,6 +291,8 @@ impl KoszulLift {
         if build != Build::Full {
             return lift;
         }
+        let engine = MotivicMilnorAlgebra::new();
+        engine.compute_basis(max_t);
 
         // W(g): the τ-part of the A_C products along D_1 D_1.
         let p_index = |algebra: &MilnorAlgebra, r: PackedXi| -> (i32, usize) {

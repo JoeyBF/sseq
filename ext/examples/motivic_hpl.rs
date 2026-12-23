@@ -874,7 +874,14 @@ fn main() -> anyhow::Result<()> {
         eprintln!("delta_1 from {from}: {read} entries, missing {missing:?}");
     } else {
         let all: Vec<usize> = (0..elems.len()).collect();
-        transfer(&mut hpl, &mut cols, &all, &|_| first);
+        if let Some(dual) = &dual {
+            let powers = vec![first; elems.len()];
+            chains.transfer(
+                &mut hpl, dual, &elems, &id, n_e1, &all, 1, &powers, &mut cols,
+            );
+        } else {
+            transfer(&mut hpl, &mut cols, &all, &|_| first);
+        }
     }
     for round in 0.. {
         let delta: Vec<(u32, u32, u32)> = cols
@@ -991,7 +998,9 @@ fn main() -> anyhow::Result<()> {
         );
         let powers = ecap.clone();
         if let Some(dual) = &dual {
-            chains.transfer(&mut hpl, dual, &elems, &id, n_e1, &xs, &powers, &mut cols);
+            chains.transfer(
+                &mut hpl, dual, &elems, &id, n_e1, &xs, 2, &powers, &mut cols,
+            );
         } else {
             transfer(&mut hpl, &mut cols, &xs, &|x| powers[x]);
         }
@@ -1324,8 +1333,8 @@ struct ChainSide {
 }
 
 impl ChainSide {
-    /// The columns of D on the elements `xs` to the powers `cap`: their $\delta_1$ kept, the
-    /// powers from 2 on computed by [`Self::values`], raising the lift as the powers need.
+    /// The columns of D on the elements `xs` to the powers `cap`: the powers below `low` kept,
+    /// the others computed by [`Self::values`], raising the lift as the powers need.
     #[allow(clippy::too_many_arguments)]
     fn transfer(
         &mut self,
@@ -1335,6 +1344,7 @@ impl ChainSide {
         id: &FxHashMap<(i32, i32, u32, i32), u32>,
         n_e1: i32,
         xs: &[usize],
+        low: u32,
         cap: &[u32],
         cols: &mut [Vec<(u32, u32)>],
     ) {
@@ -1351,7 +1361,7 @@ impl ChainSide {
                     continue;
                 }
                 let reach = hpl.keys(a, u, k, cap[x]).len() as u32;
-                for e in 2..=reach {
+                for e in low..=reach {
                     by_cap.entry(cap[x]).or_default().push(((a, u, k), e));
                 }
             }
@@ -1365,9 +1375,10 @@ impl ChainSide {
                 self.sweep_all(hpl, dual, &need);
             }
         }
+        eprintln!("  swept in {:.1?}", start.elapsed());
         for x in xs {
             let (a, u, i, k) = elems[x];
-            cols[x].retain(|&(_, e)| e == 1);
+            cols[x].retain(|&(_, e)| e < low);
             if 2 * u - a < 1 {
                 continue;
             }
@@ -1383,7 +1394,7 @@ impl ChainSide {
                 .iter()
                 .copied()
                 .collect();
-            for e in 2..=reach {
+            for e in low..=reach {
                 let (tk, ta, tu) = (k - 2 * e as i32, a + 2 * e as i32 + 1, u + e as i32);
                 let vals = self.values(hpl, dual, (a, u, k), e, &u0);
                 for t in self.towers(hpl, dual, (ta, tu, tk), &vals) {
