@@ -12,7 +12,7 @@ use ext::{
     },
     koszul_lift::{Build, D1Source, D1Terms, KoszulLift, Orders, Prepared},
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
-    motivic_theta::{Start, Thetas},
+    motivic::tensored::theta::{Start, Thetas},
     save::ZarrSaveStore,
     tau_lift::Gen,
 };

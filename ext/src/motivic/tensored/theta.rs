@@ -13,9 +13,11 @@ use rustc_hash::FxHashMap;
 use crate::{
     algebraic_novikov::QMono,
     koszul_lift::{Classical, D1Source, Orders, Prepared},
-    motivic_lift::{
-        Context, Elt, Factor, MotivicLift, Sum, Values, collect, half_degree, monomials, ones,
-        times,
+    motivic::{
+        lift::Factor,
+        tensored::doubled::{
+            Context, DoubledLift, Elt, Sum, Values, collect, half_degree, monomials, ones, times,
+        },
     },
     tau_lift::Backbone,
 };
@@ -46,12 +48,13 @@ pub struct Thetas<'a, B> {
     context: Context<'a, B>,
     values: Values,
     start: Start<'a>,
-    /// By $p$, for [`Start::Solved`], filled by [`Self::prepare`].
-    solved: Vec<OnceLock<FxHashMap<Classical, Arc<Elt>>>>,
+    /// By $p$, for [`Start::Solved`], filled by [`Self::prepare`], with the largest degree they are
+    /// known in.
+    solved: Vec<OnceLock<(i32, FxHashMap<Classical, Arc<Elt>>)>>,
     max_p: u32,
 }
 
-impl<B: Backbone + Sync> MotivicLift<B> for Thetas<'_, B> {
+impl<B: Backbone + Sync> DoubledLift<B> for Thetas<'_, B> {
     fn context(&self) -> &Context<'_, B> {
         &self.context
     }
@@ -67,8 +70,8 @@ impl<B: Backbone + Sync> MotivicLift<B> for Thetas<'_, B> {
     fn composite(
         &self,
     ) -> Vec<(
-        Factor<'_, dyn MotivicLift<B> + '_>,
-        Factor<'_, dyn MotivicLift<B> + '_>,
+        Factor<'_, dyn DoubledLift<B> + '_>,
+        Factor<'_, dyn DoubledLift<B> + '_>,
     )> {
         vec![(Factor::This, Factor::This)]
     }
@@ -91,7 +94,8 @@ impl<B: Backbone + Sync> MotivicLift<B> for Thetas<'_, B> {
             }),
             Start::Solved { .. } => (x.0 == 2 * p as i32 + 1).then(|| {
                 let values = self.solved[p as usize].get();
-                let values = values.expect("prepare comes first");
+                let (max_t, values) = values.expect("prepare comes first");
+                assert!(x.1.0 <= *max_t, "no starting value on {x:?} at tau^{p}");
                 values.get(&x).cloned().unwrap_or_default()
             }),
         }
@@ -116,8 +120,8 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         }
     }
 
-    /// The methods of a [`MotivicLift`].
-    pub fn lift(&self) -> &(dyn MotivicLift<B> + '_) {
+    /// The methods of a [`DoubledLift`].
+    pub fn lift(&self) -> &(dyn DoubledLift<B> + '_) {
         self
     }
 
@@ -234,7 +238,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 .into_iter()
                 .map(|(x, e)| (x, Arc::new(collect(e))))
                 .collect();
-            let _ = self.solved[p as usize].set(values);
+            let _ = self.solved[p as usize].set((max_t, values));
         }
     }
 
@@ -434,7 +438,7 @@ pub(crate) mod tests {
     /// The generators of the motivic $E_2$ page through [`MAX_N`] and [`MAX_S`], as
     /// `(n, s, w, order)`, sorted, with 0 for no torsion.
     pub(crate) fn page() -> Vec<(i32, i32, i32, i32)> {
-        let mut out: Vec<_> = include_str!("../tests/data/motivic_e2_stem_30.csv")
+        let mut out: Vec<_> = include_str!("../../../tests/data/motivic_e2_stem_30.csv")
             .lines()
             .skip(1)
             .map(|line| {
@@ -450,7 +454,7 @@ pub(crate) mod tests {
 
     /// The terms $P(R) g$ of $X_p(x \otimes 1)$.
     fn terms<B: Backbone + Sync>(
-        lift: &dyn MotivicLift<B>,
+        lift: &dyn DoubledLift<B>,
         p: u32,
         x: Classical,
     ) -> Vec<(PackedXi, Gen)> {
@@ -466,7 +470,7 @@ pub(crate) mod tests {
     /// The equation of `lift` at $\tau^p$ on `x`, multiplied out one term at a time without the
     /// tables the solver reads.
     fn equation<B: Backbone + Sync>(
-        lift: &dyn MotivicLift<B>,
+        lift: &dyn DoubledLift<B>,
         p: u32,
         x: Classical,
     ) -> FxHashSet<(PackedXi, Gen)> {
@@ -514,7 +518,7 @@ pub(crate) mod tests {
     /// Checks the equation of `lift` on every generator of stem at most `max_n` and filtration
     /// at most `max_a`, and returns the number of terms at each power of $\tau$ through `max_p`.
     fn check_equation<B: Backbone + Sync>(
-        lift: &dyn MotivicLift<B>,
+        lift: &dyn DoubledLift<B>,
         (max_n, max_a): (i32, i32),
         max_p: u32,
     ) -> Vec<usize> {
@@ -551,7 +555,7 @@ pub(crate) mod tests {
         values: Values,
     }
 
-    impl<B: Backbone + Sync> MotivicLift<B> for Multiplication<'_, B> {
+    impl<B: Backbone + Sync> DoubledLift<B> for Multiplication<'_, B> {
         fn context(&self) -> &Context<'_, B> {
             self.thetas.context()
         }
@@ -567,8 +571,8 @@ pub(crate) mod tests {
         fn composite(
             &self,
         ) -> Vec<(
-            Factor<'_, dyn MotivicLift<B> + '_>,
-            Factor<'_, dyn MotivicLift<B> + '_>,
+            Factor<'_, dyn DoubledLift<B> + '_>,
+            Factor<'_, dyn DoubledLift<B> + '_>,
         )> {
             let theta = self.thetas.lift();
             vec![
@@ -600,7 +604,7 @@ pub(crate) mod tests {
                 values: Values::default(),
             };
             let (one, all) = (make(), make());
-            let (one, all): (&dyn MotivicLift<_>, &dyn MotivicLift<_>) = (&one, &all);
+            let (one, all): (&dyn DoubledLift<_>, &dyn DoubledLift<_>) = (&one, &all);
             let nonzero = check_equation(one, (50, 15), 5);
             assert!(nonzero[..3].iter().all(|&n| n > 0), "vacuous: {nonzero:?}");
             let xs: Vec<Classical> = (one.values().base.iter()).map(|e| e.key().1).collect();

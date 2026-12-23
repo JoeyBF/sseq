@@ -12,20 +12,19 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     algebraic_novikov::QMono,
-    koszul_lift::{Classical, gen_degree},
-    motivic_lift::{
-        Context, Elt, Factor, MotivicLift, Sum, Values, collect, half_degree, monomials, ones,
+    koszul_lift::Classical,
+    motivic::tensored::theta::Thetas,
+    motivic::{
+        lift::Factor,
+        tensored::doubled::{
+            Context, DoubledLift, Elt, Sum, Values, collect, half_degree, monomials, ones,
+        },
     },
-    motivic_theta::Thetas,
-    tau_lift::{Backbone, Gen},
+    tau_lift::Backbone,
 };
 
 /// The map $\Phi = \sum \tau^p \Phi_p$ from $\Gamma \otimes P_\bullet$ to itself for a classical
 /// cocycle on $P_s$, with $\Phi_p \colon P_a \to \Gamma_{2p} \otimes P_{a - 2p - s}$.
-///
-/// The cocycles of $\mathrm{Ext}_{A_\mathbb{C}}$ that this covers are those on cells $x \otimes 1$:
-/// one on $x \otimes \gamma_K$ with $K \neq 0$, like that of $h_0$, gives a map that takes factors
-/// off $\Gamma$ and so is not the extension of its values on these cells.
 pub struct CellMap<'a, B> {
     thetas: &'a Thetas<'a, B>,
     /// The generators the cocycle is a sum of, all in one bidegree.
@@ -47,8 +46,8 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
         }
     }
 
-    /// The methods of a [`MotivicLift`].
-    pub fn lift(&self) -> &(dyn MotivicLift<B> + '_) {
+    /// The methods of a [`DoubledLift`].
+    pub fn lift(&self) -> &(dyn DoubledLift<B> + '_) {
         self
     }
 
@@ -187,23 +186,9 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
         }
         Ok(free)
     }
-
-    /// The constant terms $\tau^p g'$ on a cell.
-    pub fn constants(&self, g: Gen) -> Vec<(Gen, u32)> {
-        let (s, t) = self.shift();
-        let mut out = Vec::new();
-        for p in 0..=(g.0 - s).max(0) as u32 / 2 {
-            for &(g2, _) in self.lift().on_cell(p, g).iter() {
-                if gen_degree(&g2) == gen_degree(&g) - 2 * t {
-                    out.push((g2, p));
-                }
-            }
-        }
-        out
-    }
 }
 
-impl<B: Backbone + Sync> MotivicLift<B> for CellMap<'_, B> {
+impl<B: Backbone + Sync> DoubledLift<B> for CellMap<'_, B> {
     fn context(&self) -> &Context<'_, B> {
         self.thetas.context()
     }
@@ -219,8 +204,8 @@ impl<B: Backbone + Sync> MotivicLift<B> for CellMap<'_, B> {
     fn composite(
         &self,
     ) -> Vec<(
-        Factor<'_, dyn MotivicLift<B> + '_>,
-        Factor<'_, dyn MotivicLift<B> + '_>,
+        Factor<'_, dyn DoubledLift<B> + '_>,
+        Factor<'_, dyn DoubledLift<B> + '_>,
     )> {
         let theta = self.thetas.lift();
         vec![

@@ -19,6 +19,7 @@ use sseq::coordinates::Bidegree;
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
     koszul_lift::{Acting, Classical, D1Source},
+    motivic::lift::Factor,
     nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
 };
@@ -499,15 +500,6 @@ pub struct Values {
     pub(crate) cells: DashMap<(u32, Gen), Arc<Elt>>,
 }
 
-/// A factor of a term of [`MotivicLift::composite`] or
-/// [`LinearLift::composite`](crate::motivic_resolution::LinearLift::composite).
-pub enum Factor<'l, L: ?Sized> {
-    /// The lift the equation is for.
-    This,
-    /// One known without it.
-    Other(&'l L),
-}
-
 /// A series $X = \sum \tau^p X_p$ of maps
 /// $X_p \colon P_a \to \Gamma_{2p} \otimes P'_{a - 2p - s}$ on the classical resolutions, extended
 /// to $\Gamma \otimes P$ by the Cartan formula, that solves an equation $\sum L R = 0$ over pairs of
@@ -525,8 +517,8 @@ pub enum Factor<'l, L: ?Sized> {
 /// and of $X_p$ in lower filtration. Where $P'$ has filtration zero there is no differential to
 /// invert, and [`Self::given`] must supply values for which the equation can be solved further up.
 ///
-/// The methods that solve it are on `dyn MotivicLift<B>`.
-pub trait MotivicLift<B: Backbone + Sync>: Sync {
+/// The methods that solve it are on `dyn DoubledLift<B>`.
+pub trait DoubledLift<B: Backbone + Sync>: Sync {
     /// What this shares with the other lifts into its target.
     fn context(&self) -> &Context<'_, B>;
 
@@ -542,8 +534,8 @@ pub trait MotivicLift<B: Backbone + Sync>: Sync {
     fn composite(
         &self,
     ) -> Vec<(
-        Factor<'_, dyn MotivicLift<B> + '_>,
-        Factor<'_, dyn MotivicLift<B> + '_>,
+        Factor<'_, dyn DoubledLift<B> + '_>,
+        Factor<'_, dyn DoubledLift<B> + '_>,
     )>;
 
     /// $X_p(x \otimes 1)$, if it is not to be solved for. Asked only where the target has
@@ -551,12 +543,12 @@ pub trait MotivicLift<B: Backbone + Sync>: Sync {
     fn given(&self, p: u32, x: Classical) -> Option<Arc<Elt>>;
 }
 
-impl<'l, B: Backbone + Sync> dyn MotivicLift<B> + 'l {
+impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
     /// The lift `factor` stands for.
     pub(crate) fn factor<'s>(
         &'s self,
-        factor: &Factor<'s, dyn MotivicLift<B> + 's>,
-    ) -> &'s (dyn MotivicLift<B> + 's) {
+        factor: &Factor<'s, dyn DoubledLift<B> + 's>,
+    ) -> &'s (dyn DoubledLift<B> + 's) {
         match factor {
             Factor::This => self,
             Factor::Other(lift) => *lift,
@@ -652,7 +644,7 @@ impl<'l, B: Backbone + Sync> dyn MotivicLift<B> + 'l {
     }
 
     /// The differential of the target.
-    fn target_differential(&self) -> &(dyn MotivicLift<B> + '_) {
+    fn target_differential(&self) -> &(dyn DoubledLift<B> + '_) {
         (self.composite().iter())
             .find_map(|(l, r)| matches!(l, Factor::This).then(|| self.factor(r)))
             .expect("This followed by the differential of the target")
@@ -660,7 +652,7 @@ impl<'l, B: Backbone + Sync> dyn MotivicLift<B> + 'l {
 
     /// The part at $\tau^p$ of the equation on `x`, without the differential of $X_p(x)$.
     fn composites(&self, p: u32, x: Classical) -> Sum {
-        let mut jobs: Vec<(&dyn MotivicLift<B>, u32, i32, Arc<Elt>)> = Vec::new();
+        let mut jobs: Vec<(&dyn DoubledLift<B>, u32, i32, Arc<Elt>)> = Vec::new();
         for (l, r) in &self.composite() {
             let known = if matches!(l, Factor::This) { p } else { p + 1 };
             let (l, r) = (self.factor(l), self.factor(r));

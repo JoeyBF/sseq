@@ -3,7 +3,7 @@
 use ext::{
     koszul_lift::D1Source,
     motivic_sphere::SavedBackbone,
-    motivic_theta::{Start, Thetas},
+    motivic::tensored::theta::{Start, Thetas},
 };
 
 /// Usage: `motivic_theta_choices <save copy> <max stem> <max p>`. Prints [`Thetas::choices`] for

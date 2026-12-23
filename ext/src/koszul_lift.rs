@@ -1749,7 +1749,7 @@ impl KoszulLift {
 /// What [`KoszulLift::new_box`] builds beyond the generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Build {
-    /// Nothing, for a lift whose terms all come from [`crate::motivic_theta::Thetas`].
+    /// Nothing, for a lift whose terms all come from [`crate::motivic::tensored::theta::Thetas`].
     Unused,
     /// Only the algebra and its tables, for [`KoszulLift::delta1_on`] with a [`D1Source`].
     Bare,
