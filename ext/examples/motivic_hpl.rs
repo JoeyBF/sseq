@@ -103,6 +103,8 @@ struct Hpl<'a> {
     /// Wall time in computing $D(x \otimes 1)$ for classical generators, in transporting it to
     /// cells, and in sorting the transported terms into tables.
     timers: [std::time::Duration; 3],
+    /// The classical differential of each generator, for $\delta_0^T$ by [`Self::push_ready`].
+    classical: dashmap::DashMap<(i32, (i32, u32)), Arc<Prepared>, rustc_hash::FxBuildHasher>,
     /// The power of $\tau$ `orders` and `bases` are exact to.
     cap: u32,
     /// With `HPL_THETA`, what gives the lift in place of `orders`.
@@ -389,6 +391,14 @@ impl Hpl<'_> {
     /// or computed into `live`. No lock is held while it is computed, so two threads may both
     /// compute it.
     fn base(&self, x: (i32, (i32, u32)), pow: u32) -> Arc<Prepared> {
+        if pow == 0 {
+            if let Some(b) = self.classical.get(&x) {
+                return Arc::clone(&b);
+            }
+            let b = Arc::new(self.source.classical(x));
+            self.classical.insert(x, Arc::clone(&b));
+            return b;
+        }
         if let Some(b) = self.bases.get(&x) {
             return Arc::clone(b);
         }
@@ -446,8 +456,52 @@ impl Hpl<'_> {
         out
     }
 
+    /// $h^T$ at `key` of a chain of filtration `a - 1`: the coordinates $q$ of `key` with
+    /// $\langle$ `v`, $h e_q \rangle = 1$, for the homotopy $h$ of [`Self::split`].
+    ///
+    /// With $E$, $C$ the columns into `key` and their sources, $E'$, $C'$ those out of it, $h$ is
+    /// $C E^{-1} (1 + C' E'^{-1} \delta_0)$ on the columns dead at the level, so its transpose is
+    /// two solves for functionals and one $\delta_0^T$.
+    fn h_transpose(&self, key: Key, v: &[u32]) -> Vec<u32> {
+        let (a, u, k) = key;
+        let Some(red) = self.ext.reduced(a, u) else {
+            return Vec::new();
+        };
+        if v.is_empty() {
+            return Vec::new();
+        }
+        assert!(self.cx.attach.is_empty(), "delta_0^T has no attaching maps");
+        let level = k as usize;
+        let odd = |of: &[bool], on: &[u32]| on.iter().filter(|&&p| of[p as usize]).count() % 2 == 1;
+        let support = |of: &[bool]| -> Vec<u32> {
+            (0..of.len() as u32).filter(|&p| of[p as usize]).collect()
+        };
+        let mut of = vec![false; self.space(a - 1, u).dim()];
+        for &p in v {
+            of[p as usize] = true;
+        }
+        let end = self.space(a, u).level_end(level);
+        let mut on = red.echelon.solve_transposed(end, |c| {
+            red.levels(c).1 as usize <= level && odd(&of, red.combo(c))
+        });
+        let mut out = support(&on);
+        if let Some(next) = self.ext.reduced(a + 1, u) {
+            let end = self.space(a + 1, u).level_end(level);
+            on.resize(self.space(a, u).dim(), false);
+            let back = next
+                .echelon
+                .solve_transposed(end, |c| odd(&on, next.combo(c)));
+            out = xor(&out, &self.push_ready((a + 1, u, k), &support(&back), 0));
+        }
+        if *H_CHECK {
+            let want = h_transpose_with(&self.homotopy_columns(key), v);
+            assert_eq!(out, want, "h^T at {key:?}");
+        }
+        out
+    }
+
     /// $h e_q$ for every basis cochain $e_q$ of `key`, the homotopy of [`Self::split`] being
-    /// linear: what $h^T$ of a chain reads.
+    /// linear: the reference for [`Self::h_transpose`].
     fn homotopy_columns(&self, key: Key) -> Vec<Vec<u32>> {
         use maybe_rayon::prelude::*;
         let (a, u, k) = key;
@@ -639,6 +693,7 @@ fn main() -> anyhow::Result<()> {
         orders: Orders::new(&lift, &d1, first).with_transport(&act),
         bases: FxHashMap::default(),
         live: Default::default(),
+        classical: Default::default(),
         transposed: FxHashMap::default(),
         transported: 0,
         timers: Default::default(),
@@ -1223,14 +1278,13 @@ fn chain_check(
     eprintln!(
         "delta_e, e >= 2, on {checked} (element, e): {agree} agree, {differ} differ, {missing} \
          targets missing; {} saved entries not reached; {:.1?}\n  {} chains swept, {} coordinates \
-         pushed, h^T on {} coordinates over {} homotopy spaces; {} classical generators lifted; \
+         pushed, h^T on {} coordinates; {} classical generators lifted; \
          {} D_m memoised, rss {:.1} GB",
         want.len(),
         start.elapsed(),
         chains.swept.len(),
         chains.pushed,
         chains.transposed,
-        chains.homotopy.len(),
         hpl.bases.len(),
         hpl.orders.memo_len(),
         rss_gb()
@@ -1249,11 +1303,14 @@ fn h_transpose_with(cols: &[Vec<u32>], v: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// Whether `HPL_H_CHECK=1` asks [`Hpl::h_transpose`] to check itself against
+/// [`Hpl::homotopy_columns`].
+static H_CHECK: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("HPL_H_CHECK").is_ok_and(|v| v == "1"));
+
 /// What the chain side of the transfer keeps between elements.
 #[derive(Default)]
 struct ChainSide {
-    /// $h e_q$ for every basis cochain of a key, by [`Hpl::homotopy_columns`].
-    homotopy: FxHashMap<Key, Arc<Vec<Vec<u32>>>>,
     /// For a source key and a power $e$: for each functional alive at the target, its index and
     /// the chain $C_0$ of [`ChainSide::sweep`].
     swept: FxHashMap<(Key, u32), Arc<Vec<(usize, Vec<u32>)>>>,
@@ -1346,14 +1403,13 @@ impl ChainSide {
         }
         eprintln!(
             "  chain side: {:.1?}, {:.0} s CPU; {} chains swept, {} coordinates pushed, h^T on {} \
-             coordinates over {} homotopy spaces, lift exact to tau^{}; act: {:?} computed (since \
+             coordinates, lift exact to tau^{}; act: {:?} computed (since \
              cleared, clears)",
             start.elapsed(),
             cpu_secs() - cpu,
             self.swept.len(),
             self.pushed,
             self.transposed,
-            self.homotopy.len(),
             hpl.cap,
             hpl.source.act_stats()
         );
@@ -1387,8 +1443,6 @@ impl ChainSide {
                 jobs.push((((a, u, k), e), j, psi));
             }
         }
-        let homotopy: dashmap::DashMap<Key, Arc<Vec<Vec<u32>>>, rustc_hash::FxBuildHasher> =
-            std::mem::take(&mut self.homotopy).into_iter().collect();
         let (pushed, transposed) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let done: Vec<((Key, u32), usize, Vec<u32>)> = jobs
             .into_maybe_par_iter()
@@ -1409,15 +1463,7 @@ impl ChainSide {
                     }
                     let m_ = m as i32;
                     let hkey: Key = (a + 2 * m_ + 1, u + m_, k - 2 * m_);
-                    let cols = match homotopy.get(&hkey) {
-                        Some(c) => Arc::clone(&c),
-                        None => {
-                            let made = Arc::new(hpl.homotopy_columns(hkey));
-                            homotopy.insert(hkey, Arc::clone(&made));
-                            made
-                        }
-                    };
-                    let hv = h_transpose_with(&cols, &c[m as usize]);
+                    let hv = hpl.h_transpose(hkey, &c[m as usize]);
                     transposed.fetch_add(hv.len(), Relaxed);
                     for f in (1..=m).rev() {
                         let v = hpl.push_ready(hkey, &hv, f);
@@ -1428,7 +1474,6 @@ impl ChainSide {
                 (ke, j, std::mem::take(&mut c[0]))
             })
             .collect();
-        self.homotopy = homotopy.into_iter().collect();
         self.pushed += pushed.into_inner();
         self.transposed += transposed.into_inner();
         let mut swept: FxHashMap<(Key, u32), Vec<(usize, Vec<u32>)>> = FxHashMap::default();
@@ -1440,19 +1485,6 @@ impl ChainSide {
         }
         self.swept
             .extend(swept.into_iter().map(|(ke, v)| (ke, Arc::new(v))));
-    }
-
-    /// $h^T$ at `key` of a chain of filtration `a - 1`: the coordinates $q$ of `key` with
-    /// $\langle$ `v`, $h e_q \rangle = 1$.
-    fn h_transpose(&mut self, hpl: &Hpl, key: Key, v: &[u32]) -> Vec<u32> {
-        let cols = Arc::clone(
-            self.homotopy
-                .entry(key)
-                .or_insert_with(|| Arc::new(hpl.homotopy_columns(key))),
-        );
-        let out = h_transpose_with(&cols, v);
-        self.transposed += out.len();
-        out
     }
 
     /// The chain $C_0$ on `(a, u)` at level `k` with $\langle C_0, u_0 \rangle = \langle \psi,
@@ -1475,7 +1507,8 @@ impl ChainSide {
             }
             let m_ = m as i32;
             let hkey: Key = (a + 2 * m_ + 1, u + m_, k - 2 * m_);
-            let hv = self.h_transpose(hpl, hkey, &c[m as usize].clone());
+            let hv = hpl.h_transpose(hkey, &c[m as usize]);
+            self.transposed += hv.len();
             for f in 1..=m {
                 let v = hpl.push(hkey, &hv, f);
                 self.pushed += hv.len();

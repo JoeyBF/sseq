@@ -1803,6 +1803,17 @@ impl<'r, B: Backbone> D1Source<'r, B> {
         q_by
     }
 
+    /// The terms $P(R) y$ of $dx$, as [`Prepared`] terms at $\tau^0$.
+    pub fn classical(&self, x: Classical) -> Prepared {
+        let terms = self.res.terms(x.0, x.1.0, x.1.1);
+        Prepared::new(
+            terms
+                .into_iter()
+                .map(|(r, y)| (r, (x.0 - 1, y, Default::default()), 0))
+                .collect(),
+        )
+    }
+
     /// The monomials $K'$ that the down-action of $P(S)$ takes to `k`.
     pub fn up(&self, s: PackedXi, k: QMono) -> Vec<QMono> {
         if s == 0 {

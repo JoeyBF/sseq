@@ -178,6 +178,22 @@ impl SparseEchelon {
         ws.drain()
     }
 
+    /// The functional on the first `rows` rows that is `value(c)` on each column `c` with its
+    /// pivot among them and zero on the rows that are not pivots, by row.
+    pub fn solve_transposed(&self, rows: usize, value: impl Fn(usize) -> bool) -> Vec<bool> {
+        let mut out = vec![false; rows];
+        // The other rows of a column come before its pivot, so they are known when it is reached.
+        for (row, &c) in self.pivot_column[..rows].iter().enumerate() {
+            if c == NO_COLUMN {
+                continue;
+            }
+            let (_, rest) = self.columns[c as usize].split_last().unwrap();
+            let sum = rest.iter().filter(|&&r| out[r as usize]).count();
+            out[row] = value(c as usize) ^ (sum % 2 == 1);
+        }
+        out
+    }
+
     /// Appends a reduced, nonempty column and returns its id.
     ///
     /// # Panics
@@ -210,6 +226,34 @@ mod tests {
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^ (z >> 31)
+        }
+    }
+
+    /// The functional found takes the values asked for and vanishes off the pivots.
+    #[test]
+    fn transposed_solution_has_its_values() {
+        let mut next = stream(11);
+        let mut echelon = SparseEchelon::new(200);
+        let mut ws = SparseWorkspace::new(200);
+        for _ in 0..150 {
+            let column = (0..5).map(|_| (next() % 200) as u32);
+            let rest = echelon.reduce(&mut ws, column, None);
+            if !rest.is_empty() {
+                echelon.insert(rest);
+            }
+        }
+        let values: Vec<bool> = (0..echelon.len()).map(|_| next() % 2 == 1).collect();
+        for rows in [0, 77, 200] {
+            let f = echelon.solve_transposed(rows, |c| values[c]);
+            for row in 0..rows {
+                match echelon.pivot_column(row) {
+                    None => assert!(!f[row]),
+                    Some(c) => {
+                        let on = echelon.column(c).iter().filter(|&&r| f[r as usize]);
+                        assert_eq!(on.count() % 2 == 1, values[c]);
+                    }
+                }
+            }
         }
     }
 

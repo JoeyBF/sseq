@@ -81,9 +81,9 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
 
 | stem | CPU, `Orders` | CPU, `Thetas` | memory, `Orders` | memory, `Thetas` |
 |---|---|---|---|---|
-| 120 | 89 s | 28 s | 2.9 GB | 0.7 GB |
-| 140 | 663 s | 161 s | 12.9 GB | 2.1 GB |
-| 160 | 5,036 s | 869 s | 40.7 GB | 5.4 GB |
+| 120 | 89 s | 22 s | 2.9 GB | 0.6 GB |
+| 140 | 663 s | 105 s | 12.9 GB | 1.8 GB |
+| 160 | 5,036 s | 355 s | 40.7 GB | 4.2 GB |
 
 ### The transfer
 
@@ -98,6 +98,10 @@ The strong deformation retraction onto E_1 has three maps:
 
 The side conditions hold, so the transferred differential `D = Σ τ^e D_e` squares to zero. It is
 computed by `u_0 = i x`, `w_e = Σ_{f≤e} δ_f u_{e−f}`, `D_e x = p w_e`, `u_e = h w_e`.
+
+On the chain side the transpose `hᵀ` is applied one chain at a time (`Hpl::h_transpose`): two
+upward passes through the echelon columns, each solving for the functional with given values on
+them, and one `δ_0ᵀ` between. `HPL_H_CHECK=1` compares it with `h` on every basis cochain.
 
 ### Persistence
 
