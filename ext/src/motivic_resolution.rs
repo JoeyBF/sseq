@@ -22,6 +22,7 @@ use crate::{
     chain_complex::FreeChainComplex,
     koszul_lift::{D1Source, gen_degree, gen_weight},
     motivic_lift::{Bits, DashMap, Factor, ones, vanishes, xor},
+    motivic_map::CellMap,
     motivic_theta::Thetas,
     tau_lift::{Backbone, Gen},
 };
@@ -535,6 +536,25 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
         self
     }
 
+    /// The product of the class that `map` is for, of weight `weight`, with `class`, as
+    /// [`ClassMap::product`] gives it.
+    pub fn product(
+        &self,
+        map: &CellMap<'_, B>,
+        weight: i32,
+        class: &Class,
+    ) -> (Bidegree, i32, Vec<BidegreeGenerator>) {
+        let (s, t) = map.lift().shift();
+        let b = class.b + Bidegree::s_t(s, 2 * t);
+        let gens = (0..self.num_gens(b)).map(|i| BidegreeGenerator::s_t(b.s(), b.t(), i));
+        let cocycle = gens.filter(|&g| {
+            let constants = map.constants(self.cell(g));
+            let hit = |g2| class.cocycle.contains(&self.generators[g2]);
+            (constants.iter()).filter(|(g2, _)| hit(g2)).count() % 2 == 1
+        });
+        (b, weight + class.weight, cocycle.collect())
+    }
+
     /// The cell that a generator is.
     pub fn cell(&self, g: BidegreeGenerator) -> Gen {
         self.cells[g.s() as usize][g.t() as usize][g.idx()]
@@ -931,7 +951,7 @@ mod tests {
     /// one on cells, and that with the constants of [`Thetas`].
     fn with_resolutions(
         (max_n, max_s): (i32, i32),
-        check: impl FnOnce([&dyn MotivicResolution; 3]),
+        check: impl FnOnce([&dyn MotivicResolution; 3], &Tensored<'_, Resolved<'_, SmallResolution>>),
     ) {
         let max = Bidegree::s_t(max_s + 1, max_n + max_s + 1);
         let engine = MotivicMilnorAlgebra::new();
@@ -939,20 +959,20 @@ mod tests {
         let direct: SmallResolution = resolve(algebra, max.s(), max.t());
         let minimal = Minimal::new(&engine, &direct, max);
 
-        let half = max.t() / 2 + 3;
+        let half = max.t() / 2 + 3 + max.s() / 4;
         let classical = resolve(MilnorAlgebra::new(TWO, false), max.s() + 1, half);
         let bb = Resolved(&classical);
         let source = D1Source::new(&bb, max.s(), 2 * half);
         let cells = Tensored::new(&engine, &source, &bb, max);
         let max_p = max.s() as u32 / 2;
         let start = Start::Solved {
-            max_n: max_n + 2,
+            max_n: max_n + 2 + max_p as i32,
             flips: vec![],
         };
         let thetas = Thetas::new(&source, &bb, max_p, half, start);
         thetas.prepare(max_p);
         let quick = Tensored::new(&engine, &source, &bb, max).with_thetas(&thetas);
-        check([&minimal, &cells, &quick]);
+        check([&minimal, &cells, &quick], &quick);
     }
 
     /// The motivic $E_2$ page does not depend on the resolution, nor on how it is lifted.
@@ -962,12 +982,184 @@ mod tests {
         let expected: Vec<_> = (page().into_iter())
             .filter(|c| c.0 <= max_n && c.1 <= max_s)
             .collect();
-        with_resolutions((max_n, max_s), |resolutions| {
+        with_resolutions((max_n, max_s), |resolutions, _| {
             for (i, resolution) in resolutions.into_iter().enumerate() {
                 let start = std::time::Instant::now();
                 let found = Cohomology::new(&Differential::new(resolution)).table(max_n);
                 eprintln!("RES {i}: {} classes {:?}", found.len(), start.elapsed());
                 assert_eq!(found, expected, "resolution {i}");
+            }
+        });
+    }
+
+    /// A weight below that of every multiple of a torsion class in range.
+    const TAU_INVERTED: i32 = -100;
+
+    /// A product with a class of bidegree `by`, as its bidegree, weight and cocycle.
+    type Product<'p> = &'p dyn Fn(&Class) -> (Bidegree, i32, Vec<BidegreeGenerator>);
+
+    /// The rank of multiplication by a class of bidegree `by` on $\mathrm{Ext}$ in each
+    /// `(n, s, w)`, where it is not zero, on classes of stem at most `max_n` with the product in
+    /// the range resolved.
+    fn ranks(
+        cohomology: &Cohomology,
+        max: Bidegree,
+        by: Bidegree,
+        product: Product<'_>,
+        max_n: i32,
+    ) -> std::collections::BTreeMap<(i32, i32, i32), usize> {
+        let mut out = std::collections::BTreeMap::new();
+        for (&b, classes) in &cohomology.classes {
+            let c = b + by;
+            if c.n() > max_n || c.s() >= max.s() || c.t() > max.t() {
+                continue;
+            }
+            // Each product with a generator; those with its multiples by powers of tau follow.
+            let products: Vec<Vec<(usize, i32)>> = (classes.iter())
+                .map(|y| {
+                    let (c, w, cocycle) = product(y);
+                    cohomology.classify(c, w, &cocycle)
+                })
+                .collect();
+            let target = cohomology.at(c);
+            let Some(top) = (classes.iter())
+                .filter(|y| y.order != Some(0))
+                .map(|y| y.weight)
+                .max()
+            else {
+                continue;
+            };
+            for w in (top - 12..=top).chain([TAU_INVERTED]) {
+                let mut m = fp::matrix::Matrix::new(TWO, classes.len(), target.len());
+                for (i, (y, product)) in classes.iter().zip(&products).enumerate() {
+                    let p = y.weight - w;
+                    if p < 0 || y.order.is_some_and(|order| p >= order) {
+                        continue;
+                    }
+                    for &(j, q) in product {
+                        if target[j].order.is_none_or(|order| p + q < order) {
+                            m.row_mut(i).add_basis_element(j, 1);
+                        }
+                    }
+                }
+                let rank = m.row_reduce();
+                if rank > 0 {
+                    out.insert((b.n(), b.s(), w), rank);
+                }
+            }
+        }
+        out
+    }
+
+    /// The generator in a bidegree with only one.
+    fn only(cohomology: &Cohomology, n: i32, s: i32) -> &Class {
+        let mut of_order =
+            (cohomology.at(Bidegree::n_s(n, s)).iter()).filter(|c| c.order != Some(0));
+        let class = of_order.next().unwrap();
+        assert!(of_order.next().is_none());
+        class
+    }
+
+    /// Multiplication by each $h_i$ has the same rank everywhere over a minimal resolution and
+    /// over the one on cells, and with $\tau$ inverted that over the classical algebra.
+    #[test]
+    fn products_agree() {
+        let (max_n, max_s) = (15, 9);
+        with_resolutions((max_n, max_s), |[minimal, cells, _], _| {
+            let max = minimal.max();
+            let classical = resolve(MilnorAlgebra::new(TWO, false), max.s(), max.t());
+            let (d, e) = (Differential::new(minimal), Differential::new(cells));
+            let (ext, ext2) = (Cohomology::new(&d), Cohomology::new(&e));
+            for i in 0..=3 {
+                let of = |ext: &Cohomology, d: &Differential<'_>| {
+                    let x = only(ext, (1 << i) - 1, 1);
+                    let map = ClassMap::new(d, d, x);
+                    ranks(ext, max, x.b, &|y| map.product(y), max_n)
+                };
+                let found = of(&ext, &d);
+                assert_eq!(found, of(&ext2, &e), "h_{i}");
+                let h_i = Bidegree::s_t(1, 1 << i);
+                for n in 0..=max_n - (h_i.n()) {
+                    for s in 0..max_s {
+                        let b = Bidegree::n_s(n, s);
+                        // This is by the columns, and h_i is dual to the first operation.
+                        let product = classical.filtration_one_product(h_i.t(), 0, b);
+                        let mut m = fp::matrix::Matrix::from_vec(TWO, &product.unwrap());
+                        let rank = if m.columns() == 0 { 0 } else { m.row_reduce() };
+                        let key = (n, s, TAU_INVERTED);
+                        assert_eq!(found.get(&key).copied().unwrap_or(0), rank, "h_{i} at {b}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// The maps solved over the classical algebra give the products of the general ones, whichever
+    /// starting values are taken.
+    #[test]
+    fn cell_maps_agree() {
+        let (max_n, max_s) = (22, 12);
+        with_resolutions((max_n, max_s), |[minimal, _, quick], cells| {
+            let (d, e) = (Differential::new(minimal), Differential::new(quick));
+            let (ext, ext2) = (Cohomology::new(&d), Cohomology::new(&e));
+            let thetas = cells.thetas.unwrap();
+            let max_p = (max_s as u32).div_ceil(2);
+            let mut choices = 0;
+            for i in 1..=4 {
+                let x = only(&ext, (1 << i) - 1, 1);
+                let general = ClassMap::new(&d, &d, x);
+                let expected = ranks(&ext, minimal.max(), x.b, &|y| general.product(y), max_n);
+
+                let class = vec![(1, (1 << (i - 1), 0))];
+                let maps = [(); 2].map(|()| CellMap::new(thetas, class.clone(), max_p));
+                let free = maps[0].prepare(max_n + 1).unwrap();
+                maps[1].prepare_with(max_n + 1, |i| i % 3 != 1).unwrap();
+                choices += free.iter().sum::<usize>();
+                let product = |y: &Class| cells.product(&maps[0], x.weight, y);
+                let found = ranks(&ext2, quick.max(), x.b, &product, max_n);
+                assert_eq!(found, expected, "h_{i}");
+                for (&b, classes) in &ext2.classes {
+                    let c = b + x.b;
+                    if c.n() > max_n || c.s() > max_s || c.t() > quick.max().t() {
+                        continue;
+                    }
+                    for y in classes {
+                        let [one, other] = [&maps[0], &maps[1]].map(|map| {
+                            let (c, w, cocycle) = cells.product(map, x.weight, y);
+                            ext2.classify(c, w, &cocycle)
+                        });
+                        assert_eq!(one, other, "h_{i} at {b}");
+                    }
+                }
+            }
+            assert!(choices > 0, "vacuous: the starting values are forced");
+        });
+    }
+
+    /// $\tau h_1^4 = 0$, $h_1^4 \neq 0$, $h_0 h_1 = 0$ and $h_0^2 h_2 = \tau h_1^3$.
+    #[test]
+    fn relations() {
+        with_resolutions((6, 6), |resolutions, _| {
+            for resolution in &resolutions[..2] {
+                let d = Differential::new(*resolution);
+                let ext = Cohomology::new(&d);
+                let map = |n, s| ClassMap::new(&d, &d, only(&ext, n, s));
+                let product = |x: &ClassMap<'_>, y: &Class| {
+                    let (b, w, cocycle) = x.product(y);
+                    let v = ext.classify(b, w, &cocycle);
+                    (b, v)
+                };
+                let (h_0, h_1) = (map(0, 1), map(1, 1));
+                assert!(product(&h_0, only(&ext, 1, 1)).1.is_empty());
+                // h_1^k is the generator in stem k, as is h_0^2 h_2 / tau in stem 3.
+                for k in 1..4 {
+                    let (b, v) = product(&h_1, only(&ext, k, k));
+                    assert_eq!(v.len(), 1, "h_1^{}", k + 1);
+                    let (i, p) = v[0];
+                    assert_eq!((p, ext.at(b)[i].order), (0, (k == 3).then_some(1)));
+                }
+                let (b, v) = product(&h_0, only(&ext, 3, 2));
+                assert_eq!((b.n(), b.s(), v.len(), v[0].1), (3, 3, 1, 1));
             }
         });
     }

@@ -17,7 +17,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use sseq::coordinates::Bidegree;
 
 use crate::{
-    algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack},
+    algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
     koszul_lift::{Acting, Classical, D1Source},
     nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
@@ -47,6 +47,31 @@ pub(crate) fn times(k: &QMono, l: &QMono) -> Option<QMono> {
         *a += b;
     }
     Some(out)
+}
+
+/// The monomials $\gamma_K$ with $|K|$ = `len` and halved degree `degree`.
+pub(crate) fn monomials(len: u32, degree: i32) -> Vec<QMono> {
+    /// Chooses the exponent of `i`, then those below it, with `k[0]` what is left of the length.
+    fn rec(i: usize, len: u32, degree: i32, k: &mut QMono, out: &mut Vec<QMono>) {
+        if i == 0 {
+            if degree == 0 {
+                k[0] = len as _;
+                out.push(*k);
+            }
+            return;
+        }
+        for e in 0..=len.min((degree / v_degree(i)) as u32) {
+            k[i] = e as _;
+            rec(i - 1, len - e, degree - e as i32 * v_degree(i), k, out);
+        }
+        k[i] = 0;
+    }
+    let mut out = Vec::new();
+    if degree >= 0 {
+        let mut k = QMono::default();
+        rec(k.len() - 1, len, degree, &mut k, &mut out);
+    }
+    out
 }
 
 /// The positions of the nonzero bits.
@@ -613,7 +638,7 @@ impl<'l, B: Backbone + Sync> dyn MotivicLift<B> + 'l {
     }
 
     /// Adds $c \cdot X_p(g)$ to `out`, for $c$ of halved degree `dc`.
-    fn multiply(&self, out: &mut Sum, dc: i32, c: &[u64], p: u32, g: Gen) {
+    pub(crate) fn multiply(&self, out: &mut Sum, dc: i32, c: &[u64], p: u32, g: Gen) {
         let context = self.context();
         let right = self.on_cell(p, g);
         let start = std::time::Instant::now();

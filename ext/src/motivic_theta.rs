@@ -11,38 +11,14 @@ use maybe_rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    algebraic_novikov::{QMono, v_degree},
+    algebraic_novikov::QMono,
     koszul_lift::{Classical, D1Source, Orders, Prepared},
     motivic_lift::{
-        Context, Elt, Factor, MotivicLift, Sum, Values, collect, half_degree, ones, times,
+        Context, Elt, Factor, MotivicLift, Sum, Values, collect, half_degree, monomials, ones,
+        times,
     },
     tau_lift::Backbone,
 };
-
-/// The monomials $\gamma_K$ with $|K|$ = `len` and halved degree `degree`.
-fn monomials(len: u32, degree: i32) -> Vec<QMono> {
-    /// Chooses the exponent of `i`, then those below it, with `k[0]` what is left of the length.
-    fn rec(i: usize, len: u32, degree: i32, k: &mut QMono, out: &mut Vec<QMono>) {
-        if i == 0 {
-            if degree == 0 {
-                k[0] = len as _;
-                out.push(*k);
-            }
-            return;
-        }
-        for e in 0..=len.min((degree / v_degree(i)) as u32) {
-            k[i] = e as _;
-            rec(i - 1, len - e, degree - e as i32 * v_degree(i), k, out);
-        }
-        k[i] = 0;
-    }
-    let mut out = Vec::new();
-    if degree >= 0 {
-        let mut k = QMono::default();
-        rec(k.len() - 1, len, degree, &mut k, &mut out);
-    }
-    out
-}
 
 /// Where [`Thetas`] takes its starting values $\theta_p$ on $P_{2p+1}$ from.
 pub enum Start<'a> {
