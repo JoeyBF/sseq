@@ -85,17 +85,21 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
   stem 220, against 3.6 GB for dense ones, and 9 s of reductions against 1,255 s. The generators do
   not depend on which preimages are taken; `delta.csv` does.
 * **Products.** The same `P(R) P(S)` recur about 200 times at stem 160 and 800 at stem 200, so each
-  is computed once and applied as an XOR (`Products`). All of them take 0.3 GB at stem 160, 7.5 GB at
-  220 and 208 GB at 300; past `MAX_TABLE` the rest are computed as they are needed.
+  is computed once (`Products`). About half are zero and the rest have few terms, so the table lists
+  the terms: 0.3 GB at stem 220, against 4.1 GB for bit rows. Past `MAX_TABLE` the rest are computed
+  as they are needed.
+* **Order.** All the chains take each step together, and the values a step reads are computed before
+  it, by power of `τ` and then by filtration (`Thetas::fill`). Threads that meet the same missing
+  value otherwise each compute it: with 10 threads at stem 220 that added about 30% to the products.
 * **`δ_1`.** With `HPL_CHAIN_SIDE=1` and no `HPL_D3`, step 1 of the transfer comes from `θ_1`. It
   gives the same differential, entry for entry, as `motivic_d3_ctau` at stems 120 and 160.
 
 | stem | CPU, `Orders` | CPU, `Thetas` | memory, `Orders` | memory, `Thetas` |
 |---|---|---|---|---|
-| 120 | 89 s | 11 s | 2.9 GB | 0.3 GB |
-| 140 | 663 s | 36 s | 12.9 GB | 0.8 GB |
-| 160 | 5,036 s | 94 s | 40.7 GB | 2.0 GB |
-| 220 | 8.55M s | 3,210 s | 727 GB | 33 GB |
+| 120 | 89 s | 12 s | 2.9 GB | 0.3 GB |
+| 140 | 663 s | 36 s | 12.9 GB | 0.7 GB |
+| 160 | 5,036 s | 82 s | 40.7 GB | 1.7 GB |
+| 220 | 8.55M s | 2,470 s | 727 GB | 27 GB |
 
 ### The transfer
 
