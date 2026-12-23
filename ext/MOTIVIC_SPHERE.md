@@ -70,10 +70,8 @@ time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with star
 
 The solver is shared with other lifts (`motivic_lift.rs`). A `MotivicLift` is a series `Σ τ^p X_p`
 satisfying `Σ L R = 0` over the pairs its `composite` lists: `(Θ, Θ)` for a differential, `(Φ, Θ')`
-and `(Θ, Φ)` for a chain map, and also `(Φ, Ψ)` for a homotopy. `Thetas` is the only one outside the
-tests, and adds the starting values. A chain map needs its own: with zero for all of them,
-multiplication by `h_1` lifts below stem 52, but `h_2` and `h_3` are obstructed at `τ^1`, on
-generators in stems 22 and 50.
+and `(Θ, Φ)` for a chain map, and also `(Φ, Ψ)` for a homotopy. The two outside the tests
+are `Thetas` and `CellMap` (section "Any resolution"), and each adds its starting values.
 
 * **The equation on `P_{2p+1}`.** Modulo boundaries `Γ ⊗ P_0` is `Γ`, where `θ_j(P(R)(γ_L ⊗ x'))` is
   `P(R)(γ_L θ_j(x'))`, so it is solved without lifting `θ_{p-i}` to any cell.
@@ -107,6 +105,35 @@ generators in stems 22 and 50.
 | 140 | 663 s | 36 s | 12.9 GB | 0.7 GB |
 | 160 | 5,036 s | 82 s | 40.7 GB | 1.7 GB |
 | 220 | 8.55M s | 2,470 s | 727 GB | 27 GB |
+
+### Any resolution
+
+`motivic_resolution.rs` does the same for any free resolution over `A_C/τ`. A `MotivicResolution`
+gives its generators, their weights, the differential mod τ, and preimages under it. From these
+`Differential` lifts the differential to `A_C`, `Cohomology` reads the page off its constant terms by
+persistence, and `ClassMap` lifts the map a cocycle gives. There are two:
+
+* `Minimal`, a minimal resolution over `A_C/τ` from a resolution engine.
+* `Tensored`, the cells `x ⊗ γ_K` over a classical resolution. Its preimages come from dense
+  reductions, so by itself it is for low stems. `with_thetas` takes the constant terms from `Thetas`
+  instead.
+
+`CellMap` (`motivic_map.rs`) is the version of `ClassMap` on cells with every `Q_i` zero, solved over
+the classical algebra.
+
+* **Starting values.** They solve a linear system: at `τ^p`, a cochain on `P_{s+2p}` with values in
+  `Γ_{2p}` and a given coboundary. Zero does not solve it in general, but any solution serves. Only
+  `Φ_0` reaches filtration 0 from the cells of filtration `s`, so all solutions lift the same cocycle
+  and are chain homotopic.
+* **Range.** A constant term of `θ_i` raises the stem by one, so the starting values at `τ^p` are
+  needed one stem further for each higher power, and `θ` as far.
+* **Which classes.** Cocycles on cells `x ⊗ 1`. That of `h_0` is on `1 ⊗ γ_{e_0}`; its map takes
+  factors off `Γ`, so it needs `ClassMap`.
+* **Checks.** The page is the same from all three through stem 14 (43 generators). Multiplication by
+  `h_1, …, h_4` has the same rank in every tridegree from `CellMap` as from `ClassMap` over the minimal
+  resolution, through stem 30. Two different choices of starting values give the same products.
+  `ClassMap` agrees between `Minimal` and `Tensored` for `h_0, …, h_3` through stem 30, and after
+  inverting τ with the classical products through stem 15.
 
 ### The transfer
 
