@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
         KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean()
     };
     let ext = TauExt::new(&lean, max_h);
-    let k = Ktilde::new(&lean, max_t, box_n - 2);
+    let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
     eprintln!("{} generators, {:.1?}", ext.classes.len(), start.elapsed());
     let classical = SavedBackbone::read(&dir, max_s + 1, |a| max_n + a + 1)?;
     let maps = k.from_classical(&classical, max_n, max_s);

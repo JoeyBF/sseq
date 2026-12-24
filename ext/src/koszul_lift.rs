@@ -1334,14 +1334,14 @@ impl LeanLift {
 
 /// Values computed once each, by a degree, a number below a bound, and an index that has a range
 /// for each such pair, allocated when the pair is first asked for.
-struct Slots<T> {
+pub(crate) struct Slots<T> {
     bound: usize,
     pairs: Vec<OnceLock<Box<[OnceLock<Box<[T]>>]>>>,
 }
 
 impl<T> Slots<T> {
     /// No values yet, for degrees below `degrees` and numbers below `bound`.
-    fn new(degrees: usize, bound: usize) -> Self {
+    pub(crate) fn new(degrees: usize, bound: usize) -> Self {
         Self {
             bound,
             pairs: (0..degrees * bound).map(|_| OnceLock::new()).collect(),
@@ -1349,7 +1349,7 @@ impl<T> Slots<T> {
     }
 
     /// The value at `at` for the degree and number `pair`, of the `len()` there are.
-    fn get(
+    pub(crate) fn get(
         &self,
         (d, i): (i32, usize),
         len: impl FnOnce() -> usize,
@@ -1363,11 +1363,11 @@ impl<T> Slots<T> {
 }
 
 /// The positions of the ones of `v`.
-fn ones(v: &[u64]) -> impl Iterator<Item = u16> + '_ {
+pub(crate) fn ones(v: &[u64]) -> impl Iterator<Item = u32> + '_ {
     (0..).zip(v).flat_map(|(i, &word)| {
         let next = |w: &u64| Some(w & (w - 1)).filter(|&w| w != 0);
         let rest = std::iter::successors(Some(word).filter(|&w| w != 0), next);
-        rest.map(move |w| 64 * i + w.trailing_zeros() as u16)
+        rest.map(move |w| 64 * i + w.trailing_zeros())
     })
 }
 
@@ -1587,7 +1587,7 @@ impl KoszulLift {
                         // The generator with K raised by each v_i, once needed.
                         let mut raised = [None; QDOWN_VARS];
                         for c in ones(&v) {
-                            for &(i, j) in contract_basis(dd, c, min_k) {
+                            for &(i, j) in contract_basis(dd, c as u16, min_k) {
                                 let g4 = *raised[i as usize].get_or_insert_with(|| {
                                     let mut k2 = gen3.2;
                                     k2[i as usize] += 1;
@@ -1607,7 +1607,7 @@ impl KoszulLift {
                         let weights = &operation_weights[(t - deg[g4 as usize]) as usize];
                         out.extend(ones(v).map(|j| {
                             let e = u8::try_from(power - weights[j as usize]);
-                            (g4, j, e.expect("a negative power of tau"))
+                            (g4, j as u16, e.expect("a negative power of tau"))
                         }));
                     }
                     out.sort_unstable();

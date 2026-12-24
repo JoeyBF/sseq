@@ -20,7 +20,7 @@ use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
 use crate::{
     algebraic_novikov::unpack,
     ext_algebra::lin::{LinRange, YonedaProducts},
-    koszul_lift::{LeanLift, gen_weight},
+    koszul_lift::{LeanLift, Slots, gen_weight, ones},
     motivic_sphere::{TauExt, gen_h, xor_sorted},
     tau_lift::Backbone,
 };
@@ -54,7 +54,8 @@ fn normalize<T: Ord + Copy>(v: &mut Vec<T>) {
 /// Products in $A_\mathbb{C}$ with the power of $\tau$ dropped, memoised.
 pub struct AcMul {
     engine: MotivicMilnorAlgebra,
-    memo: DashMap<u64, Arc<[u32]>>,
+    /// The products by the degrees, and then the indices, of the two factors.
+    memo: Slots<u32>,
 }
 
 impl AcMul {
@@ -64,7 +65,7 @@ impl AcMul {
         engine.compute_basis(max_t);
         Self {
             engine,
-            memo: DashMap::default(),
+            memo: Slots::new((max_t + 1) as usize, (max_t + 1) as usize),
         }
     }
 
@@ -106,31 +107,22 @@ impl AcMul {
     }
 
     /// The basis elements in $a \cdot b$, the Milnor algebra's order.
-    pub fn mul(&self, d1: i32, i1: u32, d2: i32, i2: u32) -> Arc<[u32]> {
-        if d1 == 0 {
-            return Arc::from([i2]);
-        }
-        if d2 == 0 {
-            return Arc::from([i1]);
-        }
-        let key = (d1 as u64) << 48 | (i1 as u64) << 32 | (d2 as u64) << 16 | i2 as u64;
-        if let Some(v) = self.memo.get(&key) {
-            return Arc::clone(&v);
-        }
-        let (x, y) = (
-            *self.engine.basis_element(d2, i2 as usize),
-            *self.engine.basis_element(d1, i1 as usize),
-        );
-        let v: Arc<[u32]> = multiply_closed(x, y)
-            .into_iter()
-            .map(|z| {
-                self.engine
-                    .index_of(d1 + d2, &z)
-                    .expect("product landed outside the basis") as u32
-            })
-            .collect();
-        self.memo.insert(key, Arc::clone(&v));
-        v
+    pub fn mul(&self, d1: i32, i1: u32, d2: i32, i2: u32) -> &[u32] {
+        let make = || {
+            let (x, y) = (
+                *self.engine.basis_element(d2, i2 as usize),
+                *self.engine.basis_element(d1, i1 as usize),
+            );
+            (multiply_closed(x, y).into_iter())
+                .map(|z| {
+                    let i = self.engine.index_of(d1 + d2, &z);
+                    i.expect("product landed outside the basis") as u32
+                })
+                .collect()
+        };
+        let at = i1 as usize * self.dim(d2) + i2 as usize;
+        let len = || self.dim(d1) * self.dim(d2);
+        self.memo.get((d1, d2 as usize), len, at, make)
     }
 }
 
@@ -173,6 +165,43 @@ struct Sigma {
     cols: Vec<Cell>,
     /// By the last term of a reduced image: that image, and the columns it comes from.
     pivots: FxHashMap<Cell, (Vec<Cell>, Vec<u32>)>,
+}
+
+/// A sum in the free module on the generators, of one degree, by generator.
+struct Sum<'k, 'a> {
+    k: &'k Ktilde<'a>,
+    degree: i32,
+    parts: FxHashMap<u32, Box<[u64]>>,
+}
+
+impl<'k, 'a> Sum<'k, 'a> {
+    /// Zero in degree `degree`.
+    fn new(k: &'k Ktilde<'a>, degree: i32) -> Self {
+        Self {
+            k,
+            degree,
+            parts: FxHashMap::default(),
+        }
+    }
+
+    /// Adds the sum of the basis elements `operations` times generator `g`.
+    fn add(&mut self, g: u32, operations: &[u32]) {
+        let dim = || self.k.ac.dim(self.degree - self.k.lift.deg[g as usize]);
+        let part = self.parts.entry(g);
+        let part = part.or_insert_with(|| vec![0; dim().div_ceil(64)].into());
+        for &i in operations {
+            part[i as usize / 64] ^= 1 << (i % 64);
+        }
+    }
+
+    /// The terms, in order.
+    fn cells(self) -> Vec<Cell> {
+        let mut parts: Vec<_> = self.parts.into_iter().collect();
+        parts.sort_unstable_by_key(|&(g, _)| g);
+        (parts.iter())
+            .flat_map(|(g, v)| ones(v).map(|i| (*g, i)))
+            .collect()
+    }
 }
 
 /// The lifted resolution $\tilde K$ as a complex of free $A_\mathbb{C}$-modules, with a
@@ -509,17 +538,14 @@ impl<'a> Ktilde<'a> {
 
     /// $D x$ for `x` of degree `d`.
     pub fn apply_d(&self, x: &[Cell], d: i32) -> Vec<Cell> {
-        let mut out = Vec::new();
+        let mut out = Sum::new(self, d);
         for &(g, b) in x {
             let bd = d - self.lift.deg[g as usize];
             for (g2, cd, c) in self.d_of(g) {
-                for &idx in self.ac.mul(bd, b, cd, c).iter() {
-                    out.push((g2, idx));
-                }
+                out.add(g2, self.ac.mul(bd, b, cd, c));
             }
         }
-        normalize(&mut out);
-        out
+        out.cells()
     }
 
     /// Checks $D^2 = 0$ and the weights of $D$ on every generator of degree at most `max_d`;
@@ -630,27 +656,28 @@ impl<'a> Ktilde<'a> {
             return self.solve_koszul(k, h, d, w, x);
         }
         let block = self.block(h, d);
-        let mut col: Vec<u32> = x
-            .iter()
-            .map(|c| {
-                *block
-                    .rows
-                    .get(c)
-                    .unwrap_or_else(|| panic!("({h}, {d}): {c:?} is not in the image"))
-            })
-            .collect();
-        col.sort_unstable();
-        let mut pre: Vec<u32> = Vec::new();
-        while let Some(&low) = col.last() {
-            let (pc, pp, pw) = block
-                .pivots
-                .get(&low)
-                .unwrap_or_else(|| panic!("({h}, {d}): not a boundary"));
-            assert!(*pw <= w, "({h}, {d}): needs a negative power of τ");
-            col = xor_sorted(&col, pc);
-            pre = xor_sorted(&pre, pp);
+        let flip = |v: &mut [u64], i: u32| v[i as usize / 64] ^= 1 << (i % 64);
+        let mut col = vec![0u64; block.rows.len().div_ceil(64)];
+        for c in x {
+            let row = block.rows.get(c);
+            let row = row.unwrap_or_else(|| panic!("({h}, {d}): {c:?} is not in the image"));
+            flip(&mut col, *row);
         }
-        let mut y: Vec<Cell> = pre.iter().map(|&j| block.cols[j as usize]).collect();
+        let mut pre = vec![0u64; block.cols.len().div_ceil(64)];
+        // A pivot is the last entry of its column, so that a word done with stays zero.
+        for word in (0..col.len()).rev() {
+            while col[word] != 0 {
+                let low = 64 * word as u32 + col[word].ilog2();
+                let (pc, pp, pw) = block
+                    .pivots
+                    .get(&low)
+                    .unwrap_or_else(|| panic!("({h}, {d}): not a boundary"));
+                assert!(*pw <= w, "({h}, {d}): needs a negative power of τ");
+                pc.iter().for_each(|&i| flip(&mut col, i));
+                pp.iter().for_each(|&i| flip(&mut pre, i));
+            }
+        }
+        let mut y: Vec<Cell> = ones(&pre).map(|j| block.cols[j as usize]).collect();
         y.sort_unstable();
         y
     }
@@ -767,7 +794,7 @@ impl<'a> Ktilde<'a> {
         positive: bool,
     ) -> Vec<Cell> {
         let deg = &self.lift.deg;
-        let mut x: Vec<Cell> = Vec::new();
+        let mut x = Sum::new(self, deg[z as usize] - t);
         for (z2, cd, c) in self.d_of(z) {
             if positive && cd == 0 {
                 continue;
@@ -776,13 +803,10 @@ impl<'a> Ktilde<'a> {
             let od = deg[z2 as usize] - t;
             for &(g, b) in gz {
                 let bd = od - deg[g as usize];
-                for &idx in self.ac.mul(cd, c, bd, b).iter() {
-                    x.push((g, idx));
-                }
+                x.add(g, self.ac.mul(cd, c, bd, b));
             }
         }
-        normalize(&mut x);
-        x
+        x.cells()
     }
 
     /// The equivalence over the identity from a classical minimal resolution to the complex at
@@ -805,16 +829,15 @@ impl<'a> Ktilde<'a> {
                 .flat_map(|t| (0..classical.num_gens(s, t) as u32).map(move |z| (t, z)))
                 .collect();
             let value = |&(t, z): &(i32, u32)| {
-                let mut x: Vec<Cell> = Vec::new();
+                let mut x = Sum::new(self, t);
                 for (r, y) in classical.terms(s, t, z) {
                     let (d, c) = (t - y.0, self.ac.at_one(&unpack(r)));
                     for &(g, b) in &prev[&y] {
                         let bd = y.0 - self.lift.deg[g as usize];
-                        x.extend(self.ac.mul(d, c, bd, b).iter().map(|&i| (g, i)));
+                        x.add(g, self.ac.mul(d, c, bd, b));
                     }
                 }
-                normalize(&mut x);
-                ((t, z), self.homotopy(s, t, i32::MAX, &x))
+                ((t, z), self.homotopy(s, t, i32::MAX, &x.cells()))
             };
             let level: Vec<_> = gens.as_slice().into_maybe_par_iter().map(value).collect();
             maps.push(level.into_iter().collect());
