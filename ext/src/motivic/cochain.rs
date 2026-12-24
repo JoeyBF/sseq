@@ -59,18 +59,12 @@ pub(super) fn classes(
     for &(i, j) in entries {
         image.row_mut(i).add_basis_element(j, 1);
     }
-    image.row_reduce();
-    let mut span = Subspace::new(TWO, target);
-    for row in image.iter() {
-        span.add_vector(row);
+    let image = Subspace::from_matrix(image);
+    let mut rest: Vec<FpVector> = cocycles.into_iter().collect();
+    for z in &mut rest {
+        image.reduce(z.as_slice_mut());
     }
-    let mut classes = Vec::new();
-    for mut z in cocycles {
-        span.reduce(z.as_slice_mut());
-        if !z.is_zero() {
-            span.add_vector(z.as_slice());
-            classes.push(z);
-        }
-    }
-    classes
+    let mut rest = Matrix::from_rows(TWO, rest, target);
+    let rank = rest.row_reduce();
+    rest.iter().take(rank).map(|z| z.to_owned()).collect()
 }

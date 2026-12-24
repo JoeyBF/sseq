@@ -245,6 +245,8 @@ impl Basis {
             self.index.insert((g, k), self.elements.len());
             self.elements.push((g, k));
         }
-        self.by_cell.push((g, first..self.elements.len()));
+        if first < self.elements.len() {
+            self.by_cell.push((g, first..self.elements.len()));
+        }
     }
 }
