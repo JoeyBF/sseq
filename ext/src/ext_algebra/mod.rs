@@ -2,6 +2,7 @@
 
 pub mod lin;
 pub mod massey;
+pub mod minimal;
 pub mod secondary;
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,6 +18,7 @@ use sseq::coordinates::{Bidegree, BidegreeElement, BidegreeGenerator};
 
 pub use self::{
     lin::{Lin, LinRange},
+    minimal::MinimalProducts,
     secondary::{SecondaryExtAlgebra, SecondaryProduct},
 };
 use crate::{
@@ -46,6 +48,9 @@ pub trait ExtDifferential: Send + Sync {
     fn matrix(&self, b: Bidegree) -> Option<Matrix>;
 }
 
+/// The products of a module or the ring by W. Lin's method, from minimal resolutions.
+pub type MinimalLin<CC> = Lin<2, MinimalProducts<CC>>;
+
 /// The ring $\Ext(k, k)$, backed by a resolution of the base field `k`.
 ///
 /// A product is realised by a [`ResolutionHomomorphism`] from a fixed multiplier class, which
@@ -63,7 +68,7 @@ pub struct ExtAlgebra<CC: FreeChainComplex> {
     /// One multiplication map per generator of $\Ext(k, k)$, `res(k) → res(k)`, built on demand.
     products: DashMap<BidegreeGenerator, Arc<ResolutionHomomorphism<CC, CC>>>,
     /// The ring's products by Lin's method, through the range computed so far.
-    lin: Mutex<Option<Lin<CC>>>,
+    lin: Mutex<Option<MinimalLin<CC>>>,
     method: Mutex<ProductMethod>,
 }
 
@@ -145,7 +150,7 @@ where
     /// resolution is computed through in those filtrations). `None` if the resolution is not
     /// computed through `need`'s stem in every filtration up to `need`'s, or if Lin's method failed
     /// (after which [`multiply_into`](Self::multiply_into) uses chain maps).
-    fn lin_through(&self, need: Bidegree) -> Option<MutexGuard<'_, Option<Lin<CC>>>> {
+    fn lin_through(&self, need: Bidegree) -> Option<MutexGuard<'_, Option<MinimalLin<CC>>>> {
         if self.product_method() != ProductMethod::Lin {
             return None;
         }
@@ -159,7 +164,10 @@ where
         if max_n < need.n() {
             return None;
         }
-        let lin = guard.get_or_insert_with(|| Lin::ring(Arc::clone(&self.resolution)));
+        let lin = guard.get_or_insert_with(|| {
+            let res = &self.resolution;
+            Lin::ring(MinimalProducts::new(Arc::clone(res), Arc::clone(res)))
+        });
         let range = LinRange {
             min_n: 0,
             max_n,
@@ -197,7 +205,7 @@ where
 
     /// Run `f` on the ring's [`Lin`] products, decided through `b` as in
     /// [`indecomposables`](Self::indecomposables).
-    pub fn with_lin<R>(&self, b: Bidegree, f: impl FnOnce(&mut Lin<CC>) -> R) -> Option<R> {
+    pub fn with_lin<R>(&self, b: Bidegree, f: impl FnOnce(&mut MinimalLin<CC>) -> R) -> Option<R> {
         let mut guard = self.lin_through(b)?;
         guard.as_mut().map(f)
     }
@@ -346,7 +354,7 @@ pub struct ExtModule<CC: FreeChainComplex> {
     /// coboundary), where the cohomology is just the generators.
     differential: Option<Arc<dyn ExtDifferential>>,
     /// The module's products by Lin's method when `M != k` (otherwise the ring's are used).
-    lin: Mutex<Option<Lin<CC>>>,
+    lin: Mutex<Option<MinimalLin<CC>>>,
     /// Set if Lin's method failed for this module, which then uses chain maps.
     lin_failed: std::sync::atomic::AtomicBool,
 }
@@ -607,10 +615,10 @@ where
                 .algebra
                 .lin_through(Bidegree::n_s(max_n - min_n, max_s))?;
             let lin = guard.get_or_insert_with(|| {
-                Lin::module(
+                Lin::module(MinimalProducts::new(
                     Arc::clone(&self.resolution),
                     Arc::clone(self.algebra.resolution()),
-                )
+                ))
             });
             let range = LinRange {
                 min_n,

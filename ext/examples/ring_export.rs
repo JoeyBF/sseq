@@ -72,8 +72,8 @@ fn main() -> anyhow::Result<()> {
             writeln!(
                 w,
                 "{},{},{factors},{}",
-                m.b.n(),
-                m.b.s(),
+                m.degree.n(),
+                m.degree.s(),
                 coords(m.vec.iter())
             )?;
         }

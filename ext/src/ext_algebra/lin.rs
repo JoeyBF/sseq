@@ -19,15 +19,16 @@
 //! generators (of the ring, or of the module): the resolution's generators at the non-pivot
 //! columns.
 //!
-//! At `p = 2` over the Milnor basis, products by the `h_i` are read off the differentials (see
-//! [`super::h_product`]), so no map is lifted for them, and the first indecomposable read off a
-//! chain map, `c_0`, has `t = 11`. The bidegrees are then decided in windows of 11 values of `t`,
-//! with the maps they read lifted together, by one [`MultiLift`] sweep, before each window.
-//! Otherwise every product raises `t` by at least one, and windows are single values of `t`.
+//! Some products need no map ([`YonedaProducts::reads_off`]), such as those by the `h_i` over the
+//! Milnor basis at `p = 2`, which are in the differentials. A product read off a map raises `t` by at
+//! least the least `t` of the other indecomposables, so the bidegrees are decided in windows that
+//! wide, with the maps they read lifted together before each window.
+//!
+//! [`Lin`] is the algebra; what it knows of the resolutions is a [`YonedaProducts`].
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
+    collections::{BTreeMap, HashMap},
+    ops::Range,
 };
 
 use anyhow::ensure;
@@ -36,18 +37,43 @@ use fp::{
     prime::{Prime, ValidPrime},
     vector::FpVector,
 };
-use sseq::coordinates::{Bidegree, BidegreeGenerator};
+use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
 
-use crate::{
-    chain_complex::{AugmentedChainComplex, FreeChainComplex},
-    lift::{LiftRequest, Liftable, MultiLift},
-    resolution_homomorphism::ResolutionHomomorphism,
-};
+/// $\Ext(M, k)$ as a graded vector space with a basis in each degree, and those products by
+/// elements of $\Ext(k, k)$ that [`Lin`] reads: some at once, and the rest off chain maps, which are
+/// lifted only as far as is asked for.
+///
+/// $M = k$ for the ring itself.
+pub trait YonedaProducts<const N: usize> {
+    /// The characteristic of $k$.
+    fn prime(&self) -> ValidPrime;
 
-/// The `t` of `c_0`, the first indecomposable of `Ext(F_2, F_2)` off the `h_i` line: the width of
-/// the windows of a module over the sphere when the `h_i` products are read off the differentials.
-/// The ring itself takes its width from the indecomposables it has found.
-const H_FREE_WINDOW: i32 = 11;
+    /// The dimension of $\Ext(M, k)$ in a degree.
+    fn dimension(&self, d: MultiDegree<N>) -> usize;
+
+    /// The degrees of $\Ext(M, k)$ with internal degree in `t` and filtration at most `max_s`
+    /// in which it is not zero, by internal degree, then filtration, and in one bidegree with
+    /// $d + e$ after $d$ for $e$ the degree of an indecomposable of bidegree zero.
+    fn degrees(&self, t: Range<i32>, max_s: i32) -> Vec<MultiDegree<N>>;
+
+    /// Whether [`Self::read_off`] gives the products by `g`.
+    fn reads_off(&self, g: MultiDegreeGenerator<N>) -> bool;
+
+    /// The products of the basis in degree `d`, by rows, with a basis element `g` of $\Ext(k, k)$.
+    fn read_off(&self, g: MultiDegreeGenerator<N>, d: MultiDegree<N>) -> Matrix;
+
+    /// Adds the chain map of `class`, in degree `d`, with nothing lifted. The maps are numbered from
+    /// zero in the order added.
+    fn add_map(&mut self, d: MultiDegree<N>, class: &FpVector);
+
+    /// Lifts each map, given by its number, as far as its products with $\Ext(k, k)$ in the given
+    /// degrees need.
+    fn lift(&mut self, maps: &BTreeMap<usize, Vec<MultiDegree<N>>>) -> anyhow::Result<()>;
+
+    /// The product of the class of the map numbered `map` with a basis element `g` of $\Ext(k, k)$,
+    /// in a degree the map has been lifted for.
+    fn product(&self, map: usize, g: MultiDegreeGenerator<N>, out: &mut FpVector);
+}
 
 /// The bidegrees `min_n <= n <= max_n`, `0 <= s <= max_s` a [`Lin`] has decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +84,8 @@ pub struct LinRange {
 }
 
 impl LinRange {
-    pub fn contains(&self, b: Bidegree) -> bool {
+    /// Whether this has the bidegree of `b`.
+    pub fn contains<const N: usize>(&self, b: MultiDegree<N>) -> bool {
         (0..=self.max_s).contains(&b.s()) && (self.min_n..=self.max_n).contains(&b.n())
     }
 
@@ -86,9 +113,9 @@ pub enum Repr {
 }
 
 /// A basis monomial: the indices of its indecomposable factors (ascending), how it was built, and
-/// its value in the resolution's dual basis of `Ext` at `b`.
-pub struct Monomial {
-    pub b: Bidegree,
+/// its value in the basis of `Ext` in its degree.
+pub struct Monomial<const N: usize> {
+    pub degree: MultiDegree<N>,
     pub factors: Vec<u32>,
     pub repr: Repr,
     pub vec: FpVector,
@@ -96,76 +123,21 @@ pub struct Monomial {
     map: Option<usize>,
 }
 
-impl Monomial {
+impl<const N: usize> Monomial<N> {
     /// `lo(m)`; `usize::MAX` when `m` has no indecomposable factor.
     fn lo(&self) -> usize {
         self.factors.first().map_or(usize::MAX, |&i| i as usize)
     }
 }
 
-/// A chain map lifted only over a downward-closed staircase of output bidegrees: row `s` through
-/// stem `stair[s]` (`-1`: nothing), `stair[s - 1] >= stair[s]`.
-struct Staircase<CC: FreeChainComplex> {
-    hom: ResolutionHomomorphism<CC, CC>,
-    stair: RwLock<Vec<i32>>,
-}
-
-impl<CC: FreeChainComplex> Staircase<CC> {
-    fn covers(&self, c: Bidegree) -> bool {
-        let stair = self.stair.read().unwrap();
-        c.s() >= 0 && stair.get(c.s() as usize).is_some_and(|&n| c.n() <= n)
-    }
-
-    /// Grow the staircase to cover the rows `0..=c.s()` through stem `c.n()`. Whether it grew.
-    fn grow(&self, c: Bidegree) -> bool {
-        let mut stair = self.stair.write().unwrap();
-        let rows = c.s() as usize + 1;
-        if stair.len() < rows {
-            stair.resize(rows, -1);
-        }
-        let mut grew = false;
-        for n in &mut stair[..rows] {
-            if c.n() > *n {
-                *n = c.n();
-                grew = true;
-            }
-        }
-        grew
-    }
-
-    /// The largest output stem and row covered.
-    fn extent(&self) -> Bidegree {
-        let stair = self.stair.read().unwrap();
-        let max_n = stair.iter().copied().max().unwrap_or(-1);
-        let max_s = stair.iter().rposition(|&n| n >= 0).map_or(-1, |s| s as i32);
-        Bidegree::n_s(max_n, max_s)
-    }
-}
-
-impl<CC> Liftable for Staircase<CC>
-where
-    CC: FreeChainComplex + AugmentedChainComplex + 'static,
-{
-    fn prepare(&self, b: Bidegree) -> Option<LiftRequest<'_>> {
-        if !self.covers(b) {
-            return None;
-        }
-        self.hom.prepare(b)
-    }
-
-    fn lifts_through(&self, target: &dyn std::any::Any) -> bool {
-        self.hom.lifts_through(target)
-    }
-}
-
-/// A decided bidegree: its basis monomials, and the inverse of their matrix (row `y` holds the
-/// coordinates of the resolution generator `e_y` in the basis monomials).
+/// A decided degree: its basis monomials, and the inverse of their matrix (row `y` holds the
+/// coordinates of the basis element `e_y` in the basis monomials).
 struct Cell {
     ids: Vec<usize>,
     inv: Vec<FpVector>,
 }
 
-/// The basis of the ring at a bidegree `c`, as read by [`Lin::right_products`]: each basis
+/// The basis of the ring in a degree `c`, as read by [`Lin::right_products`]: each basis
 /// monomial as the indecomposables multiplied in, in order, and the coordinates of the resolution
 /// generators in these monomials.
 pub struct RingCell {
@@ -176,65 +148,51 @@ pub struct RingCell {
 /// The products of `Ext(M, k)` by `Ext(k, k)` through a [`LinRange`], by Lin's method. With
 /// `M = k` this is the ring itself, and it finds the indecomposables; otherwise it reads them from
 /// the ring's [`Lin`].
-pub struct Lin<CC: FreeChainComplex> {
-    /// The resolution of `M`.
-    source: Arc<CC>,
-    /// The resolution of `k`.
-    target: Arc<CC>,
-    /// Whether this is the ring (`source == target`), whose indecomposables it finds.
+pub struct Lin<const N: usize, P> {
+    products: P,
+    /// Whether this is the ring, whose indecomposables it finds.
     is_ring: bool,
-    /// Whether products by the `h_i` are read off the differentials.
-    free_h: bool,
-    prime: ValidPrime,
     /// The indecomposables of the ring found so far, in the order found (not sorted).
-    pub gens: Vec<BidegreeGenerator>,
+    pub gens: Vec<MultiDegreeGenerator<N>>,
     /// The generators of the module, when this is not the ring.
-    pub module_gens: Vec<BidegreeGenerator>,
-    pub basis: Vec<Monomial>,
+    pub module_gens: Vec<MultiDegreeGenerator<N>>,
+    pub basis: Vec<Monomial<N>>,
     /// The basis monomial of each indecomposable, when this is the ring.
     gen_monomial: Vec<usize>,
-    cells: HashMap<Bidegree, Cell>,
-    maps: Vec<Arc<Staircase<CC>>>,
-    /// `h_k` products out of a bidegree, read off the differentials.
-    h_rows: HashMap<(u32, Bidegree), Matrix>,
+    cells: HashMap<MultiDegree<N>, Cell>,
+    /// The number of chain maps lifted.
+    maps: usize,
+    /// [`YonedaProducts::read_off`] by the indecomposable and the degree.
+    rows: HashMap<(usize, MultiDegree<N>), Matrix>,
     memo: HashMap<(usize, usize), FpVector>,
     range: Option<LinRange>,
     /// Candidates that were dependent: the leading terms of relations (not minimised).
     pub relations: usize,
 }
 
-impl<CC> Lin<CC>
-where
-    CC: FreeChainComplex + AugmentedChainComplex + 'static,
-{
-    /// The ring `Ext(k, k)` of a minimal resolution of `k`, with nothing decided yet.
-    pub fn ring(res: Arc<CC>) -> Self {
-        let free_h = super::reads_h_products(&*res);
-        Self::new(Arc::clone(&res), res, true, free_h)
+impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
+    /// The ring with the products `products`, with nothing decided yet.
+    pub fn ring(products: P) -> Self {
+        Self::new(products, true)
     }
 
-    /// `Ext(M, k)` over the ring of [`Lin::ring`]`(target)`, from minimal resolutions of `M` and `k`,
-    /// with nothing decided yet.
-    pub fn module(source: Arc<CC>, target: Arc<CC>) -> Self {
-        let free_h = super::reads_h_products(&*source) && source.min_degree() >= 0;
-        Self::new(source, target, false, free_h)
+    /// A module with the products `products` over a [`Lin::ring`], with nothing decided yet.
+    pub fn module(products: P) -> Self {
+        Self::new(products, false)
     }
 
-    fn new(source: Arc<CC>, target: Arc<CC>, is_ring: bool, free_h: bool) -> Self {
-        let prime = source.prime();
+    /// The ring if `is_ring`, or a module, with nothing decided yet.
+    fn new(products: P, is_ring: bool) -> Self {
         Self {
-            source,
-            target,
+            products,
             is_ring,
-            free_h,
-            prime,
             gens: vec![],
             module_gens: vec![],
             basis: vec![],
             gen_monomial: vec![],
             cells: HashMap::new(),
-            maps: vec![],
-            h_rows: HashMap::new(),
+            maps: 0,
+            rows: HashMap::new(),
             memo: HashMap::new(),
             range: None,
             relations: 0,
@@ -248,13 +206,12 @@ where
 
     /// The number of chain maps lifted.
     pub fn maps(&self) -> usize {
-        self.maps.len()
+        self.maps
     }
 
     /// The sort key of the indecomposable `a_j`.
     fn key(&self, j: usize) -> (i32, i32, usize) {
-        let g = self.gens[j];
-        (g.t(), g.s(), g.idx())
+        (self.gens[j].t(), self.gens[j].s(), j)
     }
 
     /// `a_j <= a_lo`, with `lo` from [`Monomial::lo`] (whose `usize::MAX` is above all).
@@ -262,57 +219,45 @@ where
         lo == usize::MAX || self.key(j) <= self.key(lo)
     }
 
-    /// `Some(k)` if products by the indecomposable `g` are read off the differentials as `h_k`.
-    fn h_index(&self, g: BidegreeGenerator) -> Option<u32> {
-        (self.free_h && g.s() == 1).then(|| g.t().trailing_zeros())
-    }
-
     /// The sign of `a_j a_k = ± a_k a_j`: `(-1)^{s s' + t t'}`, as a coefficient.
     fn swap_sign(&self, j: usize, k: usize) -> u32 {
-        let (a, b) = (self.gens[j], self.gens[k]);
+        let [a, b] = [j, k].map(|j| self.gens[j]);
         if (a.s() * b.s() + a.t() * b.t()) % 2 == 0 {
             1
         } else {
-            self.prime.as_u32() - 1
+            self.products.prime().as_u32() - 1
         }
     }
 
-    fn dim(&self, b: Bidegree) -> usize {
-        if self.range.is_some_and(|r| r.contains(b)) {
-            self.source.number_of_gens_in_bidegree(b)
+    /// The dimension in a degree of the range, and zero elsewhere.
+    fn dim(&self, d: MultiDegree<N>) -> usize {
+        if self.range.is_some_and(|r| r.contains(d)) {
+            self.products.dimension(d)
         } else {
             0
         }
     }
 
     /// The `B`-coordinates of `v ∈ Ext(b)`, as `(basis monomial, coefficient)`.
-    fn coords(&self, b: Bidegree, v: &FpVector) -> Vec<(usize, u32)> {
+    fn coords(&self, b: MultiDegree<N>, v: &FpVector) -> Vec<(usize, u32)> {
         let Some(cell) = self.cells.get(&b) else {
             assert!(v.is_zero(), "a non-zero vector at {b}, which has no basis");
             return vec![];
         };
-        let mut c = FpVector::new(self.prime, cell.ids.len());
+        let mut c = FpVector::new(self.products.prime(), cell.ids.len());
         for (y, v) in v.iter_nonzero() {
             c.add(&cell.inv[y], v);
         }
         c.iter_nonzero().map(|(i, v)| (cell.ids[i], v)).collect()
     }
 
-    /// The `h_k` products out of `b`, rows over the generators at `b`.
-    fn h_block(&mut self, k: u32, b: Bidegree) -> &Matrix {
-        let source = &self.source;
-        self.h_rows.entry((k, b)).or_insert_with(|| {
-            super::h_product(&**source, k, b).expect("h_k products in range are readable")
-        })
-    }
-
-    /// `m · a_j` read directly: an `h_k` off the differentials, otherwise `f_m` at `a_j` (which
-    /// requires `a_j <= a_lo(m)`).
+    /// `m · a_j` read directly, off the map of `m` if it has to be (which requires
+    /// `a_j <= a_lo(m)`).
     fn direct(&mut self, j: usize, m: usize) -> FpVector {
         let g = self.gens[j];
-        let mb = self.basis[m].b;
-        let d = self.dim(g.degree() + mb);
-        let mut v = FpVector::new(self.prime, d);
+        let degree = self.basis[m].degree;
+        let d = self.dim(g.degree() + degree);
+        let mut v = FpVector::new(self.products.prime(), d);
         if let Repr::Unit = self.basis[m].repr {
             v.set_entry(g.idx(), 1);
             return v;
@@ -320,10 +265,11 @@ where
         if d == 0 {
             return v;
         }
-        if let Some(k) = self.h_index(g) {
-            let mono = self.basis[m].vec.clone();
-            let rows = self.h_block(k, mb);
-            for (y, c) in mono.iter_nonzero() {
+        if self.products.reads_off(g) {
+            let products = &self.products;
+            let rows =
+                (self.rows.entry((j, degree))).or_insert_with(|| products.read_off(g, degree));
+            for (y, c) in self.basis[m].vec.iter_nonzero() {
                 v.as_slice_mut().add(rows.row(y), c);
             }
             return v;
@@ -332,10 +278,10 @@ where
             self.le(j, self.basis[m].lo()),
             "a direct product needs a_j <= a_lo(m)"
         );
-        let map = &self.maps[self.basis[m]
+        let map = self.basis[m]
             .map
-            .expect("the monomial's chain map was lifted")];
-        map.hom.act(v.as_slice_mut(), 1, g);
+            .expect("the monomial's chain map was lifted");
+        self.products.product(map, g, &mut v);
         v
     }
 
@@ -344,7 +290,7 @@ where
         if let Some(v) = self.memo.get(&(j, m)) {
             return v.clone();
         }
-        let v = if self.h_index(self.gens[j]).is_some() || self.le(j, self.basis[m].lo()) {
+        let v = if self.products.reads_off(self.gens[j]) || self.le(j, self.basis[m].lo()) {
             self.direct(j, m)
         } else {
             match self.basis[m].repr {
@@ -358,7 +304,7 @@ where
                 // (m' a_k) a_j = ± (m' a_j) a_k.
                 Repr::Mul(k, m1) => {
                     let w = self.mul(j, m1);
-                    let wb = self.gens[j].degree() + self.basis[m1].b;
+                    let wb = self.gens[j].degree() + self.basis[m1].degree;
                     let mut v = self.mul_vec(k, wb, &w);
                     v.scale(self.swap_sign(j, k));
                     v
@@ -370,8 +316,8 @@ where
     }
 
     /// `w · a_k` for `w ∈ Ext(b)`.
-    fn mul_vec(&mut self, k: usize, b: Bidegree, w: &FpVector) -> FpVector {
-        let mut out = FpVector::new(self.prime, self.dim(b + self.gens[k].degree()));
+    fn mul_vec(&mut self, k: usize, b: MultiDegree<N>, w: &FpVector) -> FpVector {
+        let mut out = FpVector::new(self.products.prime(), self.dim(b + self.gens[k].degree()));
         for (e, c) in self.coords(b, w) {
             let p = self.mul(k, e);
             out.add(&p, c);
@@ -381,7 +327,7 @@ where
 
     /// The candidates at `b`: `(factors, k, m)` for `m' · a_k` with `m` a basis monomial at
     /// `b - |a_k|` and `a_k <= a_lo(m)`, the unit excluded, in increasing monomial order.
-    fn candidates(&self, b: Bidegree) -> Vec<(Vec<u32>, usize, usize)> {
+    fn candidates(&self, b: MultiDegree<N>) -> Vec<(Vec<u32>, usize, usize)> {
         let mut cands = vec![];
         for (k, g) in self.gens.iter().enumerate() {
             let Some(cell) = self.cells.get(&(b - g.degree())) else {
@@ -411,25 +357,12 @@ where
 
     /// The chain map of the basis monomial `m`, created on first use with nothing lifted.
     fn map_of(&mut self, m: usize) -> usize {
-        if let Some(i) = self.basis[m].map {
-            return i;
-        }
-        let mono = &self.basis[m];
-        let class: Vec<u32> = mono.vec.iter().collect();
-        let hom = ResolutionHomomorphism::from_class(
-            String::new(),
-            Arc::clone(&self.source),
-            Arc::clone(&self.target),
-            mono.b,
-            &class,
-        );
-        let i = self.maps.len();
-        self.maps.push(Arc::new(Staircase {
-            hom,
-            stair: RwLock::new(vec![]),
-        }));
-        self.basis[m].map = Some(i);
-        i
+        let mono = &mut self.basis[m];
+        *mono.map.get_or_insert_with(|| {
+            self.products.add_map(mono.degree, &mono.vec);
+            self.maps += 1;
+            self.maps - 1
+        })
     }
 
     /// Decide every bidegree of `range` not yet decided. For a module, `ring` is the ring's
@@ -453,19 +386,19 @@ where
         }
         self.range = Some(new);
         self.memo.clear();
-        let unit = Bidegree::s_t(0, 0);
+        let prime = self.products.prime();
         if self.is_ring && old.is_none() {
-            let mut one = FpVector::new(self.prime, 1);
+            let mut one = FpVector::new(prime, 1);
             one.set_entry(0, 1);
             self.basis.push(Monomial {
-                b: unit,
+                degree: MultiDegree::zero(),
                 factors: vec![],
                 repr: Repr::Unit,
                 vec: one.clone(),
                 map: None,
             });
             self.cells.insert(
-                unit,
+                MultiDegree::zero(),
                 Cell {
                     ids: vec![0],
                     inv: vec![one],
@@ -473,32 +406,26 @@ where
             );
         }
         let is_ring = self.is_ring;
-        let decided = |b: Bidegree| old.is_some_and(|o| o.contains(b)) || (is_ring && b == unit);
+        let decided = |d: MultiDegree<N>| {
+            old.is_some_and(|o| o.contains(d)) || (is_ring && d == MultiDegree::zero())
+        };
         let (t_lo, t_hi) = (new.min_n, new.max_n + new.max_s);
         let mut t0 = t_lo;
         while t0 <= t_hi {
-            // A product m * a with a off the h_i line needs the map of m from an earlier window,
-            // so the window may be no wider than the least t of such an a. Those not yet found
-            // have t >= t0.
-            let width = if !self.free_h {
-                1
-            } else if self.is_ring {
-                self.gens
-                    .iter()
-                    .map(|g| g.degree())
-                    .filter(|d| d.s() != 1)
-                    .map(|d| d.t())
-                    .fold(t0, i32::min)
-                    .max(1)
-            } else {
-                H_FREE_WINDOW
-            };
-            let t1 = (t0 + width - 1).min(t_hi);
-            let window: Vec<Bidegree> = (t0..=t1)
-                .flat_map(|t| (0..=new.max_s).map(move |s| Bidegree::s_t(s, t)))
-                .filter(|&b| {
-                    new.contains(b) && !decided(b) && self.source.number_of_gens_in_bidegree(b) > 0
-                })
+            // A product m * a read off a map needs the map of m from an earlier window, so the window
+            // may be no wider than the least t of such an a. The ring has yet to find those with
+            // t >= t0.
+            let width = (self.gens.iter())
+                .filter(|&&g| !self.products.reads_off(g))
+                .map(MultiDegreeGenerator::t)
+                .chain(self.is_ring.then_some(t0))
+                .min()
+                .unwrap_or(i32::MAX)
+                .max(1);
+            let t1 = t0.saturating_add(width - 1).min(t_hi);
+            let window: Vec<MultiDegree<N>> = (self.products.degrees(t0..t1 + 1, new.max_s))
+                .into_iter()
+                .filter(|&d| new.contains(d) && !decided(d))
                 .collect();
             self.lift_window(&window)?;
             for &b in &window {
@@ -509,42 +436,24 @@ where
         Ok(())
     }
 
-    /// Lift the maps the candidates of `window` are read off, each over the bidegrees up to the
-    /// indecomposables it is read at.
-    fn lift_window(&mut self, window: &[Bidegree]) -> anyhow::Result<()> {
-        let mut grown: Vec<usize> = vec![];
+    /// Lift the maps the candidates of `window` are read off, each as far as the indecomposables it is
+    /// read at.
+    fn lift_window(&mut self, window: &[MultiDegree<N>]) -> anyhow::Result<()> {
+        let mut wanted = BTreeMap::<usize, Vec<MultiDegree<N>>>::new();
         for &b in window {
             for (_, k, m) in self.candidates(b) {
-                let g = self.gens[k];
-                if self.h_index(g).is_some() {
-                    continue;
-                }
-                let i = self.map_of(m);
-                if self.maps[i].grow(g.degree()) {
-                    grown.push(i);
+                if !self.products.reads_off(self.gens[k]) {
+                    let degree = self.gens[k].degree();
+                    wanted.entry(self.map_of(m)).or_default().push(degree);
                 }
             }
         }
-        grown.sort_unstable();
-        grown.dedup();
-        if grown.is_empty() {
-            return Ok(());
-        }
-        let bound = grown.iter().fold(Bidegree::n_s(-1, -1), |acc, &i| {
-            let e = self.maps[i].extent();
-            Bidegree::n_s(acc.n().max(e.n()), acc.s().max(e.s()))
-        });
-        let liftables = grown
-            .iter()
-            .map(|&i| Arc::clone(&self.maps[i]) as Arc<dyn Liftable>)
-            .collect();
-        MultiLift::new(Arc::clone(&self.target), liftables).extend_through_stem(bound)?;
-        Ok(())
+        self.products.lift(&wanted)
     }
 
-    /// Decide the bidegree `b`: its basis monomials and new generators.
-    fn decide(&mut self, b: Bidegree, width: i32) -> anyhow::Result<()> {
-        let p = self.prime;
+    /// Decide the degree `b`: its basis monomials and new generators.
+    fn decide(&mut self, b: MultiDegree<N>, width: i32) -> anyhow::Result<()> {
+        let p = self.products.prime();
         let d = self.dim(b);
         let mut ids = vec![];
         let mut rows: Vec<FpVector> = vec![];
@@ -568,7 +477,7 @@ where
             ids.push(self.basis.len());
             rows.push(v.clone());
             self.basis.push(Monomial {
-                b,
+                degree: b,
                 factors,
                 repr: Repr::Mul(k, m),
                 vec: v,
@@ -580,17 +489,13 @@ where
             pivot[*piv] = true;
         }
         for idx in (0..d).filter(|&i| !pivot[i]) {
-            let g = BidegreeGenerator::new(b, idx);
+            let g = MultiDegreeGenerator::new(b, idx);
             let mut v = FpVector::new(p, d);
             v.set_entry(idx, 1);
             let (factors, repr) = if self.is_ring {
                 ensure!(
-                    !self.free_h || b.s() != 1 || (b.t() as u32).is_power_of_two(),
-                    "an indecomposable at {b} in filtration 1 is not an h_i"
-                );
-                ensure!(
-                    b.s() == 1 || b.t() >= width,
-                    "an indecomposable at {b} off the h_i line below t = {width}"
+                    self.products.reads_off(g) || b.t() >= width,
+                    "an indecomposable at {b}, below t = {width}, is not read off"
                 );
                 let j = self.gens.len();
                 self.gens.push(g);
@@ -603,7 +508,7 @@ where
             ids.push(self.basis.len());
             rows.push(v.clone());
             self.basis.push(Monomial {
-                b,
+                degree: b,
                 factors,
                 repr,
                 vec: v,
@@ -621,7 +526,7 @@ where
     }
 
     /// The ring's basis at `c` for [`Lin::right_products`]. `None` if `c` is out of range.
-    pub fn ring_cell(&self, c: Bidegree) -> Option<RingCell> {
+    pub fn ring_cell(&self, c: MultiDegree<N>) -> Option<RingCell> {
         assert!(self.is_ring);
         if !self.range?.contains(c) {
             return None;
@@ -662,9 +567,9 @@ where
     /// `Ext(M)` at `b + c`. `None` if a bidegree is out of range.
     pub fn right_products(
         &mut self,
-        b: Bidegree,
+        b: MultiDegree<N>,
         x: &FpVector,
-        c: Bidegree,
+        c: MultiDegree<N>,
         cell: &RingCell,
     ) -> Option<Matrix> {
         let range = self.range?;
@@ -672,7 +577,7 @@ where
             return None;
         }
         let dc = cell.inv.len();
-        let mut matrix = Matrix::new(self.prime, dc, self.dim(b + c));
+        let mut matrix = Matrix::new(self.products.prime(), dc, self.dim(b + c));
         for (mu, chain) in cell.chains.iter().enumerate() {
             // x · μ, multiplying in the factors of μ one at a time.
             let (mut w, mut wb) = (x.clone(), b);
