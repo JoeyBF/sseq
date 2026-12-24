@@ -18,9 +18,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
 
 use crate::{
+    algebraic_novikov::unpack,
     ext_algebra::lin::{LinRange, YonedaProducts},
     koszul_lift::{LeanLift, gen_weight},
     motivic_sphere::{TauExt, gen_h, xor_sorted},
+    tau_lift::Backbone,
 };
 
 /// A term $b \cdot g$ of an element of $\tilde K$: the generator and the index of the Milnor
@@ -89,6 +91,18 @@ impl AcMul {
             _ => Monomial::from_paper(0, &[0, 1 << (j - 1)]).expect("exponent out of range"),
         };
         self.engine.index_of(1 << j, &Dual(x)).expect("no dual") as u32
+    }
+
+    /// The basis element that is the classical $P(R)$ at $\tau = 1$, as an index in its degree.
+    ///
+    /// There $\tau_i^2 = \xi_{i+1}$ makes $\tau_i$ the generator $\zeta_{i+1}$ of the classical
+    /// dual, so that $Q(E) P(R)$ is $P(E + 2R)$.
+    fn at_one(&self, r: &[u32]) -> u32 {
+        let q = (0..).zip(r).map(|(i, &e)| (e & 1) << i).sum();
+        let p: PPart = r.iter().map(|&e| e >> 1).collect();
+        let d = (1..).zip(r).map(|(i, &e)| e as i32 * ((1 << i) - 1)).sum();
+        let x = Dual(Monomial::new(q, p));
+        self.engine.index_of(d, &x).expect("not in the basis") as u32
     }
 
     /// The basis elements in $a \cdot b$, the Milnor algebra's order.
@@ -771,6 +785,43 @@ impl<'a> Ktilde<'a> {
         x
     }
 
+    /// The equivalence over the identity from a classical minimal resolution to the complex at
+    /// $\tau = 1$, on the generators of filtration at most `max_s` and stem at most `max_n`, by
+    /// filtration and then degree and index.
+    ///
+    /// At $\tau = 1$ an element of any weights is one of a single weight above them all, so that
+    /// [`Self::homotopy`] solves for it as it does for homogeneous ones.
+    pub fn from_classical(
+        &self,
+        classical: &(impl Backbone + Sync),
+        max_n: i32,
+        max_s: i32,
+    ) -> Vec<BTreeMap<(i32, u32), Vec<Cell>>> {
+        assert!(max_n <= self.max_stem);
+        let mut maps = vec![BTreeMap::from([((0, 0), vec![(self.unit, 0)])])];
+        for s in 1..=max_s {
+            let prev = &maps[s as usize - 1];
+            let gens: Vec<(i32, u32)> = (s..=max_n + s)
+                .flat_map(|t| (0..classical.num_gens(s, t) as u32).map(move |z| (t, z)))
+                .collect();
+            let value = |&(t, z): &(i32, u32)| {
+                let mut x: Vec<Cell> = Vec::new();
+                for (r, y) in classical.terms(s, t, z) {
+                    let (d, c) = (t - y.0, self.ac.at_one(&unpack(r)));
+                    for &(g, b) in &prev[&y] {
+                        let bd = y.0 - self.lift.deg[g as usize];
+                        x.extend(self.ac.mul(d, c, bd, b).iter().map(|&i| (g, i)));
+                    }
+                }
+                normalize(&mut x);
+                ((t, z), self.homotopy(s, t, i32::MAX, &x))
+            };
+            let level: Vec<_> = gens.as_slice().into_maybe_par_iter().map(value).collect();
+            maps.push(level.into_iter().collect());
+        }
+        maps
+    }
+
     /// The cells of a cocycle of $h_0$ for `j` zero and of $h_j$ otherwise times that with cells
     /// `rep`: those with an odd number of terms $Q_0 z$, or $P^{2^{j-1}} z$, of $z$ in `rep` in their
     /// differential.
@@ -1008,11 +1059,15 @@ mod tests {
         tau_lift::Resolved,
     };
 
-    /// The products with the $h_j$ read off the differential are those of chain maps.
-    #[test]
-    fn hopf_products() {
-        const MAX_N: i32 = 18;
-        let (box_n, max_h) = (MAX_N + 3, MAX_N + 2);
+    type SmallResolution = Resolution<FiniteChainComplex<FDModule<MilnorAlgebra>>>;
+
+    /// Runs `check` on the complex through stem `max_n`, with its cohomology, the classical
+    /// resolution it is made from and the largest filtration.
+    fn with_complex(
+        max_n: i32,
+        check: impl FnOnce(&Ktilde<'_>, &TauExt, &Resolved<'_, SmallResolution>, i32),
+    ) {
+        let (box_n, max_h) = (max_n + 3, max_n + 2);
         let max_t = box_n + max_h + 1;
         let mut unit = BiVec::new(0);
         unit.push(1);
@@ -1024,33 +1079,89 @@ mod tests {
         let lean = KoszulLift::new_box(&Resolved(&res), max_h, max_t, box_n, Build::Lean).lean();
         let ext = TauExt::new(&lean, max_h);
         let k = Ktilde::new(&lean, max_t, box_n - 2);
-        let (hopf, rest): (Vec<_>, Vec<_>) = (ext.classes.iter())
-            .filter(|c| c.h >= 1 && c.n() <= MAX_N)
-            .partition(|c| c.h == 1);
-        assert_eq!(hopf.len(), 5);
-        let (mut checked, mut nonzero) = (0, 0);
-        for c in rest {
-            for h in &hopf {
-                if c.n() + h.n() > MAX_N || c.h >= max_h - 1 {
-                    continue;
+        check(&k, &ext, &Resolved(&res), max_h);
+    }
+
+    /// At $\tau = 1$ the classes that some power of $\tau$ kills are zero, and the others are a
+    /// basis of classical $\mathrm{Ext}$.
+    #[test]
+    fn classical_images() {
+        const MAX_N: i32 = 18;
+        with_complex(MAX_N, |k, ext, classical, _| {
+            let maps = k.from_classical(classical, MAX_N, MAX_N);
+            let mut images: BTreeMap<(i32, i32), Vec<Vec<u32>>> = BTreeMap::new();
+            for c in (ext.classes.iter()).filter(|c| c.n() <= MAX_N && c.h <= MAX_N) {
+                let hits = |v: &[Cell]| {
+                    let on_rep =
+                        |&&(g, _): &&Cell| k.lift.deg[g as usize] == c.t && c.rep.contains(&g);
+                    v.iter().filter(on_rep).count() % 2 == 1
+                };
+                let image: Vec<u32> = maps[c.h as usize]
+                    .range((c.t, 0)..(c.t + 1, 0))
+                    .filter(|(_, v)| hits(v))
+                    .map(|((_, z), _)| *z)
+                    .collect();
+                if c.order.is_none() {
+                    images.entry((c.h, c.t)).or_default().push(image);
+                } else {
+                    assert!(image.is_empty(), "({}, {})", c.n(), c.h);
                 }
-                let j = (h.n() + 1).trailing_zeros();
-                let mut f = k.chain_map(&c.rep, (c.h, c.t, c.w));
-                k.extend(&mut f, (h.n(), 1));
-                let by_map = ext.classify(&k.product(&f, &h.rep, 1, h.t), c.w + h.w);
-                let mut rep = c.rep.clone();
-                rep.sort_unstable();
-                let read = ext.classify(&k.times_h(j, &rep), c.w + h.w);
-                assert!(
-                    read.is_some() && read == by_map,
-                    "h_{j} on ({}, {})",
-                    c.n(),
-                    c.h
-                );
-                checked += 1;
-                nonzero += usize::from(read.is_some_and(|v| !v.is_empty()));
             }
-        }
-        assert!(nonzero > 20, "{nonzero} of {checked} products");
+            let mut total = 0;
+            for (s, t) in (0..=MAX_N).flat_map(|s| (s..=s + MAX_N).map(move |t| (s, t))) {
+                let images = images.remove(&(s, t)).unwrap_or_default();
+                let dim = classical.num_gens(s, t);
+                let mut m = Matrix::new(TWO, images.len(), dim);
+                for (i, image) in images.iter().enumerate() {
+                    for &z in image {
+                        m.row_mut(i).add_basis_element(z as usize, 1);
+                    }
+                }
+                assert_eq!(
+                    (images.len(), m.row_reduce()),
+                    (dim, dim),
+                    "({}, {s})",
+                    t - s
+                );
+                total += dim;
+            }
+            assert!(total > 40);
+        });
+    }
+
+    /// The products with the $h_j$ read off the differential are those of chain maps.
+    #[test]
+    fn hopf_products() {
+        const MAX_N: i32 = 18;
+        with_complex(MAX_N, |k, ext, _, max_h| {
+            let (hopf, rest): (Vec<_>, Vec<_>) = (ext.classes.iter())
+                .filter(|c| c.h >= 1 && c.n() <= MAX_N)
+                .partition(|c| c.h == 1);
+            assert_eq!(hopf.len(), 5);
+            let (mut checked, mut nonzero) = (0, 0);
+            for c in rest {
+                for h in &hopf {
+                    if c.n() + h.n() > MAX_N || c.h >= max_h - 1 {
+                        continue;
+                    }
+                    let j = (h.n() + 1).trailing_zeros();
+                    let mut f = k.chain_map(&c.rep, (c.h, c.t, c.w));
+                    k.extend(&mut f, (h.n(), 1));
+                    let by_map = ext.classify(&k.product(&f, &h.rep, 1, h.t), c.w + h.w);
+                    let mut rep = c.rep.clone();
+                    rep.sort_unstable();
+                    let read = ext.classify(&k.times_h(j, &rep), c.w + h.w);
+                    assert!(
+                        read.is_some() && read == by_map,
+                        "h_{j} on ({}, {})",
+                        c.n(),
+                        c.h
+                    );
+                    checked += 1;
+                    nonzero += usize::from(read.is_some_and(|v| !v.is_empty()));
+                }
+            }
+            assert!(nonzero > 20, "{nonzero} of {checked} products");
+        });
     }
 }
