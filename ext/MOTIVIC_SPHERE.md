@@ -1,9 +1,8 @@
 # The C-motivic Adams E2 page of the sphere from the classical resolution
 
-Design and results for `examples/motivic_hpl.rs`, the all-orders lift `koszul_lift::Orders`, the
-transports `KoszulLift::transport_prepared` and `Orders::transported`,
-`motivic_sphere::TauExt::from_complex_truncated`, the `d_3` export of
-`examples/motivic_d3_ctau.rs`, and the spectral-sequence check `examples/motivic_sseq.rs`. Everything is 2-primary and C-motivic. It reads
+Design and results for the module `motivic` (`src/motivic`), the program `examples/motivic_hpl.rs`
+that computes the page with it, the independent `d_3` of `examples/motivic_d3_ctau.rs`, and the
+spectral-sequence check `examples/motivic_sseq.rs`. Everything is 2-primary and C-motivic. It reads
 the saved minimal resolution of the classical sphere and computes no new resolution. Timings were
 measured on `mdt25` (12 cores, 251 GB).
 
@@ -37,25 +36,25 @@ measured on `mdt25` (12 cores, 251 GB).
 power monomial in the `v_i`. The differential is `D = D_0 + D_1 + D_2 + ...`:
 * `D_0` is the Koszul part (the `Q_i`);
 * `D_1` is the classical differential, untwisted;
-* `D_m` for `m ≥ 2` is given by the recursion `D_m = h(Σ_{i<m} D_i D_{m-i} + Σ_j Q_j D_m(g_j))`,
+* `D_m` for `m ≥ 2` can be given by the recursion `D_m = h(Σ_{i<m} D_i D_{m-i} + Σ_j Q_j D_m(g_j))`,
   where `h` is the Koszul contraction.
 
-`Orders` computes `D_m` on demand, modulo a power of τ. Every product in `A_C` is a classical
-Milnor product: `Q(E)P(T)` is `Sq(2T + E)`, with τ-power `(|E_z| − |E_a| − |E_b|)/2`.
+Every product in `A_C` is a classical Milnor product: `Q(E)P(T)` is `Sq(2T + E)`, with τ-power
+`(|E_z| − |E_a| − |E_b|)/2`. The page does not use the recursion, whose terms grow too fast (the
+table below). `KoszulLift` has it on a whole box, as a reference for low stems.
 
-Two transports remove almost all of the work on cells with `K ≠ 0`. Both were checked against
-the recursion and agree on every cell compared.
+Two transports remove the work on cells with `K ≠ 0`. Both agree with the recursion on every cell
+compared.
 
 * **Full transport.** `D_m(x ⊗ γ_K)` is obtained from `D_m(x ⊗ 1)`. Each term
   `τ^e Q(E)P(R)(x' ⊗ γ_L)` gives `τ^e Q(E)P(R_1)(x' ⊗ γ_L γ_{K'})`, for every split
   `R = R_1 + R_2` and every `γ_{K'}` in `χ(P(R_2)) γ_K`. This is how `D_1` is built, from the
   coproduct of `P(R)`.
   * Check: 66,286 cells with `K ≠ 0` at stems 30, 60 and 80, `m ≤ 9`, none differing.
-  * `Orders::with_transport`.
 * **Constant transport.** The cochain differential `δ_e` on every cell comes from the Q-free
   terms of `D(x ⊗ 1)` the same way, with `R_1 = 0`.
   * Check: all cells at stems 30 and 45; 863,233 pairs at stem 60; up to τ^6.
-  * `KoszulLift::transport_prepared`.
+  * `D1Source::transport`.
 
 ### The lift without the `Q_i`
 
@@ -65,8 +64,7 @@ them `θ_p`. In `A_C/(Q_0, Q_1, …)`, the doubled classical algebra with τ adj
     d θ_p + θ_p d = Σ_{0<i<p} θ_i θ_{p-i},      θ_p : P_a → Γ_{2p} ⊗ P_{a-2p-1}.
 
 `Thetas` (`motivic/tensored/theta.rs`) solves this over the classical resolution, one monomial `γ_L` at a
-time. `HPL_THETA=<p>` uses it in `motivic_hpl` for powers through `p`, with starting values from
-`Orders`; adding `HPL_THETA_CHOOSE=` solves for those too, so that nothing comes from `Orders`.
+time.
 
 The solver (`motivic/tensored/doubled.rs`) also does maps, in `CellMap`. Both are internal to the
 resolution on cells (section "Any resolution").
@@ -99,10 +97,12 @@ resolution on cells (section "Any resolution").
 * **Order.** All the chains take each step together, and the values a step reads are computed before
   it, by power of `τ` and then by filtration (`fill`). Threads that meet the same missing
   value otherwise each compute it: with 10 threads at stem 220 that added about 30% to the products.
-* **`δ_1`.** With `HPL_CHAIN_SIDE=1` and no `HPL_D3`, step 1 of the transfer comes from `θ_1`. It
-  gives the same differential, entry for entry, as `motivic_d3_ctau` at stems 120 and 160.
+* **`δ_1`.** Step 1 of the transfer comes from `θ_1`. It gives the same differential, entry for
+  entry, as `motivic_d3_ctau` at stems 120 and 160.
 
-| stem | CPU, `Orders` | CPU, `Thetas` | memory, `Orders` | memory, `Thetas` |
+Against the recursion, computed only where asked for:
+
+| stem | CPU, recursion | CPU, `Thetas` | memory, recursion | memory, `Thetas` |
 |---|---|---|---|---|
 | 120 | 89 s | 12 s | 2.9 GB | 0.3 GB |
 | 140 | 663 s | 36 s | 12.9 GB | 0.7 GB |
@@ -120,6 +120,10 @@ over `A_C` that solves an equation `Σ L R = 0`, a power of τ at a time:
 * `NullHomotopy`, of two of those with product zero, by `H D' + D H + Φ Ψ = 0`. Two give a Massey
   product.
 
+The equations are in `equation.rs`, as sums of products of the lift being solved for and of others.
+A `DoubledLift` is the same with coefficients in the quotient of `A_C` by the `Q_i` (below), and
+solves the same equations. `cochain.rs` finds a cochain with a given coboundary, for both.
+
 `Cohomology` reads `Ext` off the constant terms of a `Differential` by persistence. A resolution may
 have a `Shortcut` to the constant terms, which is all that and the products need.
 
@@ -135,8 +139,9 @@ shortcuts: `Thetas` for the differential and `CellMap` for the map of a class on
   there `τ = 1` gives `Sq⁰`.
 * **Completing `Θ`.** The general lifts need all of `D`, with `Θ` as its part without a `Q_i`. On cells
   over `P_{2p}` its other terms can change by `τ^p d γ_M`. No equation there sees that, but it adds a
-  coboundary to an obstruction on `P_{2p+1}`. `Tensored::completed` solves for it. It first
-  matters in stem 27.
+  coboundary to an obstruction on `P_{2p+1}`. `Tensored::with_thetas` solves for it. It first
+  matters in stem 27. It also checks that every `θ_p` it uses is determined, having been solved for
+  far enough past the range.
 * **Checks.** All three give the page through stem 14, the same ranks of multiplication by `h_0`, …,
   `h_4` in every tridegree through stem 18, `⟨h_0, h_1, h_0⟩ = τ h_1²` and `⟨h_1, h_0, h_1⟩ = h_0 h_2`.
   `Θ` completes, with its constant terms, on all cells of filtration at most 8 in degree at most 32.
@@ -162,21 +167,24 @@ classical algebra with τ adjoined.
 * **What is lost.** Not every endomorphism of `G` over `B` is `B ⊗_A` of something. Those that are
   respect the coaction of `G` on itself. So a solution of `[Θ, Φ] = 0` with the right cocycle need not
   be the map of the class, and a choice of `Φ_p` need not extend to `Φ_{p+1}`.
-* **When it matters.** Each `Φ_p` is chosen up to a cocycle. Products are linear in `Φ`, so it is enough
-  to change it by one basis element at a time. Compared exactly with the maps solved over `A_C`:
+* **When it matters.** Each `Φ_p` is chosen up to a class in the cohomology of `Hom(P, Γ)`; changing it by
+  a coboundary changes nothing. Products are linear in `Φ`, so it is enough to change it by one class
+  of a basis at a time (`DoubledLift::choices`). Compared exactly with the maps solved over `A_C`:
 
-  | order `m` | range (stem, filtration) | classes | changes tried | no extension | wrong product |
-  |---|---|---|---|---|---|
-  | 0, 1 | 18, 9 | 35 | 219 | 0 | 0 |
-  | 0, 1 | 18, 9, solved 10 further | 35 | 448 | 0 | 0 |
-  | 0, 1 | 24, 12 | 55 | 513 | 0 | 0 |
-  | 2, 3 | 18, 9 | 15 | 276 | 8 | 1 |
+  | order `m` | range (stem, filtration) | choices | no extension | wrong product |
+  |---|---|---|---|---|
+  | 0, 1 | 18, 9 | 34 | 0 | 0 |
+  | 0, 1 | 24, 12 | 64 | 0 | 0 |
+  | 2, 3 | 18, 9 | 43 | 9 | 1 |
 
-  At most 12 changes were tried for each `p` in the third row, 10 in the fourth, and 40 in the second.
   The wrong product is `h_0^3` on the class in stem 17, filtration 4, weight 10. For the class in stem
   15, filtration 4, weight 8, of order 3, the first choice of `Φ_1` does not extend and others do. So
   the shortcut stops at `m = 1`. That it is right there is observed, not proved. For `m ≥ 2` the
   coaction has to be part of the equation.
+* **Not by a coproduct.** With `Δ : G → G ⊗ G` the map of every class would be `(x ⊗ 1)Δ`. At `τ = 0` a lazy
+  `Δ` is easy to compute, and is 8 times the size of the maps it contains at stem 10, 12 times at 20
+  and 30, and 30 times at 40. Past `τ = 0` it does not help: `Δ` is itself fixed only up to classes that
+  say how the `Q_i` multiply, which `B` does not see.
 
 ### The transfer
 
@@ -189,17 +197,21 @@ The strong deformation retraction onto E_1 has three maps:
 * `h`: the source combination of the coboundary columns dead at the level, applied after the
   part outside the cocycles is removed using the outgoing columns.
 
-The side conditions hold, so the transferred differential `D = Σ τ^e D_e` squares to zero. It is
-computed by `u_0 = i x`, `w_e = Σ_{f≤e} δ_f u_{e−f}`, `D_e x = p w_e`, `u_e = h w_e`.
+The side conditions hold, so the transferred differential `Σ τ^e δ^E_e` squares to zero. It is
+`u_0 = i x`, `w_e = Σ_{f≤e} δ_f u_{e−f}`, `δ^E_e x = p w_e`, `u_e = h w_e`.
 
-On the chain side the transpose `hᵀ` is applied one chain at a time (`Hpl::h_transpose`): two
+`Transfer` (`motivic/transfer.rs`) computes the transpose. The coefficient of `δ^E_e x` on a tower is
+`⟨C_0, i x⟩`, for a chain `C_0` that the transposed series makes of the functional of the tower. So
+`D` is needed only on the cells of the chains. The transpose `hᵀ` is applied one chain at a time: two
 upward passes through the echelon columns, each solving for the functional with given values on
-them, and one `δ_0ᵀ` between. `HPL_H_CHECK=1` compares it with `h` on every basis cochain.
+them, and one `δ_0ᵀ` between.
 
 ### Persistence
 
 Every `δ_e` preserves the motivic degree `t = 2u + k` and raises `h` by one.
-`TauExt::from_complex_truncated` therefore reduces each `(h, t)` on its own:
+The transferred complex, with the power of τ each column is known to, is a `PartialComplex`
+(`motivic/partial.rs`). Its `homology`, by `TauExt::from_complex_truncated`, reduces each `(h, t)` on
+its own:
 * cells are sorted by weight, and a class's order is the gap in weight;
 * the differential out of `(h, t)` is known modulo `τ^{P(h,t)+1}`, and the reduction of `(h, t)`
   drops, after every column addition, the entries more than `P(h, t)` above the source weight.
@@ -236,10 +248,11 @@ no differential beyond that power is missing.
 `motivic_hpl` with `RANKS=<rank.csv>`:
 1. Transfers every E_1 element to τ^1, or takes `δ_1` from `motivic_d3_ctau` (below).
 2. For each `(n, s)` with an excess, raises by one the power out of `(s − 1, t)` and `(s, t)`,
-   `t = n + s`, and transfers only the elements there again (the tables of `δ_e` already made
-   remain exact). An excess is a class of `(s, t)` that supports a differential, or is hit by
+   `t = n + s`, and transfers only the elements there again. An excess is a class of `(s, t)` that supports a differential, or is hit by
    one, beyond the power computed, so only those two reductions need more.
 3. Stops when no `(n, s)` has an excess.
+
+Step 2 is `PartialComplex::refine`.
 
 The transferred complex is saved after every round; `HPL_RESUME=<dir>` starts the rounds from a
 saved complex instead of from step 1.
@@ -343,16 +356,9 @@ RANKS=<save>/rank.csv RAYON_NUM_THREADS=12 RUST_LOG=warn \
     target/release/examples/motivic_hpl <save copy> <max stem> 1 <out dir>
 ```
 
-This writes `generators.csv` (`n,s,w,order`, with `order` empty for τ-free). Beside it, it writes
-the transferred complex (`cells.csv`, `delta.csv`, `caps.csv` as `h,t,power`). `HPL_COMPLEX=<out
-dir>` redoes the persistence from that complex.
-
-The same page by the lift without the `Q_i`, which is far faster:
-
-```
-HPL_THETA=8 HPL_THETA_CHOOSE= HPL_CHAIN_SIDE=1 RANKS=... \
-    target/release/examples/motivic_hpl <save copy> <N> 1 <out dir>
-```
+This writes `generators.csv` (`n,s,w,order,count`, with `order` `free` for τ-free and `>P` where only
+that is known). Beside it, it writes the transferred complex (`cells.csv`, `delta.csv`, `caps.csv`,
+`cell_caps.csv`). The other settings are the fields of `Options` in the program.
 
 With `d_3` from `motivic_d3_ctau`, for stem `N`:
 

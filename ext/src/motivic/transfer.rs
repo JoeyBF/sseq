@@ -1,0 +1,546 @@
+//! The $E_1$ page of the filtration by powers of $v_0$ with the differential of $A_\mathbb{C}$.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
+
+use maybe_rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::tensored::{doubled::DashMap, theta::Thetas};
+use crate::{
+    ctau::{QAlgebra, QMono as CtauMono},
+    ctau_dual::Exported,
+    ctau_scale::{Complex, NEVER, ScaledExt, Space, StreamedBackbone, cancel_pairs},
+    koszul_lift::{Classical, D1Source, Prepared},
+    tau_lift::{Backbone, Gen},
+};
+
+/// A space of cochains read at one level: filtration, weight, level.
+type Key = (i32, i32, i32);
+
+/// A class of $E_1$: filtration, weight, tower and level.
+pub type Element = (i32, i32, u32, i32);
+
+/// The elements of $E_1$: each tower at each level it lives at.
+pub struct Elements {
+    list: Vec<Element>,
+    index: FxHashMap<Element, u32>,
+    /// The largest filtration of $\mathrm{Ext}$ kept.
+    max_s: i32,
+}
+
+impl Elements {
+    /// Those of filtration at most `max_s` in the motivic degrees that `keep` keeps.
+    pub fn new(ext: &ScaledExt, max_s: i32, keep: impl Fn(i32) -> bool) -> Self {
+        let mut list: Vec<Element> = Vec::new();
+        for &(a, u) in ext.keys() {
+            let red = ext.reduced(a, u).unwrap();
+            for i in 0..red.towers.len() {
+                let (b, len) = red.tower(i);
+                let end = if len == NEVER {
+                    i32::MAX
+                } else {
+                    b as i32 + len as i32
+                };
+                let levels = (b as i32..end.min(max_s - a + 1)).filter(|&k| keep(2 * u + k));
+                list.extend(levels.map(|k| (a, u, i as u32, k)));
+            }
+        }
+        let index = (list.iter().zip(0..)).map(|(&x, i)| (x, i)).collect();
+        Self { list, index, max_s }
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The index of an element.
+    pub fn index(&self, x: &Element) -> Option<u32> {
+        self.index.get(x).copied()
+    }
+
+    /// The weights.
+    pub fn weights(&self) -> Vec<i32> {
+        self.list.iter().map(|x| x.1).collect()
+    }
+
+    /// The filtrations in $\mathrm{Ext}$.
+    pub fn filtrations(&self) -> Vec<i32> {
+        self.list.iter().map(|x| x.0 + x.3).collect()
+    }
+
+    /// The motivic degrees.
+    pub fn degrees(&self) -> Vec<i32> {
+        self.list.iter().map(|x| 2 * x.1 + x.3).collect()
+    }
+}
+
+/// For each functional alive at the target, its index and the chain $C_0$ of [`Transfer::sweep`].
+type Swept = Vec<(usize, Vec<u32>)>;
+
+/// The differential $\sum \tau^e \delta^E_e$ that $D = \sum \tau^e \delta_e$ gives on
+/// $E_1 = H(\delta_0)$, by homological perturbation.
+///
+/// The coefficient of $\delta^E_e u_0$ on a tower is $\langle \psi, \delta^E_e u_0 \rangle =
+/// \langle C_0, u_0 \rangle$, for $\psi$ the functional of the tower and $C_0$ a chain that the
+/// transpose of the perturbation series makes of it. So $D$ is needed only on the cells of the
+/// chains, and there without its terms with a $Q_i$, which [`Thetas`] gives.
+pub struct Transfer<'a, B> {
+    q: &'a QAlgebra,
+    bb: &'a StreamedBackbone,
+    cx: &'a Complex,
+    ext: &'a ScaledExt,
+    source: &'a D1Source<'a, B>,
+    thetas: &'a Thetas<'a, B>,
+    /// The functionals of the towers.
+    dual: &'a Exported,
+    /// The classical differential of each generator.
+    classical: DashMap<Classical, Arc<Prepared>>,
+    /// The terms of $D(x \otimes 1)$ with a power of $\tau$, and the power it is exact to.
+    lifted: DashMap<Classical, (Arc<Prepared>, u32)>,
+    /// By source and power $e$.
+    swept: FxHashMap<(Key, u32), Swept>,
+    /// For a target: the tower of each functional alive there and the inverse of their
+    /// matrix on the tower generators.
+    #[allow(clippy::type_complexity)]
+    basis: FxHashMap<Key, Arc<(Vec<usize>, Vec<Vec<bool>>)>>,
+    /// Coordinates pushed, and coordinates $h^T$ produced.
+    pushed: usize,
+    transposed: usize,
+}
+
+impl<'a, B: Backbone + Sync> Transfer<'a, B> {
+    /// The transfer to `ext` of the lift `thetas` gives.
+    pub fn new(
+        (q, bb, cx, ext): (
+            &'a QAlgebra,
+            &'a StreamedBackbone,
+            &'a Complex,
+            &'a ScaledExt,
+        ),
+        source: &'a D1Source<'a, B>,
+        thetas: &'a Thetas<'a, B>,
+        dual: &'a Exported,
+    ) -> Self {
+        assert!(cx.attach.is_empty(), "delta_0^T has no attaching maps");
+        Self {
+            q,
+            bb,
+            cx,
+            ext,
+            source,
+            thetas,
+            dual,
+            classical: Default::default(),
+            lifted: Default::default(),
+            swept: Default::default(),
+            basis: Default::default(),
+            pushed: 0,
+            transposed: 0,
+        }
+    }
+
+    /// The columns of the differential on the elements `xs`, as `(y, e)` for $\tau^e y$, for the $e$
+    /// from `low` to `cap[x]`.
+    pub fn columns(
+        &mut self,
+        elements: &Elements,
+        xs: &[usize],
+        low: u32,
+        cap: &[u32],
+    ) -> Vec<(usize, Vec<(u32, u32)>)> {
+        let mut xs: Vec<usize> = xs.to_vec();
+        xs.sort_unstable_by_key(|&x| (cap[x], elements.list[x]));
+        // Below stem 1 there is nothing to hit.
+        let powers = |this: &Self, x: usize| {
+            let (a, u, _, k) = elements.list[x];
+            let reach = if 2 * u - a < 1 {
+                0
+            } else {
+                this.reach(a, u, k, cap[x])
+            };
+            low..=reach
+        };
+        let mut by_cap: BTreeMap<u32, Vec<(Key, u32)>> = Default::default();
+        for &x in &xs {
+            let (a, u, _, k) = elements.list[x];
+            for e in powers(self, x) {
+                by_cap.entry(cap[x]).or_default().push(((a, u, k), e));
+            }
+        }
+        for (c, mut need) in by_cap {
+            self.thetas.prepare(c);
+            need.sort_unstable();
+            need.dedup();
+            need.retain(|ke| !self.swept.contains_key(ke));
+            self.sweep(&need);
+        }
+        xs.into_iter()
+            .map(|x| {
+                let (a, u, i, k) = elements.list[x];
+                let red = self.ext.reduced(a, u).expect("a tower's space");
+                let u0: FxHashSet<u32> = red.generator(i as usize).iter().copied().collect();
+                let mut column = Vec::new();
+                for e in powers(self, x) {
+                    let (ta, tu, tk) = target((a, u, k), e);
+                    let values: Vec<bool> = (self.swept[&((a, u, k), e)].iter())
+                        .map(|(_, c)| c.iter().filter(|p| u0.contains(p)).count() % 2 == 1)
+                        .collect();
+                    for t in self.towers((ta, tu, tk), &values) {
+                        match elements.index(&(ta, tu, t as u32, tk)) {
+                            Some(y) => column.push((y, e)),
+                            // Within the filtrations kept, a missing element would make a term
+                            // read as zero.
+                            None => assert!(
+                                ta + tk > elements.max_s,
+                                "delta_{e} of {:?} reached tower {t} of {:?} at level {tk}, not \
+                                 an element",
+                                elements.list[x],
+                                (ta, tu)
+                            ),
+                        }
+                    }
+                }
+                (x, column)
+            })
+            .collect()
+    }
+
+    /// The sizes of what was computed.
+    pub fn report(&self) -> String {
+        format!(
+            "{} chains swept, {} coordinates pushed, h^T on {} coordinates; act: {:?} computed \
+             (since cleared, clears)\n  {}",
+            self.swept.len(),
+            self.pushed,
+            self.transposed,
+            self.source.act_stats(),
+            self.thetas.report()
+        )
+    }
+
+    /// The cochains of filtration `a`, weight `u`.
+    fn space(&self, a: i32, u: i32) -> Arc<Space> {
+        self.ext.space(self.q, self.bb, a, u)
+    }
+
+    /// The largest $e$ at most `cap` for which $\delta^E_e$ can be nonzero on an element.
+    fn reach(&self, a: i32, u: i32, k: i32, cap: u32) -> u32 {
+        let within = |e: &u32| {
+            let (a, u, k) = target((a, u, k), *e);
+            k >= 0 && self.ext.reduced(a, u).is_some()
+        };
+        (1..=cap).take_while(within).count() as u32
+    }
+
+    /// The terms $\tau^p P(R) g$ of $D(x \otimes 1)$ without a $Q_i$: those with $p = 0$ for `pow`
+    /// zero, and otherwise those with $1 \leq p \leq$ `pow` and maybe others above. No lock is held
+    /// while it is computed, so two threads may both compute it.
+    fn lifted(&self, x: Classical, pow: u32) -> Arc<Prepared> {
+        if pow == 0 {
+            if let Some(b) = self.classical.get(&x) {
+                return Arc::clone(&b);
+            }
+            let b = Arc::new(self.source.classical(x));
+            self.classical.insert(x, Arc::clone(&b));
+            return b;
+        }
+        if let Some(b) = self.lifted.get(&x).filter(|b| b.1 >= pow) {
+            return Arc::clone(&b.0);
+        }
+        let b = Arc::new(self.thetas.prepared(x, pow));
+        self.lifted.insert(x, (Arc::clone(&b), pow));
+        b
+    }
+
+    /// Has [`Thetas`] compute what [`Self::push`] reads for each `(key, chain, f)`, through
+    /// $\delta_f$.
+    fn fill<'c>(&self, pushes: impl Iterator<Item = (Key, &'c [u32], u32)>) {
+        let mut want: FxHashMap<Classical, u32> = FxHashMap::default();
+        for ((a, u, k), chain, f) in pushes {
+            let space = self.space(a, u);
+            for &p in chain {
+                let (g, _) = cell(self.q, &space, a, p, k);
+                let most = want.entry((g.0, g.1)).or_default();
+                *most = f.max(*most);
+            }
+        }
+        self.thetas.lift().fill(want.into_iter().collect());
+    }
+
+    /// $\delta_f^T$ of the chain with coordinates `chain` at `key`: the coordinates it reaches
+    /// at filtration `a - 2f - 1`, weight `u - f`.
+    ///
+    /// A term of $D$ reaches the cochains on the same cell of the complex, and through each action
+    /// into that cell, those on the cell it comes from.
+    fn push(&self, key: Key, chain: &[u32], f: u32) -> Vec<u32> {
+        let (a, u, k) = key;
+        let tgt = self.space(a, u);
+        let src = self.space(a - 2 * f as i32 - 1, u - f as i32);
+        let mut out = Vec::new();
+        for &p in chain {
+            let (g, c) = cell(self.q, &tgt, a, p, k);
+            let lifted = self.lifted((g.0, g.1), f);
+            let actions = self.cx.actions.iter().filter(|x| x.2 == c);
+            let through = actions.map(|&(r, from, _)| (r, from));
+            for (r, c) in std::iter::once((0, c)).chain(through) {
+                for (g2, e) in self.source.transport(&lifted, g, r) {
+                    if e == f {
+                        out.push(position(self.q, &src, &g2, c));
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        cancel_pairs(&mut out);
+        out
+    }
+
+    /// $h^T$ at `key` of a chain of filtration `a - 1`: the coordinates $q$ of `key` with
+    /// $\langle$ `v`, $h e_q \rangle = 1$, for the homotopy $h$ that takes a cochain, less the
+    /// combination of columns into `a + 1` with the same $\delta_0$, to the combination of
+    /// columns into `key`, dead at the level, that it is.
+    ///
+    /// With $E$, $C$ the columns into `key` and their sources, $E'$, $C'$ those out of it, $h$ is
+    /// $C E^{-1} (1 + C' E'^{-1} \delta_0)$ on the columns dead at the level, so its transpose is
+    /// two solves for functionals and one $\delta_0^T$.
+    fn h_transpose(&self, key: Key, v: &[u32]) -> Vec<u32> {
+        let (a, u, k) = key;
+        let Some(red) = self.ext.reduced(a, u) else {
+            return Vec::new();
+        };
+        if v.is_empty() {
+            return Vec::new();
+        }
+        let level = k as usize;
+        let odd = |of: &[bool], on: &[u32]| on.iter().filter(|&&p| of[p as usize]).count() % 2 == 1;
+        let support = |of: &[bool]| -> Vec<u32> {
+            (0..of.len() as u32).filter(|&p| of[p as usize]).collect()
+        };
+        let mut of = vec![false; self.space(a - 1, u).dim()];
+        for &p in v {
+            of[p as usize] = true;
+        }
+        let end = self.space(a, u).level_end(level);
+        let mut on = red.echelon.solve_transposed(end, |c| {
+            red.levels(c).1 as usize <= level && odd(&of, red.combo(c))
+        });
+        let mut out = support(&on);
+        if let Some(next) = self.ext.reduced(a + 1, u) {
+            let end = self.space(a + 1, u).level_end(level);
+            on.resize(self.space(a, u).dim(), false);
+            let back = next
+                .echelon
+                .solve_transposed(end, |c| odd(&on, next.combo(c)));
+            out = xor(&out, &self.push((a + 1, u, k), &support(&back), 0));
+        }
+        out
+    }
+
+    /// Computes, for each `((a, u, k), e)` of `need` and functional $\psi$ alive at the target of
+    /// $\delta^E_e$, the chain $C_0$ with $\langle C_0, u_0 \rangle = \langle \psi, \delta^E_e u_0
+    /// \rangle$ for every cocycle $u_0$ there.
+    ///
+    /// It is the transpose of the perturbation series: $C_{e - f} \mathrel{+}= \delta_f^T \psi$,
+    /// then from $m = e - 1$ down, $C_{m - f} \mathrel{+}= \delta_f^T h^T C_m$, with $C_m$ on
+    /// $(a + 2m, u + m)$. All the chains take each step together, so that the lifts a step reads
+    /// are computed before it, each once.
+    fn sweep(&mut self, need: &[(Key, u32)]) {
+        let mut jobs: Vec<((Key, u32), usize, Vec<u32>)> = Vec::new();
+        for &((a, u, k), e) in need {
+            let (ta, tu, tk) = target((a, u, k), e);
+            let tspace = self.space(ta, tu);
+            for (j, z) in self.dual.towers_at(ta, tu).iter().enumerate() {
+                let birth = tspace.level(z.psi()[0]) as i32;
+                if !(birth <= tk && tk < z.death() as i32) {
+                    continue;
+                }
+                let psi: Vec<u32> = z
+                    .psi()
+                    .iter()
+                    .copied()
+                    .filter(|&p| tspace.level(p) as i32 <= tk)
+                    .collect();
+                jobs.push((((a, u, k), e), j, psi));
+            }
+        }
+        let (pushed, transposed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        self.fill(
+            jobs.iter()
+                .map(|(ke, _, psi)| (target(ke.0, ke.1), &psi[..], ke.1)),
+        );
+        let mut chains: Vec<Vec<Vec<u32>>> = (&jobs)
+            .into_maybe_par_iter()
+            .map(|(ke, _, psi)| {
+                pushed.fetch_add(psi.len() * ke.1 as usize, Relaxed);
+                let push = |m: u32| self.push(target(ke.0, ke.1), psi, ke.1 - m);
+                (0..ke.1).map(push).collect()
+            })
+            .collect();
+        let top = jobs.iter().map(|(ke, ..)| ke.1).max().unwrap_or(0);
+        for m in (1..top).rev() {
+            let lifted: Vec<(usize, Key, Vec<u32>)> = (0..jobs.len())
+                .filter(|&i| chains[i].get(m as usize).is_some_and(|c| !c.is_empty()))
+                .collect::<Vec<_>>()
+                .into_maybe_par_iter()
+                .map(|i| {
+                    let key = target(jobs[i].0.0, m);
+                    (i, key, self.h_transpose(key, &chains[i][m as usize]))
+                })
+                .collect();
+            self.fill(lifted.iter().map(|(_, key, hv)| (*key, &hv[..], m)));
+            let pushes: Vec<(usize, Vec<Vec<u32>>)> = lifted
+                .into_maybe_par_iter()
+                .map(|(i, key, hv)| {
+                    transposed.fetch_add(hv.len(), Relaxed);
+                    pushed.fetch_add(hv.len() * m as usize, Relaxed);
+                    let push = |n: u32| self.push(key, &hv, m - n);
+                    (i, (0..m).map(push).collect())
+                })
+                .collect();
+            for (i, vs) in pushes {
+                for (c, v) in chains[i].iter_mut().zip(vs) {
+                    *c = xor(c, &v);
+                }
+            }
+        }
+        let done = jobs
+            .into_iter()
+            .zip(chains)
+            .map(|((ke, j, _), mut c)| (ke, j, std::mem::take(&mut c[0])));
+        self.pushed += pushed.into_inner();
+        self.transposed += transposed.into_inner();
+        self.swept.extend(need.iter().map(|&ke| (ke, Vec::new())));
+        for (ke, j, c0) in done {
+            self.swept.entry(ke).or_default().push((j, c0));
+        }
+    }
+
+    /// The towers of `key` whose coordinates sum to the functional values `vals`, given in the
+    /// order of the functionals alive there: they are dual to the towers only up to a
+    /// unitriangular change of basis, as in motivic_d3_ctau's DELTA_OUT.
+    fn towers(&mut self, key: Key, vals: &[bool]) -> Vec<usize> {
+        let (ta, tu, tk) = key;
+        let space = |a, u| self.ext.space(self.q, self.bb, a, u);
+        let basis = Arc::clone(self.basis.entry(key).or_insert_with(|| {
+            let tspace = space(ta, tu);
+            let funcs = self.dual.towers_at(ta, tu);
+            let js: Vec<usize> = (0..funcs.len())
+                .filter(|&j| {
+                    let birth = tspace.level(funcs[j].psi()[0]) as i32;
+                    birth <= tk && tk < funcs[j].death() as i32
+                })
+                .collect();
+            let tred = self.ext.reduced(ta, tu).unwrap();
+            let tower: Vec<usize> = js
+                .iter()
+                .map(|&j| {
+                    let c = tred.echelon.pivot_column(funcs[j].psi()[0] as usize)?;
+                    Some(tred.tower_of(c)? as usize)
+                })
+                .collect::<Option<_>>()
+                .expect("a functional without a tower");
+            let m: Vec<Vec<bool>> = js
+                .iter()
+                .map(|&j| {
+                    tower
+                        .iter()
+                        .map(|&t| {
+                            let g: rustc_hash::FxHashSet<u32> =
+                                tred.generator(t).iter().copied().collect();
+                            funcs[j].psi().iter().filter(|p| g.contains(p)).count() % 2 == 1
+                        })
+                        .collect()
+                })
+                .collect();
+            Arc::new((
+                tower,
+                invert(&m).expect("functionals not dual to the towers"),
+            ))
+        }));
+        let (tower, inv) = &*basis;
+        assert_eq!(inv.len(), vals.len());
+        inv.iter()
+            .enumerate()
+            .filter(|(_, row)| row.iter().zip(vals).filter(|&(&r, &v)| r && v).count() % 2 == 1)
+            .map(|(c, _)| tower[c])
+            .collect()
+    }
+}
+
+/// Where $\delta_e$ takes a space at a level.
+fn target((a, u, k): Key, e: u32) -> Key {
+    let e = e as i32;
+    (a + 2 * e + 1, u + e, k - 2 * e)
+}
+
+/// The cell of the cochain at `pos` of `space` (filtration `a`) read at level `k`, and the cell
+/// of the complex it is on.
+fn cell(q: &QAlgebra, space: &Space, a: i32, pos: u32, k: i32) -> (Gen, usize) {
+    let (c, t, i, m, level): (usize, u16, u32, CtauMono, u16) = space.decode(q, pos);
+    let mut g: Gen = (a, (t as i32, i), Default::default());
+    g.2[0] = (k - level as i32) as u16;
+    for (j, &e) in m.iter().enumerate() {
+        if e > 0 {
+            g.2[j + 1] = e;
+        }
+    }
+    (g, c)
+}
+
+/// The position of a cell on cell `c` of the complex in `space`, if its $q_0$-free part is a
+/// monomial of it.
+fn position(q: &QAlgebra, space: &Space, g: &Gen, c: usize) -> u32 {
+    let mut m: CtauMono = Default::default();
+    for j in 1..g.2.len() {
+        if g.2[j] > 0 {
+            m[j - 1] = g.2[j];
+        }
+    }
+    space.pos(q, c, g.1.0 as u16, g.1.1, &m)
+}
+
+/// Exclusive or of sorted position lists.
+fn xor(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = a.iter().chain(b).copied().collect();
+    cancel_pairs(&mut v);
+    v
+}
+
+/// The inverse over $\mathbb{F}_2$ of a square matrix given by its rows, if it is invertible.
+fn invert(m: &[Vec<bool>]) -> Option<Vec<Vec<bool>>> {
+    let n = m.len();
+    let mut a: Vec<Vec<bool>> = m
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let mut row = r.clone();
+            row.extend((0..n).map(|j| j == i));
+            row
+        })
+        .collect();
+    for c in 0..n {
+        let p = (c..n).find(|&r| a[r][c])?;
+        a.swap(c, p);
+        for r in 0..n {
+            if r != c && a[r][c] {
+                let pivot = a[c].clone();
+                for (x, y) in a[r].iter_mut().zip(pivot) {
+                    *x ^= y;
+                }
+            }
+        }
+    }
+    Some(a.into_iter().map(|r| r[n..].to_vec()).collect())
+}

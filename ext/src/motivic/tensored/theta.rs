@@ -3,27 +3,14 @@
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 use super::{
-    doubled::{Context, DoubledLift, Elt, Sum, Values, collect, ones, operation_degree},
+    doubled::{Context, DoubledLift, Elt, Values, ones, operation_degree},
     start::Found,
 };
 use crate::{
-    koszul_lift::{Classical, D1Source, Orders, Prepared},
+    koszul_lift::{Classical, D1Source, Prepared},
     motivic::equation::Equation,
     tau_lift::{Backbone, Gen},
 };
-
-/// Where [`Thetas`] takes its starting values $\theta_p$ on $P_{2p+1}$ from.
-pub enum Start<'a> {
-    /// The lift over the whole algebra, which also gives the values below filtration $2p + 1$ for
-    /// the largest $p$, as `seeded` in [`Thetas`].
-    Recursion(&'a Orders<'a>),
-    /// The equation for them, on generators of stem at most `max_n`. `flips` are classes, as
-    /// `(p, index)`, to add to the solution found; $\theta_1$ is the nonzero class.
-    Solved {
-        max_n: i32,
-        flips: Vec<(u32, usize)>,
-    },
-}
 
 /// The parts $\theta_p \colon P_a \to \Gamma_{2p} \otimes P_{a-2p-1}$ of the lifted differential.
 ///
@@ -31,14 +18,11 @@ pub enum Start<'a> {
 /// $D$ becomes $\sum \tau^p \theta_p$ with $\theta_0 = d$ and $\theta_p$ the $Q$-free part of
 /// $D_{2p+1}$, and $D^2 = 0$ reads
 /// $$d \theta_p + \theta_p d = \sum_{0 < i < p} \theta_i \theta_{p-i}.$$
-/// Starting from [`Start::Recursion`], the $\theta_p$ through filtration `seeded`, $2p + 1$ for the
-/// largest $p$, are those of [`Orders`]. Another choice of preimages changes $D$ by an
-/// automorphism of $\Gamma \otimes P$, which is the identity on the starting values.
 pub struct Thetas<'a, B> {
     context: Context<'a, B>,
     values: Values,
-    start: Start<'a>,
-    max_p: u32,
+    /// The largest stem of the generators the starting values are solved on.
+    max_n: i32,
 }
 
 impl<B: Backbone + Sync> DoubledLift<B> for Thetas<'_, B> {
@@ -59,41 +43,18 @@ impl<B: Backbone + Sync> DoubledLift<B> for Thetas<'_, B> {
     }
 
     fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>> {
-        let x = (g.0, g.1);
-        assert!(p <= self.max_p, "theta_{p} is past the seeds");
-        if p == 0 {
-            return Some(Arc::new(self.context.differential(x)));
-        }
-        match self.start {
-            Start::Recursion(orders) => (x.0 <= 2 * self.max_p as i32 + 1).then(|| {
-                let start = std::time::Instant::now();
-                let terms = orders.q_free(p, x);
-                self.context.count(0, start, terms.len());
-                let mut out = Sum::default();
-                for (r, g) in terms {
-                    self.context.add(&mut out, g, r);
-                }
-                Arc::new(collect(out))
-            }),
-            Start::Solved { .. } => None,
-        }
+        (p == 0).then(|| Arc::new(self.context.differential((g.0, g.1))))
     }
 }
 
 impl<'a, B: Backbone + Sync> Thetas<'a, B> {
-    /// The $\theta_p$ for $p$ at most `max_p` on generators of halved degree at most `max_t`.
-    pub fn new(
-        source: &'a D1Source<'a, B>,
-        bb: &'a B,
-        max_p: u32,
-        max_t: i32,
-        start: Start<'a>,
-    ) -> Self {
+    /// The $\theta_p$ on generators of halved degree at most `max_t`, with starting values solved for
+    /// on those of stem at most `max_n`.
+    pub fn new(source: &'a D1Source<'a, B>, bb: &'a B, max_t: i32, max_n: i32) -> Self {
         Self {
             context: Context::new(source, bb, max_t),
             values: Values::default(),
-            start,
-            max_p,
+            max_n,
         }
     }
 
@@ -115,25 +76,21 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         Prepared::new(terms)
     }
 
-    /// Readies the $\theta_p$ for $p$ at most `max_p`: with [`Start::Solved`], solves for them on
-    /// $P_{2p+1}$. Not to be called from several threads at once.
+    /// Readies the $\theta_p$ for $p$ at most `max_p`, by solving for them on $P_{2p+1}$. Not to be
+    /// called from several threads at once.
     ///
     /// # Panics
     ///
     /// If the choices made for lower $p$ leave no solution.
     pub fn prepare(&self, max_p: u32) {
-        let Start::Solved { max_n, flips } = &self.start else {
-            return;
-        };
         for p in 1..=max_p {
             if self.values.starts.contains_key(&p) {
                 continue;
             }
             let start = std::time::Instant::now();
-            let max_t = Self::solved_through(*max_n, p);
+            let max_t = self.solved_through(p);
             // theta_1 is the class that is not zero.
-            let choose = |i| p == 1 || flips.contains(&(p, i));
-            let found = self.lift().find_start(p, max_t, choose);
+            let found = self.lift().find_start(p, max_t, |_| p == 1);
             let Found {
                 unknowns,
                 classes,
@@ -148,17 +105,14 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
     }
 
     /// The dimension of the choices of $\theta_p$ the equation leaves on generators of degree at most
-    /// `low`, solved as far as [`Start::Solved`] says.
+    /// `low`.
     pub fn choices(&self, p: u32, low: i32) -> usize {
-        let Start::Solved { max_n, .. } = &self.start else {
-            return 0;
-        };
-        self.lift().choices(p, Self::solved_through(*max_n, p), low)
+        self.lift().choices(p, self.solved_through(p), low)
     }
 
-    /// The largest degree on $P_{2p+1}$ of a generator of stem at most `max_n`.
-    fn solved_through(max_n: i32, p: u32) -> i32 {
-        2 * ((max_n + 2 * p as i32 + 2) / 2)
+    /// The largest degree on $P_{2p+1}$ the starting values are solved for in.
+    fn solved_through(&self, p: u32) -> i32 {
+        2 * ((self.max_n + 2 * p as i32 + 2) / 2)
     }
 
     /// Thread-seconds and work so far by step, and the terms of the $\theta_p$ in memory.
@@ -169,7 +123,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             let (ns, work) = (ns.load(Relaxed) as f64 / 1e9, work.load(Relaxed));
             out += &format!(" {ns:.1} s {work} {name};");
         }
-        let mut sizes = vec![(0, 0, 0); self.max_p as usize + 1];
+        let mut sizes = vec![(0, 0, 0); self.values.starts.len() + 1];
         for e in self.values.base.iter() {
             let n: usize = e.value().iter().map(|(_, v)| ones(v).count()).sum();
             let s = &mut sizes[e.key().0 as usize];
@@ -212,7 +166,7 @@ pub(crate) mod tests {
     use sseq::coordinates::Bidegree;
 
     use super::{
-        super::doubled::{monomials, times},
+        super::doubled::{Sum, collect, monomials, times},
         *,
     };
     use crate::{
@@ -237,11 +191,7 @@ pub(crate) mod tests {
         let bb = Resolved(&res);
         let source = D1Source::new(&bb, max_s + 2, 2 * max_t);
         let max_p = (max_s / 2) as u32;
-        let start = Start::Solved {
-            max_n: max_n + 3,
-            flips: vec![],
-        };
-        let thetas = Thetas::new(&source, &bb, max_p, max_t, start);
+        let thetas = Thetas::new(&source, &bb, max_t, max_n + 3);
         thetas.prepare(max_p);
         check(&thetas);
     }
@@ -366,7 +316,7 @@ pub(crate) mod tests {
     #[test]
     fn differential_squares_to_zero() {
         with_thetas((60, 14), |thetas| {
-            let nonzero = check_equation(thetas.lift(), (60, 16), thetas.max_p);
+            let nonzero = check_equation(thetas.lift(), (60, 16), 7);
             assert!(nonzero[..5].iter().all(|&n| n > 0), "vacuous: {nonzero:?}");
         });
     }

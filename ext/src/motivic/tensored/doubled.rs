@@ -20,7 +20,7 @@ use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
     koszul_lift::{Acting, Classical, D1Source, gen_degree},
     motivic::{
-        equation::{Equation, Factor},
+        equation::{Equation, Factor, known_before},
         tensored::start::Start,
     },
     nassau::MilnorSubalgebra,
@@ -856,18 +856,18 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
                     .collect()
             };
             let xs: Vec<Classical> = levels.values().flat_map(&todo).collect();
-            for (l, r) in self.equation().terms() {
+            for term in self.equation().terms() {
+                let known = known_before(p, term);
+                let (l, r) = term;
                 if let Factor::Other(l) = l {
                     l.fill(xs.iter().map(|&x| (x, p)).collect());
                 }
                 // The second factor is read on the cells of the first. X_p(x) itself is not known
                 // yet, and X_p on the differential of x is in a lower level.
-                let known = if l.is_this() { p } else { p + 1 };
-                let first = u32::from(r.is_this());
                 let l = l.of(self);
                 let mut second: FxHashMap<Classical, u32> = FxHashMap::default();
                 for &x in &xs {
-                    for i in first..known {
+                    for i in known.clone() {
                         for (g, _) in l.value(i, x).iter() {
                             let q = second.entry((g.0, g.1)).or_default();
                             *q = (*q).max(p - i);

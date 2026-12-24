@@ -1,9 +1,6 @@
 //! The first $\tau$-Bockstein differential on $\mathrm{Ext}_P(Q)$ in the Koszul gauge.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, LazyLock},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
@@ -30,7 +27,7 @@ pub type TauCoef = BTreeMap<u32, FpVector>;
 /// An element of the free $A_\mathbb{C}$-module on the generators.
 pub type TElem = FxHashMap<Gen, TauCoef>;
 
-/// Below this many $P(R)$ in one degree [`KoszulLift::transport_prepared`] acts by each alone, and
+/// Below this many $P(R)$ in one degree [`D1Source::transport`] acts by each alone, and
 /// from it on by all that act nontrivially in the degree: higher makes fewer entries of
 /// [`D1Source::acting`], each made for every operation of its degree.
 const FEW_OPERATIONS: usize = 4;
@@ -161,8 +158,7 @@ pub fn gen_weight(g: &Gen) -> i32 {
 /// $\delta_1$.
 pub struct KoszulLift {
     /// $A/\tau$.
-    /// Made when first used, which [`Build::Unused`] leaves to the caller.
-    algebra: LazyLock<MilnorAlgebra, Box<dyn FnOnce() -> MilnorAlgebra + Send>>,
+    algebra: MilnorAlgebra,
     /// The generators by homological degree $a + |K|$ and motivic degree.
     pub gens: Vec<BTreeMap<i32, Vec<Gen>>>,
     /// The terms $P(R') \cdot g'$ of $D_1$ on each generator, for the legacy pages.
@@ -208,26 +204,15 @@ impl KoszulLift {
         max_n: i32,
         build: Build,
     ) -> Self {
-        let make: Box<dyn FnOnce() -> MilnorAlgebra + Send> = Box::new(move || {
-            let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
-            algebra.compute_basis(max_t);
-            algebra
-        });
-        let algebra = LazyLock::new(make);
-        if build != Build::Unused {
-            LazyLock::force(&algebra);
-        }
+        let algebra = MilnorAlgebra::motivic_mod_tau(Default::default(), false);
+        algebra.compute_basis(max_t);
 
         let source = D1Source::new(res, max_h, max_t);
         let max_d = max_t / 2;
 
         // Generators, by homological degree and motivic degree.
         let mut gens: Vec<BTreeMap<i32, Vec<Gen>>> = Vec::new();
-        let top_h = if matches!(build, Build::Bare | Build::Unused) {
-            -1
-        } else {
-            max_h + 1
-        };
+        let top_h = if build == Build::Bare { -1 } else { max_h + 1 };
         for h in 0..=top_h {
             let mut by_t: BTreeMap<i32, Vec<Gen>> = BTreeMap::new();
             for a in 0..=h {
@@ -860,146 +845,6 @@ impl KoszulLift {
             .collect();
         v.sort_unstable();
         v
-    }
-
-    /// The terms of `base` $= D(x \otimes 1)$ that [`Self::transport_prepared`] reads: those
-    /// without a $Q$ and with a power of $\tau$ at least `min_pow`, as $(g', e)$ grouped by
-    /// $R$ for $\tau^e P(R) g'$. `x` is the classical generator as `(a, (t, z))`.
-    pub fn prepare_transport(&self, base: &TElem, x: (i32, (i32, u32)), min_pow: u32) -> Prepared {
-        let t = gen_degree(&(x.0, x.1, Default::default()));
-        let mut by_r: FxHashMap<PackedXi, Vec<(Gen, u32)>> = FxHashMap::default();
-        for (g2, coef) in base {
-            let deg = t - gen_degree(g2);
-            for (&pow, v) in coef.range(min_pow..) {
-                for (i, _) in v.iter_nonzero() {
-                    let e = self.algebra.basis_element_from_index(deg, i);
-                    if e.q_part != 0 {
-                        continue;
-                    }
-                    let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
-                    by_r.entry(pack(&p)).or_default().push((*g2, pow));
-                }
-            }
-        }
-        Prepared::by_exponents(by_r)
-    }
-
-    /// [`Self::transport`] of the terms `prep` kept.
-    pub fn transport_prepared<B: Backbone>(
-        &self,
-        source: &D1Source<B>,
-        prep: &Prepared,
-        g: Gen,
-    ) -> Vec<(Gen, u32)> {
-        self.transport_prepared_less(source, prep, g, 0)
-    }
-
-    /// [`Self::transport_prepared`] for a cochain on a cell of a module: of each $P(R)$ with
-    /// $R \ge S$, the part $P(S)$ acts on the module cell (by the Cartan formula, through
-    /// $\chi(P(S))$, which the caller reads off the module) and $\chi(P(R - S))$ on $\gamma_K$.
-    pub fn transport_prepared_less<B: Backbone>(
-        &self,
-        source: &D1Source<B>,
-        prep: &Prepared,
-        g: Gen,
-        s: PackedXi,
-    ) -> Vec<(Gen, u32)> {
-        let mut all: Vec<(Gen, u32)> = Vec::new();
-        let mut add = |terms: &[(Gen, u32)], k2s: &[QMono]| {
-            for k2 in k2s {
-                for &(g2, pow) in terms {
-                    let mut k = g2.2;
-                    let mut odd = true;
-                    for j in 0..k.len() {
-                        odd &= k[j] & k2[j] == 0;
-                        k[j] += k2[j];
-                    }
-                    if odd {
-                        all.push(((g2.0, g2.1, k), pow));
-                    }
-                }
-            }
-        };
-        let ds = rdeg(s);
-        for (&d, of_d) in prep.by_degree.range(ds..) {
-            if of_d.len() < FEW_OPERATIONS {
-                for &i in of_d {
-                    let (r, terms) = &prep.by_r[i as usize];
-                    if packed_fits(s, *r) {
-                        add(terms, &source.act(*r - s, g.2));
-                    }
-                }
-            } else {
-                for (_, r, k2s) in source.acting(g.2, d - ds).iter() {
-                    if let Some(&i) = prep.position.get(&(r + s)) {
-                        add(&prep.by_r[i as usize].1, k2s);
-                    }
-                }
-            }
-        }
-        all.sort_unstable();
-        all.chunk_by(|a, b| a == b)
-            .filter(|run| run.len() % 2 == 1)
-            .map(|run| run[0])
-            .collect()
-    }
-
-    /// Compares [`Orders`] with [`Self::all_orders`] on the cells with $K = 0$ and stem at most
-    /// `max_n`, modulo $\tau^{\mathtt{max\_pow} + 1}$: the number of cells compared, how many
-    /// differ, and how many cells and memo entries [`Orders`] used.
-    pub fn check_orders(
-        &self,
-        d1: &(dyn Fn(Gen) -> D1Terms + Sync),
-        max_n: i32,
-        max_pow: u32,
-    ) -> (usize, usize, usize, usize) {
-        let (_, d) = self.all_orders_parts(i32::MAX / 4, 0);
-        let orders = Orders::new(self, d1, max_pow);
-        let (mut cells, mut differ) = (0, 0);
-        let mut keys: Vec<Gen> = d[1]
-            .keys()
-            .filter(|g| g.2.iter().all(|&x| x == 0))
-            .filter(|g| gen_degree(g) - g.0 <= max_n)
-            .copied()
-            .collect();
-        keys.sort_unstable();
-        for g in keys {
-            let mut want = TElem::default();
-            for dm in &d {
-                for (g2, c) in dm.get(&g).into_iter().flatten() {
-                    for (&pow, w) in c {
-                        if pow <= max_pow {
-                            add_tau(&mut want, *g2, pow, w);
-                        }
-                    }
-                }
-            }
-            want.retain(|_, c| {
-                c.retain(|_, v| !v.is_zero());
-                !c.is_empty()
-            });
-            let got = orders.total(g);
-            cells += 1;
-            if got != want {
-                differ += 1;
-                if differ <= 5 {
-                    let only = |a: &TElem, b: &TElem| {
-                        a.iter()
-                            .flat_map(|(g2, c)| c.iter().map(move |(p, v)| (*g2, *p, v)))
-                            .filter(|(g2, p, v)| b.get(g2).and_then(|c| c.get(p)) != Some(*v))
-                            .map(|(g2, p, _)| (g2, p))
-                            .take(4)
-                            .collect::<Vec<_>>()
-                    };
-                    eprintln!(
-                        "  {g:?}: exact only {:?}; on demand only {:?}",
-                        only(&want, &got),
-                        only(&got, &want)
-                    );
-                }
-            }
-        }
-        (cells, differ, orders.touched.len(), orders.memo_len())
     }
 
     /// The constant terms of [`Self::all_orders_capped`] and every $D_m$ it built, $m \ge 1$.
@@ -1749,8 +1594,6 @@ impl KoszulLift {
 /// What [`KoszulLift::new_box`] builds beyond the generators.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Build {
-    /// Nothing, for a lift whose terms all come from [`crate::motivic::tensored::theta::Thetas`].
-    Unused,
     /// Only the algebra and its tables, for [`KoszulLift::delta1_on`] with a [`D1Source`].
     Bare,
     /// The generators only, for [`KoszulLift::d3_by_cocycles`] with a [`D1Source`].
@@ -1874,6 +1717,51 @@ impl<'r, B: Backbone> D1Source<'r, B> {
                 .map(|(r, y)| (r, (x.0 - 1, y, Default::default()), 0))
                 .collect(),
         )
+    }
+
+    /// The terms $\tau^p g'$ on the cochain on `g` of the differential whose terms on its classical
+    /// generator are `prep`, for a cochain on a cell of a module: of each $P(R)$ with
+    /// $R \ge S$, the part $P(S)$ acts on the module cell (by the Cartan formula, through
+    /// $\chi(P(S))$, which the caller reads off the module) and $\chi(P(R - S))$ on $\gamma_K$.
+    pub fn transport(&self, prep: &Prepared, g: Gen, s: PackedXi) -> Vec<(Gen, u32)> {
+        let mut all: Vec<(Gen, u32)> = Vec::new();
+        let mut add = |terms: &[(Gen, u32)], k2s: &[QMono]| {
+            for k2 in k2s {
+                for &(g2, pow) in terms {
+                    let mut k = g2.2;
+                    let mut odd = true;
+                    for j in 0..k.len() {
+                        odd &= k[j] & k2[j] == 0;
+                        k[j] += k2[j];
+                    }
+                    if odd {
+                        all.push(((g2.0, g2.1, k), pow));
+                    }
+                }
+            }
+        };
+        let ds = rdeg(s);
+        for (&d, of_d) in prep.by_degree.range(ds..) {
+            if of_d.len() < FEW_OPERATIONS {
+                for &i in of_d {
+                    let (r, terms) = &prep.by_r[i as usize];
+                    if packed_fits(s, *r) {
+                        add(terms, &self.act(*r - s, g.2));
+                    }
+                }
+            } else {
+                for (_, r, k2s) in self.acting(g.2, d - ds).iter() {
+                    if let Some(&i) = prep.position.get(&(r + s)) {
+                        add(&prep.by_r[i as usize].1, k2s);
+                    }
+                }
+            }
+        }
+        all.sort_unstable();
+        all.chunk_by(|a, b| a == b)
+            .filter(|run| run.len() % 2 == 1)
+            .map(|run| run[0])
+            .collect()
     }
 
     /// The monomials $K'$ that the down-action of $P(S)$ takes to `k`.
@@ -2242,568 +2130,6 @@ impl Pruned<'_> {
         d3.retain(|g2, _| self.in_r3(g2));
         self.d3.insert(g, d3.clone());
         d3
-    }
-}
-
-/// $a b$ in $A_\mathbb{C}$ for $a$, $b$ the basis elements `(d1, i1)`, `(d2, i2)` of $A/\tau$:
-/// the indices of the terms in degree `d1 + d2` and their powers of $\tau$, sorted by the power.
-fn product(lift: &KoszulLift, d1: i32, i1: usize, d2: i32, i2: usize) -> Box<[(usize, u32)]> {
-    let monomial = |d: i32, i: usize| {
-        let e = lift.algebra.basis_element_from_index(d, i);
-        algebra::motivic::milnor::Monomial::new(e.q_part, e.p_part)
-    };
-    let mut out: Vec<(usize, u32)> =
-        algebra::motivic::milnor::product_via_classical(monomial(d1, i1), monomial(d2, i2))
-            .into_iter()
-            .map(|(z, k)| {
-                let e = MilnorBasisElement {
-                    q_part: z.0.q_part,
-                    p_part: z.0.p_part,
-                    degree: d1 + d2,
-                };
-                (lift.algebra.basis_element_to_index(&e), k)
-            })
-            .collect();
-    out.sort_unstable_by_key(|&(_, k)| k);
-    out.into()
-}
-
-/// The lifted differential to every order up to a power of $\tau$, computed only where it is
-/// asked for: $D_m(g) = h\big(\sum_{i = 1}^{m - 1} D_i D_{m - i}(g) + \sum_j Q_j D_m(g_j)\big)$
-/// for $m \ge 2$, with $g_j$ the cells below $g$, every product taken exactly in
-/// $A_\mathbb{C}$ by [`algebra::motivic::milnor::product_via_classical`] and every term above
-/// $\tau^{\mathtt{max\_pow}}$ dropped. Shared between threads: two asking for the same $D_m$ at
-/// once may both compute it.
-///
-/// Products in $A_\mathbb{C}$ only raise the power of $\tau$, so the part of $D_m(g)$ at
-/// $\tau^p$ depends only on the parts at $\tau^{p'}$, $p' \le p$. Each $D_m$ is computed to the
-/// power asked for, and one exact to a lower power is completed by computing only the powers it
-/// lacks. In a product, a factor $\tau^{p_1}$ on the left leaves only $\tau^{p - p_1}$ to ask of the
-/// right.
-pub struct Orders<'a> {
-    lift: &'a KoszulLift,
-    d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
-    max_pow: u32,
-    /// $D_m(g)$ by $(m, g)$, with the power of $\tau$ it is exact to.
-    #[allow(clippy::type_complexity)]
-    memo: dashmap::DashMap<(usize, Gen), (Arc<TElem>, u32), rustc_hash::FxBuildHasher>,
-    /// For `(d1, i1, d2)`, the product of basis element `(d1, i1)` with each basis element of
-    /// degree `d2`, filled as asked for, as [`product`] gives it.
-    products: dashmap::DashMap<(i32, usize, i32), ProductRow, rustc_hash::FxBuildHasher>,
-    /// The cells some $D_m$ was computed on.
-    pub touched: dashmap::DashSet<Gen>,
-    /// [`Self::grouped`] by $(m, x)$, with the power of $\tau$ it is exact to.
-    #[allow(clippy::type_complexity)]
-    grouped: dashmap::DashMap<
-        (usize, Gen),
-        (Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]>, u32),
-        rustc_hash::FxBuildHasher,
-    >,
-    /// With [`Self::with_transport`], $\chi(P(R))$ acting on $\gamma_K$, by which $D_m$ on a
-    /// cell with $K \ne 0$ is [`Self::transported`] rather than recursed.
-    act: Option<&'a ActFn<'a>>,
-}
-
-/// Whether [`Orders::d`] transports $D_m$ onto cells with $K \ne 0$ on every call instead of
-/// memoising it: less memory, more transport.
-static RECOMPUTE_K: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var("ORDERS_RECOMPUTE_K").is_ok_and(|v| v == "1"));
-
-/// $\chi(P(R))$ acting on $\gamma_K$, as [`D1Source::act`].
-pub type ActFn<'b> = dyn Fn(PackedXi, QMono) -> Arc<[QMono]> + Sync + 'b;
-
-/// How many cells an element needs before [`Orders::left`] multiplies them in parallel: lower
-/// spreads small products over threads, at the cost of merging their partial sums.
-const LEFT_PAR: usize = 8;
-
-/// `a + b`, adding the smaller into the larger.
-fn merge(mut a: TElem, b: TElem) -> TElem {
-    for (g, c) in b {
-        for (pow, v) in c {
-            add_tau(&mut a, g, pow, &v);
-        }
-    }
-    a
-}
-
-/// The products of one basis element with each basis element of a degree, as asked for.
-type ProductRow = Arc<[std::sync::OnceLock<Box<[(usize, u32)]>>]>;
-
-impl<'a> Orders<'a> {
-    /// The differential of `lift` modulo $\tau^{\mathtt{max\_pow} + 1}$, with $D_1$ read from
-    /// `d1`.
-    pub fn new(
-        lift: &'a KoszulLift,
-        d1: &'a (dyn Fn(Gen) -> D1Terms + Sync),
-        max_pow: u32,
-    ) -> Self {
-        Self {
-            lift,
-            d1,
-            max_pow,
-            memo: Default::default(),
-            products: Default::default(),
-            touched: Default::default(),
-            grouped: Default::default(),
-            act: None,
-        }
-    }
-
-    /// Makes [`Self::total`] exact modulo $\tau^{\mathtt{cap} + 1}$, keeping what is computed.
-    pub fn raise(&mut self, cap: u32) {
-        assert!(
-            cap >= self.max_pow,
-            "Orders::raise lowers {} to {cap}",
-            self.max_pow
-        );
-        self.max_pow = cap;
-    }
-
-    /// Computes $D_m$ on the cells with $K \ne 0$ from $D_m$ on the cell with $K = 0$ by
-    /// [`Self::transported`], with `act` the action of [`D1Source::act`], so that the
-    /// recursion runs only over the classical generators.
-    pub fn with_transport(mut self, act: &'a ActFn<'a>) -> Self {
-        self.act = Some(act);
-        self
-    }
-
-    /// $\sum c_{g'} \cdot E(g')$: the coefficients `c` of an element of total degree `t`, times
-    /// the elements `e(g', p)` of total degree that of $g'$, exact to $\tau^p$, at the powers of
-    /// $\tau$ in `lowest..=cap`.
-    fn left(
-        &self,
-        c: &TElem,
-        t: i32,
-        (lowest, cap): (u32, u32),
-        e: impl Fn(&Self, Gen, u32) -> Arc<TElem> + Sync,
-    ) -> TElem {
-        use maybe_rayon::prelude::*;
-        // The least power on g' leaves this much for E(g').
-        let rest = |cv: &TauCoef| {
-            let least = cv.iter().find(|(_, v)| !v.is_zero()).map(|(&p, _)| p);
-            least.and_then(|p| cap.checked_sub(p))
-        };
-        let parts: Vec<(&Gen, &TauCoef)> = c.iter().collect();
-        if parts.len() < LEFT_PAR {
-            let mut out = TElem::default();
-            for (g2, cv) in parts {
-                if let Some(p) = rest(cv) {
-                    self.left_one(&mut out, *g2, cv, t, (lowest, cap), &e(self, *g2, p));
-                }
-            }
-            return out;
-        }
-        parts
-            .into_maybe_par_iter()
-            .fold(TElem::default, |mut out, (g2, cv)| {
-                if let Some(p) = rest(cv) {
-                    self.left_one(&mut out, *g2, cv, t, (lowest, cap), &e(self, *g2, p));
-                }
-                out
-            })
-            .reduce(TElem::default, |mut a, b| {
-                if a.len() < b.len() {
-                    return merge(b, a);
-                }
-                for (g, c) in b {
-                    for (pow, v) in c {
-                        add_tau(&mut a, g, pow, &v);
-                    }
-                }
-                a
-            })
-    }
-
-    /// Adds $c \cdot E$ at the powers of $\tau$ in `lowest..=cap` to `out`, for `cv` the coefficient
-    /// of the cell `g2` in an element of total degree `t` and `eg` the element $E$ of total
-    /// degree that of `g2`.
-    fn left_one(
-        &self,
-        out: &mut TElem,
-        g2: Gen,
-        cv: &TauCoef,
-        t: i32,
-        (lowest, cap): (u32, u32),
-        eg: &TElem,
-    ) {
-        let lift = self.lift;
-        let mut acc: Vec<Option<FpVector>> = Vec::new();
-        let dc = t - gen_degree(&g2);
-        let t2 = gen_degree(&g2);
-        for (g3, w) in eg.iter() {
-            let dw = t2 - gen_degree(g3);
-            let dim = lift.algebra.dimension(dc + dw);
-            let dim2 = lift.algebra.dimension(dw);
-            acc.clear();
-            acc.resize(cap as usize + 1, None);
-            for (&p1, v1) in cv {
-                for (i1, _) in v1.iter_nonzero() {
-                    let row: ProductRow =
-                        Arc::clone(&self.products.entry((dc, i1, dw)).or_insert_with(|| {
-                            (0..dim2).map(|_| std::sync::OnceLock::new()).collect()
-                        }));
-                    for (&p2, v2) in w {
-                        if p1 + p2 > cap {
-                            continue;
-                        }
-                        let from = lowest.saturating_sub(p1 + p2);
-                        for (i2, _) in v2.iter_nonzero() {
-                            let terms = row[i2].get_or_init(|| product(lift, dc, i1, dw, i2));
-                            let start = terms.partition_point(|&(_, k)| k < from);
-                            for &(idx, k) in &terms[start..] {
-                                let pow = p1 + p2 + k;
-                                if pow > cap {
-                                    break;
-                                }
-                                acc[pow as usize]
-                                    .get_or_insert_with(|| FpVector::new(TWO, dim))
-                                    .add_basis_element(idx, 1);
-                            }
-                        }
-                    }
-                }
-            }
-            for (pow, v) in acc.iter().enumerate() {
-                if let Some(v) = v {
-                    add_tau(out, *g3, pow as u32, v);
-                }
-            }
-        }
-    }
-
-    /// $D_m(g)$, exact modulo $\tau^{\mathtt{cap} + 1}$; what it holds above that is unspecified.
-    pub fn d(&self, m: usize, g: Gen, cap: u32) -> Arc<TElem> {
-        if m == 0 || m > g.0 as usize || (m / 2) as u32 > cap {
-            return Arc::default();
-        }
-        // ORDERS_RECOMPUTE_K=1: D_m on a cell with K != 0 is transported afresh each time it is
-        // asked for rather than memoised, keeping only the classical generators' D_m.
-        if *RECOMPUTE_K && m >= 2 && g.2.iter().any(|&x| x > 0) {
-            if let Some(act) = self.act {
-                return Arc::new(self.transported_from(act, m, g, (0, cap)));
-            }
-        }
-        let prev = self.memo.get(&(m, g)).map(|v| (Arc::clone(&v.0), v.1));
-        if let Some((v, exact)) = &prev {
-            if *exact >= cap {
-                return Arc::clone(v);
-            }
-        }
-        let lowest = prev.as_ref().map_or(0, |(_, exact)| exact + 1);
-        self.touched.insert(g);
-        let t = gen_degree(&g);
-        let new = if let Some(act) = self.act.filter(|_| m >= 2 && g.2.iter().any(|&x| x > 0)) {
-            self.transported_from(act, m, g, (lowest, cap))
-        } else if m == 1 && lowest > 0 {
-            TElem::default()
-        } else if m == 1 {
-            let mut e = TElem::default();
-            for &(r1, g1) in (self.d1)(g).iter() {
-                let (pd, pi) = self.lift.p_index(r1);
-                let mut u = FpVector::new(TWO, self.lift.algebra.dimension(pd));
-                u.set_entry(pi, 1);
-                add_tau(&mut e, g1, 0, &u);
-            }
-            e
-        } else {
-            let mut arg = TElem::default();
-            for i in 1..m {
-                let inner = self.d(m - i, g, cap);
-                let term = self.left(&inner, t, (lowest, cap), |s, g2, p| s.d(i, g2, p));
-                for (g3, c) in term {
-                    for (pow, w) in c {
-                        add_tau(&mut arg, g3, pow, &w);
-                    }
-                }
-            }
-            for (i, gi) in lower(&g) {
-                let mut q = MilnorBasisElement {
-                    q_part: 1 << i,
-                    p_part: PPart::from_slice(&[]),
-                    degree: 0,
-                };
-                self.lift.algebra.compute_degree(&mut q);
-                let qi = self.lift.algebra.basis_element_to_index(&q);
-                let mut u = FpVector::new(TWO, self.lift.algebra.dimension(q.degree));
-                u.set_entry(qi, 1);
-                // Q_j as the coefficient of a single cell of degree t - |Q_j|, then D_m of g_j.
-                let one: TElem = [(gi, [(0u32, u)].into_iter().collect())]
-                    .into_iter()
-                    .collect();
-                let term = self.left(&one, t, (lowest, cap), |s, g2, p| s.d(m, g2, p));
-                for (g3, c) in term {
-                    for (pow, w) in c {
-                        add_tau(&mut arg, g3, pow, &w);
-                    }
-                }
-            }
-            let mut out = TElem::default();
-            for (g2, c) in &arg {
-                for (&pow, w) in c {
-                    if w.is_zero() {
-                        continue;
-                    }
-                    let single: Elem = [(*g2, w.clone())].into_iter().collect();
-                    for (g3, v) in self.lift.contract(&single, t) {
-                        add_tau(&mut out, g3, pow, &v);
-                    }
-                }
-            }
-            out.retain(|_, c| {
-                c.retain(|_, v| !v.is_zero());
-                !c.is_empty()
-            });
-            out
-        };
-        let out = match prev {
-            Some((old, _)) => {
-                let mut out = (*old).clone();
-                for (g2, c) in new {
-                    for (pow, w) in c {
-                        add_tau(&mut out, g2, pow, &w);
-                    }
-                }
-                out
-            }
-            None => new,
-        };
-        let out = Arc::new(out);
-        // Another thread may have computed it to a higher power meanwhile.
-        let mut entry = self.memo.entry((m, g)).or_default();
-        if entry.1 <= cap {
-            *entry = (Arc::clone(&out), cap);
-        }
-        out
-    }
-
-    /// $D(g) = \sum_{m \ge 1} D_m(g)$ modulo $\tau^{\mathtt{max\_pow} + 1}$.
-    pub fn total(&self, g: Gen) -> TElem {
-        self.total_to(g, self.max_pow)
-    }
-
-    /// $D(g)$ modulo $\tau^{\mathtt{cap} + 1}$.
-    pub fn total_to(&self, g: Gen, cap: u32) -> TElem {
-        let mut out = TElem::default();
-        for m in 1..=g.0 as usize {
-            for (g2, c) in self.d(m, g, cap).iter() {
-                for (&pow, w) in c.range(..=cap) {
-                    add_tau(&mut out, *g2, pow, w);
-                }
-            }
-        }
-        out.retain(|_, c| {
-            c.retain(|_, v| !v.is_zero());
-            !c.is_empty()
-        });
-        out
-    }
-
-    /// Writes one line `m,a,degree,weight,koszul,terms,exact` per memoised $D_m(g)$: the
-    /// filtration, degree and weight of $g$, the length of its Koszul part, the number of
-    /// (cell, power) terms of $D_m(g)$, and the power it is exact to.
-    pub fn memo_dump(&self, path: &std::path::Path) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(f, "m,a,degree,weight,koszul,terms,exact")?;
-        for e in self.memo.iter() {
-            let (m, g) = *e.key();
-            let (v, exact) = e.value();
-            let terms: usize = v.values().map(|c| c.len()).sum();
-            writeln!(
-                f,
-                "{m},{},{},{},{},{terms},{exact}",
-                g.0,
-                gen_degree(&g),
-                gen_weight(&g),
-                qmono_len(&g.2)
-            )?;
-        }
-        Ok(())
-    }
-
-    /// How many entries of $D$ are memoised.
-    pub fn memo_len(&self) -> usize {
-        self.memo.len()
-    }
-
-    /// The terms $P(R) g$ of $D_{2p+1}(x \otimes 1)$ at $\tau^p$ without any $Q_i$.
-    pub fn q_free(&self, p: u32, x: Classical) -> Vec<(PackedXi, Gen)> {
-        let g = (x.0, x.1, Default::default());
-        let t = gen_degree(&g);
-        let mut out = Vec::new();
-        for (g2, coef) in self.d(2 * p as usize + 1, g, p).iter() {
-            for (i, _) in coef.get(&p).into_iter().flat_map(|v| v.iter_nonzero()) {
-                let e = self
-                    .lift
-                    .algebra
-                    .basis_element_from_index(t - gen_degree(g2), i);
-                if e.q_part == 0 {
-                    out.push((pack(&e.p_part.iter().collect::<Vec<u32>>()), *g2));
-                }
-            }
-        }
-        out
-    }
-
-    /// The candidate $D_m(x \otimes \gamma_K)$ from $D_m(x \otimes 1)$: each term
-    /// $\tau^e Q(E) P(R) (x' \otimes \gamma_L)$ gives $\tau^e Q(E) P(R_1) (x' \otimes \gamma_L
-    /// \gamma_{K'})$ for each split $R = R_1 + R_2$ and each $\gamma_{K'}$ in
-    /// $\chi(P(R_2)) \gamma_K$.
-    pub fn transported(&self, act: &ActFn<'_>, m: usize, g: Gen) -> TElem {
-        self.transported_from(act, m, g, (0, self.max_pow))
-    }
-
-    /// The terms of [`Self::transported`] at the powers of $\tau$ in `lowest..=cap`.
-    fn transported_from(
-        &self,
-        act: &ActFn<'_>,
-        m: usize,
-        g: Gen,
-        (lowest, cap): (u32, u32),
-    ) -> TElem {
-        let algebra = &self.lift.algebra;
-        let x = (g.0, g.1, Default::default());
-        let grouped = self.grouped(m, x, cap);
-        let t = gen_degree(&g);
-        let mut out = TElem::default();
-        // Many splits share R - R_1: each is looked up in the shared memo of `act` once.
-        let mut acted: FxHashMap<PackedXi, Arc<[QMono]>> = FxHashMap::default();
-        for (r, terms) in grouped.iter() {
-            for r1 in splits(*r) {
-                let r2 = *r - r1;
-                let ks = Arc::clone(acted.entry(r2).or_insert_with(|| act(r2, g.2)));
-                if ks.is_empty() {
-                    continue;
-                }
-                let p1: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
-                for &(g2, pow, q) in terms.iter().filter(|x| (lowest..=cap).contains(&x.1)) {
-                    let mut c = MilnorBasisElement {
-                        q_part: q,
-                        p_part: PPart::from_slice(&p1),
-                        degree: 0,
-                    };
-                    algebra.compute_degree(&mut c);
-                    let idx = algebra.basis_element_to_index(&c);
-                    let dim = algebra.dimension(c.degree);
-                    for &k2 in ks.iter() {
-                        let mut k = g2.2;
-                        let mut odd = true;
-                        for j in 0..k.len() {
-                            odd &= k[j] & k2[j] == 0;
-                            k[j] += k2[j];
-                        }
-                        if !odd {
-                            continue;
-                        }
-                        let g3 = (g2.0, g2.1, k);
-                        debug_assert_eq!(c.degree, t - gen_degree(&g3));
-                        out.entry(g3)
-                            .or_default()
-                            .entry(pow)
-                            .or_insert_with(|| FpVector::new(TWO, dim))
-                            .add_basis_element(idx, 1);
-                    }
-                }
-            }
-        }
-        out.retain(|_, c| {
-            c.retain(|_, v| !v.is_zero());
-            !c.is_empty()
-        });
-        out
-    }
-
-    /// The terms of $D_m(x)$, for `x` a cell with $K = 0$, grouped by $R$: each
-    /// $\tau^e Q(E) P(R) g'$ as $(g', e, E)$, exact to $\tau^{\mathtt{cap}}$.
-    #[allow(clippy::type_complexity)]
-    fn grouped(&self, m: usize, x: Gen, cap: u32) -> Arc<[(PackedXi, Vec<(Gen, u32, u32)>)]> {
-        if let Some(v) = self.grouped.get(&(m, x)).filter(|v| v.1 >= cap) {
-            return Arc::clone(&v.0);
-        }
-        let algebra = &self.lift.algebra;
-        let base = self.d(m, x, cap);
-        let t0 = gen_degree(&x);
-        let mut by_r: FxHashMap<PackedXi, Vec<(Gen, u32, u32)>> = FxHashMap::default();
-        for (g2, coef) in base.iter() {
-            let deg = t0 - gen_degree(g2);
-            for (&pow, v) in coef.range(..=cap) {
-                for (i, _) in v.iter_nonzero() {
-                    let e = algebra.basis_element_from_index(deg, i);
-                    let p: Vec<u32> = e.p_part.iter().map(|x| x as u32).collect();
-                    by_r.entry(pack(&p)).or_default().push((*g2, pow, e.q_part));
-                }
-            }
-        }
-        let mut v: Vec<_> = by_r.into_iter().collect();
-        v.sort_unstable_by_key(|(r, _)| *r);
-        let v: Arc<[_]> = v.into();
-        self.grouped.insert((m, x), (Arc::clone(&v), cap));
-        v
-    }
-
-    /// Compares [`Self::transported`] with every memoised $D_m$ on a cell with $K \ne 0$: how
-    /// many agree and how many differ, printing the first few that differ.
-    pub fn check_transported<B: Backbone + Sync>(&self, source: &D1Source<B>) -> (usize, usize) {
-        let mut cells: Vec<(usize, Gen)> = self
-            .memo
-            .iter()
-            .map(|e| *e.key())
-            .filter(|(_, g)| g.2.iter().any(|&x| x > 0))
-            .collect();
-        cells.sort_unstable();
-        let (mut same, mut differ) = (0, 0);
-        for (m, g) in cells {
-            let want = self.d(m, g, self.max_pow);
-            let got = self.transported(&|r, k| source.act(r, k), m, g);
-            if *want == got {
-                same += 1;
-            } else {
-                differ += 1;
-                if differ <= 5 {
-                    let only = |a: &TElem, b: &TElem| -> Vec<(Gen, u32, Vec<usize>)> {
-                        let mut v = Vec::new();
-                        for (g2, c) in a {
-                            for (&pw, w) in c {
-                                let other = b.get(g2).and_then(|c| c.get(&pw));
-                                let idx: Vec<usize> = w
-                                    .iter_nonzero()
-                                    .map(|(i, _)| i)
-                                    .filter(|&i| other.is_none_or(|o| o.entry(i) == 0))
-                                    .collect();
-                                if !idx.is_empty() {
-                                    v.push((*g2, pw, idx));
-                                }
-                            }
-                        }
-                        v
-                    };
-                    eprintln!(
-                        "D_{m} on {g:?}: only recursion {:?}; only transport {:?}",
-                        &only(&want, &got)[..only(&want, &got).len().min(4)],
-                        &only(&got, &want)[..only(&got, &want).len().min(4)]
-                    );
-                }
-            }
-        }
-        (same, differ)
-    }
-
-    /// The memoised $D_m$ by $m$ and the length of $K$ of the cell: how many, and their
-    /// coefficients' nonzero entries.
-    pub fn memo_stats(&self) -> BTreeMap<(usize, u32), (usize, usize)> {
-        let mut out: BTreeMap<(usize, u32), (usize, usize)> = BTreeMap::new();
-        for e in self.memo.iter() {
-            let ((m, g), v) = (e.key(), e.value());
-            let len: u32 = g.2.iter().map(|&x| x as u32).sum();
-            let terms: usize =
-                v.0.values()
-                    .map(|c| c.values().map(|w| w.iter_nonzero().count()).sum::<usize>())
-                    .sum();
-            let x = out.entry((*m, len)).or_default();
-            x.0 += 1;
-            x.1 += terms;
-        }
-        out
     }
 }
 

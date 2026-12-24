@@ -18,7 +18,7 @@ use sseq::coordinates::{Bidegree, BidegreeGenerator};
 use self::{
     doubled::{DashMap, DoubledLift, ones},
     map::CellMap,
-    theta::{Start, Thetas},
+    theta::Thetas,
 };
 use super::{
     cochain::{self, Entries},
@@ -127,12 +127,9 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
     /// If `margin` is too small for that.
     pub fn with_thetas(mut self, bb: &'a B, margin: i32) -> Self {
         let max_p = self.max.s() as u32 / 2;
-        let start = Start::Solved {
-            max_n: self.max.t() + max_p as i32 + margin,
-            flips: Vec::new(),
-        };
+        let max_n = self.max.t() + max_p as i32 + margin;
         let max_t = Self::classical_range(self.max, margin).t();
-        let thetas = Thetas::new(self.source, bb, max_p, max_t, start);
+        let thetas = Thetas::new(self.source, bb, max_t, max_n);
         thetas.prepare(max_p);
         // The one choice of theta_1 is whether it is zero.
         for p in 2..=max_p {

@@ -5,9 +5,11 @@ mod cohomology;
 pub mod equation;
 pub mod lift;
 pub mod minimal;
+pub mod partial;
 pub mod resolution;
 pub mod retract;
 pub mod tensored;
+pub mod transfer;
 
 #[cfg(test)]
 mod tests;

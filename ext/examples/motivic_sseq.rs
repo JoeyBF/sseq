@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use ext::motivic::partial::PartialComplex;
 use fp::{prime::TWO, vector::FpVector};
 use rustc_hash::FxHashMap;
 use sseq::{
@@ -55,71 +56,6 @@ fn xor_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
     out.extend_from_slice(&a[i..]);
     out.extend_from_slice(&b[j..]);
     out
-}
-
-/// A complex saved by `motivic_hpl`: the weight, homological degree and motivic degree of each
-/// cell, the terms $(y, x, e)$ of $\delta$ ($\tau^e y$ in $\delta x$), and the power of $\tau$
-/// the differential out of each $(h, t)$ was computed to beyond the first ($h$ = [`ALL_H`] for
-/// every $h$ of $t$), and that of each cell computed further than its $(h, t)$.
-struct Complex {
-    weight: Vec<i32>,
-    hdeg: Vec<i32>,
-    deg: Vec<i32>,
-    delta: Vec<(u32, u32, u32)>,
-    caps: FxHashMap<(i32, i32), u32>,
-    cell_caps: FxHashMap<u32, u32>,
-}
-
-/// The `h` of a power in [`Complex::caps`] that holds for every $h$ of a motivic degree.
-const ALL_H: i32 = i32::MIN;
-
-impl Complex {
-    /// Reads `cells.csv`, `delta.csv`, `caps.csv` and `cell_caps.csv` from `dir`.
-    fn read(dir: &std::path::Path) -> anyhow::Result<Self> {
-        let rows = |name: &str| -> anyhow::Result<Vec<Vec<i64>>> {
-            let text = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-            text.lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| Ok(l.split(',').map(str::parse).collect::<Result<_, _>>()?))
-                .collect()
-        };
-        let cells = rows("cells.csv")?;
-        Ok(Self {
-            weight: cells.iter().map(|r| r[0] as i32).collect(),
-            hdeg: cells.iter().map(|r| r[1] as i32).collect(),
-            deg: cells.iter().map(|r| r[2] as i32).collect(),
-            delta: rows("delta.csv")?
-                .iter()
-                .map(|r| (r[0] as u32, r[1] as u32, r[2] as u32))
-                .collect(),
-            caps: rows("caps.csv")?
-                .iter()
-                .map(|r| match r[..] {
-                    [h, t, c] => ((h as i32, t as i32), c as u32),
-                    _ => ((ALL_H, r[0] as i32), r[1] as u32),
-                })
-                .collect(),
-            cell_caps: rows("cell_caps.csv")?
-                .iter()
-                .map(|r| (r[0] as u32, r[1] as u32))
-                .collect(),
-        })
-    }
-
-    /// The power the differential out of cell `x` is exact to.
-    fn cell_cap(&self, first: u32, x: u32) -> u32 {
-        let c = self.cap(first, self.hdeg[x as usize], self.deg[x as usize]);
-        self.cell_caps.get(&x).map_or(c, |&o| o.max(c))
-    }
-
-    /// The power the differential out of `(h, t)` is exact to, `first` where none is recorded.
-    fn cap(&self, first: u32, h: i32, t: i32) -> u32 {
-        self.caps
-            .get(&(h, t))
-            .or_else(|| self.caps.get(&(ALL_H, t)))
-            .copied()
-            .unwrap_or(first)
-    }
 }
 
 /// The towers of $\mathrm{Ext}_{A/\tau}$ by $(a, u)$, each as (id, birth, length), in id order.
@@ -395,11 +331,11 @@ fn main() -> anyhow::Result<()> {
     let max_h: i32 = args[2].parse()?;
     let first: u32 = args[3].parse()?;
     let begin = std::time::Instant::now();
-    let c = Complex::read(&dir)?;
-    let n = c.weight.len();
+    let c = PartialComplex::load(&dir, first)?;
+    let n = c.len();
     eprintln!(
         "{n} cells, {} terms of delta, {:.1?}",
-        c.delta.len(),
+        c.terms().count(),
         begin.elapsed()
     );
 
@@ -430,9 +366,12 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let mut cols: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for &(y, x, _) in &c.delta {
+    for (y, x, _) in c.terms() {
         cols[x as usize].push(y);
     }
+
+    let least = c.known_by_degree();
+    let known = |h: i32, t: i32| least.get(&(h, t)).copied().unwrap_or(first);
 
     let mut sseq = Sseq::<3, TauBockstein>::new(TWO);
     for (&(h, t, w), v) in &by_htw {
@@ -459,7 +398,7 @@ fn main() -> anyhow::Result<()> {
         let mut pivots: FxHashMap<u32, (Vec<u32>, Vec<u32>, i64)> = FxHashMap::default();
         for &g in here {
             let wg = c.weight[g as usize];
-            let mut top = wg as i64 + c.cell_cap(first, g) as i64;
+            let mut top = wg as i64 + c.known[g as usize] as i64;
             let first_pos =
                 |top: i64| next.partition_point(|&y| c.weight[y as usize] as i64 > top) as u32;
             let mut col: Vec<u32> = cols[g as usize]
@@ -541,8 +480,7 @@ fn main() -> anyhow::Result<()> {
     if let Ok(dir) = std::env::var("PRODUCTS") {
         let dims: FxHashMap<(i32, i32, i32), usize> =
             by_htw.iter().map(|(k, v)| (*k, v.len())).collect();
-        let cap = |h: i32, t: i32| c.cap(first, h, t);
-        check_products(&sseq, &dims, max_h, &cap, std::path::Path::new(&dir))?;
+        check_products(&sseq, &dims, max_h, &known, std::path::Path::new(&dir))?;
     }
 
     // A class of degree b is hit by d_r when the zeros of b grow from page r to page r + 1.
@@ -574,7 +512,7 @@ fn main() -> anyhow::Result<()> {
         }
         let left = pages.last().unwrap().dimension();
         if left > 0 {
-            let p = c.cap(first, h - 1, t).min(c.cap(first, h, t));
+            let p = known(h - 1, t).min(known(h, t));
             let order = if p < top.get(&t).copied().unwrap_or(0) {
                 format!(">{p}")
             } else {
