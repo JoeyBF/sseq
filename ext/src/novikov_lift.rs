@@ -163,7 +163,7 @@ pub struct BpModI2 {
 impl BpModI2 {
     /// The structure through halved degree `max_degree`.
     pub fn new(max_degree: i32) -> Self {
-        let h = BpHopfAlgebroid::new(2 * max_degree);
+        let h = BpHopfAlgebroid::modulo(2 * max_degree, 2, 1);
         let n = h.n;
         assert!(n < QDOWN_VARS, "v_{n} does not fit a QMono");
 
