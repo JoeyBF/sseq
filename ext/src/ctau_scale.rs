@@ -2136,6 +2136,26 @@ impl ScaledExt {
         (max_n + 2, move |a| ((max_n + a) / 2 + 2).min(max_n + 2))
     }
 
+    /// The towers of the sphere in stems `0..=max_n` on a saved minimal resolution, with the
+    /// monomials and the backbone they are written in.
+    pub fn read_sphere(
+        store: &ZarrSaveStore,
+        max_n: i32,
+    ) -> anyhow::Result<(QAlgebra, StreamedBackbone, Self)> {
+        let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
+        let ops = OpTable::new(Arc::clone(&algebra));
+        let (max_a, max_t) = Self::backbone_range(max_n);
+        let bb = StreamedBackbone::read(store, &algebra, &ops, max_a, &max_t)?;
+        let q_degree = max_n / 2 + 2;
+        let mut q = QAlgebra::new(q_degree, q_degree as u32);
+        q.set_memo_limit(1 << 31);
+        let needed = needed_operations(bb.operations(Self::reach(max_n)), &[]);
+        let tables = OpTables::new(&q, Some(&needed), q_degree);
+        q.clear_memo();
+        let ext = Self::new(&q, &bb, &tables, Complex::sphere(), max_n);
+        Ok((q, bb, ext))
+    }
+
     /// Computes the towers of `cx` in stems `0..=max_n`.
     pub fn new(
         q: &QAlgebra,

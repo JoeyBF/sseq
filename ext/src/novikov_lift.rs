@@ -8,7 +8,8 @@ use algebra::{
     module::{Module, homomorphism::ModuleHomomorphism},
 };
 use dashmap::DashMap;
-use fp::{prime::TWO, vector::FpVector};
+use fp::{matrix::SparseWorkspace, prime::TWO, vector::FpVector};
+use maybe_rayon::prelude::*;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
@@ -22,6 +23,8 @@ use crate::{
     },
     bp::BpHopfAlgebroid,
     chain_complex::FreeChainComplex,
+    ctau::{Q_VARS, QAlgebra, QMono as CtauMono},
+    ctau_scale::{ScaledExt, StreamedBackbone},
 };
 
 /// An element of $BP_*$ modulo $2^{64}$: monomials in $v_1, v_2, \dots$ (slot 0 unused) to
@@ -558,7 +561,6 @@ impl LiftedBackbone {
         CC: FreeChainComplex<Algebra = MilnorAlgebra>,
     {
         let max_degree = bp.max_degree;
-        assert!(res.has_computed_bidegree(Bidegree::s_t(max_s, max_degree)));
         let algebra = res.algebra();
         let mut lambda = vec![FxHashMap::default()];
         for s in 1..=max_s {
@@ -598,11 +600,7 @@ impl LiftedBackbone {
         }
         let mut lifted = Self { lambda, max_degree };
         for s in 2..=max_s {
-            for t in 0..=max_degree {
-                for l in 0..res.number_of_gens_in_bidegree(Bidegree::s_t(s, t)) {
-                    lifted.correct(res, bp, s, (t, l));
-                }
-            }
+            lifted.correct(res, bp, s);
         }
         lifted
     }
@@ -623,73 +621,96 @@ impl LiftedBackbone {
             .collect()
     }
 
-    /// Adds to the differential on `z` the terms $v_h \theta_U$ that cancel its error.
-    fn correct<CC>(&mut self, res: &CC, bp: &BpModI2, s: i32, z: Gen)
+    /// Adds to the differentials out of $C_s$ the terms $v_h \theta_U$ that cancel their errors.
+    fn correct<CC>(&mut self, res: &CC, bp: &BpModI2, s: i32)
     where
         CC: FreeChainComplex<Algebra = MilnorAlgebra>,
     {
-        let error = self.error(bp, s, z);
         let algebra = res.algebra();
-        let mut by_h: BTreeMap<u8, FxHashMap<Gen, Vec<PackedXi>>> = BTreeMap::new();
-        for (i, op) in &error {
-            assert!(
-                op.lead.is_empty(),
-                "the lift of d^2 on {z:?} in C_{s} is not zero mod I"
-            );
-            for &(h, u) in &op.first {
-                by_h.entry(h).or_default().entry(*i).or_default().push(u);
-            }
-        }
         let source = res.module(s - 2);
         let mid = res.module(s - 1);
-        for (h, parts) in by_h {
-            let degree = z.0 + v_degree(h as usize);
-            assert!(degree <= self.max_degree);
-            let mut e = FpVector::new(TWO, source.dimension(degree));
-            for ((t_i, i), us) in parts {
-                for r in bp.to_theta(us) {
-                    let elt = MilnorBasisElement {
-                        q_part: 0,
-                        p_part: PPart::from_slice(
-                            &unpack(r).iter().map(|&x| x as _).collect::<Vec<_>>(),
-                        ),
-                        degree: degree - t_i,
-                    };
-                    let op_idx = algebra.basis_element_to_index(&elt);
-                    e.add_basis_element(
-                        source.operation_generator_to_index(degree - t_i, op_idx, t_i, i),
-                        1,
-                    );
+        // The coefficient of v_h in the error on z, in the basis of the backbone.
+        let errors = |&z: &Gen| -> Vec<(i32, (Gen, u8, FpVector))> {
+            let mut by_h: BTreeMap<u8, FpVector> = BTreeMap::new();
+            for (i, op) in self.error(bp, s, z) {
+                assert!(
+                    op.lead.is_empty(),
+                    "the lift of d^2 on {z:?} in C_{s} is not zero mod I"
+                );
+                let mut parts: BTreeMap<u8, Vec<PackedXi>> = BTreeMap::new();
+                for (h, u) in op.first {
+                    parts.entry(h).or_default().push(u);
+                }
+                for (h, us) in parts {
+                    let degree = z.0 + v_degree(h as usize);
+                    let e = by_h
+                        .entry(h)
+                        .or_insert_with(|| FpVector::new(TWO, source.dimension(degree)));
+                    for r in bp.to_theta(us) {
+                        let elt = MilnorBasisElement {
+                            q_part: 0,
+                            p_part: PPart::from_slice(
+                                &unpack(r).iter().map(|&x| x as _).collect::<Vec<_>>(),
+                            ),
+                            degree: degree - i.0,
+                        };
+                        let op_idx = algebra.basis_element_to_index(&elt);
+                        e.add_basis_element(
+                            source.operation_generator_to_index(degree - i.0, op_idx, i.0, i.1),
+                            1,
+                        );
+                    }
                 }
             }
-            let mut y = vec![FpVector::new(TWO, mid.dimension(degree))];
+            by_h.into_iter()
+                .map(|(h, e)| (z.0 + v_degree(h as usize), (z, h, e)))
+                .collect()
+        };
+        let mut gens: Vec<Gen> = self.lambda[s as usize].keys().copied().collect();
+        gens.sort_unstable();
+        let found: Vec<_> = gens.as_slice().into_maybe_par_iter().map(errors).collect();
+        let mut by_degree: BTreeMap<i32, Vec<(Gen, u8, FpVector)>> = BTreeMap::new();
+        for (degree, error) in found.into_iter().flatten() {
+            by_degree.entry(degree).or_default().push(error);
+        }
+        // One solution for each error, all of a degree at once.
+        let solve = |(degree, errors): (i32, Vec<(Gen, u8, FpVector)>)| {
+            let inputs: Vec<_> = errors.iter().map(|(_, _, e)| e.as_slice()).collect();
+            let mut y = vec![FpVector::new(TWO, mid.dimension(degree)); errors.len()];
             assert!(
-                res.apply_quasi_inverse(&mut y, Bidegree::s_t(s - 1, degree), &[e.clone()]),
+                res.apply_quasi_inverse(&mut y, Bidegree::s_t(s - 1, degree), &inputs),
                 "no quasi-inverse at ({}, {degree})",
                 s - 1
             );
-            let mut check = FpVector::new(TWO, source.dimension(degree));
-            res.differential(s - 1)
-                .apply(check.as_slice_mut(), 1, degree, y[0].as_slice());
-            assert_eq!(check, e, "the error on {z:?} in C_{s} is not a cycle");
-            let mut grouped: FxHashMap<Gen, Vec<PackedXi>> = FxHashMap::default();
-            for (idx, _) in y[0].iter_nonzero() {
-                let og = mid.index_to_op_gen(degree, idx);
-                grouped
-                    .entry((og.generator_degree, og.generator_index))
-                    .or_default()
-                    .push(packed_p_part(
-                        &algebra,
-                        og.operation_degree,
-                        og.operation_index,
-                    ));
-            }
-            let row = self.lambda[s as usize].get_mut(&z).unwrap();
-            for (l, a) in grouped {
-                let op = row.entry(l).or_default();
-                for u in bp.to_theta(a) {
-                    toggle(&mut op.first, (h, u));
+            let mut out: Vec<(Gen, u8, Gen, Vec<PackedXi>)> = Vec::new();
+            for ((z, h, e), y) in errors.iter().zip(&y) {
+                let mut check = FpVector::new(TWO, source.dimension(degree));
+                res.differential(s - 1)
+                    .apply(check.as_slice_mut(), 1, degree, y.as_slice());
+                assert_eq!(&check, e, "the error on {z:?} in C_{s} is not a cycle");
+                let mut grouped: FxHashMap<Gen, Vec<PackedXi>> = FxHashMap::default();
+                for (idx, _) in y.iter_nonzero() {
+                    let og = mid.index_to_op_gen(degree, idx);
+                    grouped
+                        .entry((og.generator_degree, og.generator_index))
+                        .or_default()
+                        .push(packed_p_part(
+                            &algebra,
+                            og.operation_degree,
+                            og.operation_index,
+                        ));
                 }
+                out.extend(grouped.into_iter().map(|(l, a)| (*z, *h, l, a)));
+            }
+            out
+        };
+        let by_degree: Vec<_> = by_degree.into_iter().collect();
+        let terms: Vec<_> = by_degree.into_maybe_par_iter().map(solve).collect();
+        for (z, h, l, a) in terms.into_iter().flatten() {
+            let row = self.lambda[s as usize].get_mut(&z).unwrap();
+            let op = row.entry(l).or_default();
+            for u in bp.to_theta(a) {
+                toggle(&mut op.first, (h, u));
             }
         }
     }
@@ -857,6 +878,70 @@ where
         }
     }
     out
+}
+
+/// The $d_2$ of the $C\tau$ Adams spectral sequence on the generator of each $h_0$-tower of
+/// $\mathrm{Ext}_P(Q)$, by tower: the towers, with the numbers of [`ScaledExt::tower_id`], whose
+/// classes in the filtration of the value it is the sum of.
+///
+/// It is the first algebraic Novikov differential, and $h_0$-linear, so these are all its values.
+/// `lifted` must reach the weight and one more than the filtration of every tower.
+pub fn novikov_d2_on_towers(
+    bp: &BpModI2,
+    lifted: &LiftedBackbone,
+    q: &QAlgebra,
+    bb: &StreamedBackbone,
+    ctau: &ScaledExt,
+) -> Vec<Vec<u32>> {
+    let inverse: Vec<_> = (0..lifted.lambda.len() as i32)
+        .map(|s| lifted.inverse(s))
+        .collect();
+    let on_towers = |&(a, u): &(i32, i32)| -> Vec<Vec<u32>> {
+        let reduced = ctau.reduced(a, u).unwrap();
+        // The target is a page of negative stem, which is zero.
+        let Some(target) = ctau.reduced(a + 1, u) else {
+            return vec![Vec::new(); reduced.towers.len()];
+        };
+        let space = ctau.space(q, bb, a, u);
+        let target_space = ctau.space(q, bb, a + 1, u);
+        let mut ws = SparseWorkspace::new(target_space.dim());
+        (0..reduced.towers.len())
+            .map(|i| {
+                let level = u32::from(reduced.tower(i).0);
+                // The cocycle with v_0 lifted to 2.
+                let mut lift: FxHashMap<Gen, BpElt> = FxHashMap::default();
+                for &pos in reduced.generator(i) {
+                    let (_, t, x, m, _) = space.decode(q, pos);
+                    let mut k = [0u16; QDOWN_VARS];
+                    k[1..=Q_VARS].copy_from_slice(&m);
+                    let c = 1i64 << (level - qmono_len(&k));
+                    lift.entry((i32::from(t), x as usize))
+                        .or_default()
+                        .insert(k, c);
+                }
+                let mut value: FxHashMap<Gen, BpElt> = FxHashMap::default();
+                for (x, e) in &lift {
+                    for (z, op) in inverse[a as usize].get(x).into_iter().flatten() {
+                        bp.apply(op, e, level + 1, value.entry(*z).or_default());
+                    }
+                }
+                let mut entries = Vec::new();
+                for (z, e) in &value {
+                    assert!(layer(e, level).is_empty(), "a tower is not a cocycle");
+                    entries.extend(layer(e, level + 1).iter().map(|k| {
+                        let m: CtauMono = std::array::from_fn(|j| k[j + 1]);
+                        target_space.pos(q, 0, z.0 as u16, z.1 as u32, &m)
+                    }));
+                }
+                let class = target.class(&mut ws, entries, level as u16 + 1);
+                (class.into_iter())
+                    .map(|j| ctau.tower_id(a + 1, u, j))
+                    .collect()
+            })
+            .collect()
+    };
+    let values: Vec<_> = (ctau.keys().into_maybe_par_iter()).map(on_towers).collect();
+    values.into_iter().flatten().collect()
 }
 
 /// Row-echelon form over $\mathbb{F}_2$.
@@ -1046,6 +1131,21 @@ mod tests {
                 for l in 0..res.number_of_gens_in_bidegree(Bidegree::s_t(s, t)) {
                     assert!(lifted.error(&bp, s, (t, l)).is_empty(), "C_{s} ({t}, {l})");
                 }
+            }
+        }
+    }
+
+    /// The lift by the quasi-inverses of Nassau's algorithm squares to zero.
+    #[test]
+    fn nassau_lift() {
+        let max = 20;
+        let res = crate::nassau::Resolution::new(Arc::new(crate::algebraic_novikov::unit_module()));
+        res.compute_through_bidegree(Bidegree::s_t(max, max));
+        let bp = BpModI2::new(max);
+        let lifted = LiftedBackbone::new(&res, &bp, max);
+        for s in 2..=max {
+            for z in lifted.lambda[s as usize].keys() {
+                assert!(lifted.error(&bp, s, *z).is_empty(), "C_{s} {z:?}");
             }
         }
     }

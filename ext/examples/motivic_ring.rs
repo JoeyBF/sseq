@@ -202,36 +202,16 @@ fn reduction(
     ext: &TauExt,
     name: &BTreeMap<u32, (i32, i32, i32, usize)>,
 ) -> anyhow::Result<()> {
-    use std::sync::Arc;
-
-    use algebra::MilnorAlgebra;
     use ext::{
-        ctau::{OpTable, Q_VARS, QAlgebra},
-        ctau_scale::{Complex, NEVER, OpTables, ScaledExt, StreamedBackbone, needed_operations},
+        ctau::Q_VARS,
+        ctau_scale::{NEVER, ScaledExt},
         koszul_lift::gen_weight,
         save::ZarrSaveStore,
     };
-    use fp::{matrix::SparseWorkspace, prime::TWO};
+    use fp::matrix::SparseWorkspace;
 
     let start = Instant::now();
-    let store = ZarrSaveStore::create(dir)?;
-    let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
-    let ops = OpTable::new(Arc::clone(&algebra));
-    let (max_a, max_t) = ScaledExt::backbone_range(max_n);
-    let bb = StreamedBackbone::read(&store, &algebra, &ops, max_a, &max_t)?;
-    let q_degree = max_n / 2 + 2;
-    let mut q = QAlgebra::new(q_degree, q_degree as u32);
-    q.set_memo_limit(1 << 31);
-    let tables = OpTables::new(
-        &q,
-        Some(&needed_operations(
-            bb.operations(ScaledExt::reach(max_n)),
-            &[],
-        )),
-        q_degree,
-    );
-    q.clear_memo();
-    let ctau = ScaledExt::new(&q, &bb, &tables, Complex::sphere(), max_n);
+    let (q, bb, ctau) = ScaledExt::read_sphere(&ZarrSaveStore::create(dir)?, max_n)?;
     eprintln!(
         "Ctau: {} towers, {:.1?}",
         ctau.num_towers(),
