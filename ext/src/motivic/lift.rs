@@ -9,26 +9,13 @@ use sseq::coordinates::{Bidegree, BidegreeGenerator};
 use super::{
     cochain::{self, Entries},
     cohomology::{Class, Cocycle, toggle},
+    equation::{Equation, Factor},
     resolution::{Constants, Element, MotivicResolution, Shortcut, Sum, collect},
     tensored::doubled::{DashMap, ones, vanishes, xor},
 };
 
-/// A factor of a term of a composite.
-pub enum Factor<'l, L: ?Sized> {
-    /// The lift the equation is for.
-    This,
-    /// One known without it.
-    Other(&'l L),
-}
-
 /// A map between resolutions over $A_\mathbb{C}$ lifted from $A_\mathbb{C}/\tau$, lowering
-/// filtration, degree and weight by [`Self::shift`], that solves $\sum L R = 0$ over the pairs of
-/// maps [`Self::composite`] gives, $L$ applied first:
-///
-/// * the differential $D$ of a resolution, by $D D = 0$: `(This, This)`;
-/// * a map $\Phi$, by $\Phi D' + D \Phi = 0$: `(This, Other(D'))`, `(Other(D), This)`;
-/// * a homotopy $H$ from $\Phi \Psi$ to zero: those with $H$ for $\Phi$, and
-///   `(Other(Phi), Other(Psi))`.
+/// filtration, degree and weight by [`Self::shift`], that solves [`Self::equation`].
 ///
 /// It is solved for a power of $\tau$ at a time. The resolutions are exact, so there is a solution
 /// wherever the target has positive filtration once [`Self::given`] is right where it has zero.
@@ -55,15 +42,8 @@ pub trait MotivicLift: Sync {
         None
     }
 
-    /// The pairs $(L, R)$, in the order they are applied. One is `This` followed by the
-    /// differential of the target, and any other with `This` second has the differential of the
-    /// source first.
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn MotivicLift + '_>,
-        Factor<'_, dyn MotivicLift + '_>,
-    )>;
+    /// What this solves.
+    fn equation(&self) -> Equation<'_, dyn MotivicLift + '_>;
 
     /// The value on `x`, where the target has filtration zero.
     fn given(&self, x: BidegreeGenerator) -> Element;
@@ -81,17 +61,6 @@ pub trait MotivicLift: Sync {
 }
 
 impl<'l> dyn MotivicLift + 'l {
-    /// The lift `factor` stands for.
-    fn factor<'s>(
-        &'s self,
-        factor: &Factor<'s, dyn MotivicLift + 's>,
-    ) -> &'s (dyn MotivicLift + 's) {
-        match factor {
-            Factor::This => self,
-            Factor::Other(lift) => *lift,
-        }
-    }
-
     /// The value on a generator.
     ///
     /// # Panics
@@ -162,12 +131,12 @@ impl<'l> dyn MotivicLift + 'l {
 
     /// Computes the values on all generators of filtration at most `s` and degree at most `t`.
     pub fn fill(&self, s: i32, t: i32) {
-        for (l, r) in &self.composite() {
+        for (l, r) in self.equation().terms() {
             if let Factor::Other(l) = l {
                 l.fill(s, t);
             }
             if let Factor::Other(r) = r {
-                r.fill(s - self.factor(l).shift().0, t);
+                r.fill(s - l.of(self).shift().0, t);
             }
         }
         for s in 0..=s {
@@ -210,20 +179,19 @@ impl<'l> dyn MotivicLift + 'l {
         );
         let mut out = Sum::default();
         let mut rest = Sum::default();
-        let mut differential = None;
-        for (l, r) in &self.composite() {
-            let right = self.factor(r);
-            if matches!(l, Factor::This) {
+        for (l, r) in self.equation().terms() {
+            let right = r.of(self);
+            if l.is_this() {
                 let start = self.start(x);
                 right.apply(&mut rest, b.t(), &start);
                 out.extend(start);
-                differential = Some(right);
             } else {
-                let left = self.factor(l);
+                let left = l.of(self);
                 right.apply(&mut rest, x.t() - left.shift().1, &left.value(x));
             }
         }
-        let differential = differential.expect("This followed by the differential of the target");
+        let equation = self.equation();
+        let differential = equation.target_differential(self);
         let mut after = -1;
         loop {
             let terms: Vec<_> = target.terms((b.t(), w), &rest).collect();
@@ -297,13 +265,8 @@ impl MotivicLift for Differential<'_> {
         self.resolution.quick_differential()
     }
 
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn MotivicLift + '_>,
-        Factor<'_, dyn MotivicLift + '_>,
-    )> {
-        vec![(Factor::This, Factor::This)]
+    fn equation(&self) -> Equation<'_, dyn MotivicLift + '_> {
+        Equation::differential()
     }
 
     /// Nothing needs correcting: this lands in the augmentation ideal.
@@ -408,16 +371,8 @@ impl MotivicLift for ClassMap<'_> {
         self.quick.as_deref().map(|quick| quick as &dyn Shortcut)
     }
 
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn MotivicLift + '_>,
-        Factor<'_, dyn MotivicLift + '_>,
-    )> {
-        vec![
-            (Factor::This, Factor::Other(self.target)),
-            (Factor::Other(self.source), Factor::This),
-        ]
+    fn equation(&self) -> Equation<'_, dyn MotivicLift + '_> {
+        Equation::map(self.source, self.target)
     }
 
     fn given(&self, x: BidegreeGenerator) -> Element {
@@ -515,17 +470,13 @@ impl MotivicLift for NullHomotopy<'_> {
         (s + s2 - 1, t + t2, w + w2)
     }
 
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn MotivicLift + '_>,
-        Factor<'_, dyn MotivicLift + '_>,
-    )> {
-        vec![
-            (Factor::This, Factor::Other(self.second.target)),
-            (Factor::Other(self.first.source), Factor::This),
-            (Factor::Other(self.first), Factor::Other(self.second)),
-        ]
+    fn equation(&self) -> Equation<'_, dyn MotivicLift + '_> {
+        Equation::null_homotopy(
+            self.first.source,
+            self.second.target,
+            self.first,
+            self.second,
+        )
     }
 
     fn given(&self, x: BidegreeGenerator) -> Element {

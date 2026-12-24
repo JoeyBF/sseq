@@ -12,7 +12,7 @@ use crate::{
     koszul_lift::gen_degree,
     motivic::{
         cochain::{self, Entries},
-        lift::Factor,
+        equation::known_before,
     },
     tau_lift::{Backbone, Gen},
 };
@@ -156,7 +156,8 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
     fn coboundary(&self, from: &Basis, to: &Basis) -> Entries {
         let context = self.context();
         let on: FxHashMap<Gen, Range<usize>> = from.by_cell.iter().cloned().collect();
-        let differential = self.source_differential();
+        let equation = self.equation();
+        let differential = equation.source_differential(self);
         let entries: Vec<Entries> = (to.by_cell.iter())
             .map(|x| x.0)
             .collect::<Vec<_>>()
@@ -178,38 +179,12 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         entries.into_iter().flatten().collect()
     }
 
-    /// The differential of the source.
-    fn source_differential(&self) -> &(dyn DoubledLift<B> + '_) {
-        (self.composite().iter())
-            .find_map(|(l, r)| matches!(r, Factor::This).then(|| self.factor(l)))
-            .expect("the differential of the source followed by This")
-    }
-
-    /// The pairs $(L, R)$, each with the $i$ for which $L_i$ and $R_{p-i}$ are known before $X_p$ is
-    /// where it lands in filtration zero.
-    fn known_before(
-        &self,
-        p: u32,
-    ) -> Vec<(
-        &(dyn DoubledLift<B> + '_),
-        &(dyn DoubledLift<B> + '_),
-        Range<u32>,
-    )> {
-        (self.composite().iter())
-            .map(|(l, r)| {
-                let first = u32::from(matches!(r, Factor::This));
-                let end = if matches!(l, Factor::This) { p } else { p + 1 };
-                (self.factor(l), self.factor(r), first..end)
-            })
-            .collect()
-    }
-
     /// Computes what [`Self::obstruction`] reads on the generators of `on`.
     fn fill_for(&self, p: u32, on: &Basis) {
-        for (l, _, powers) in self.known_before(p) {
-            if let Some(last) = powers.last() {
+        for term in self.equation().terms() {
+            if let Some(last) = known_before(p, term).last() {
                 let xs = on.by_cell.iter().map(|x| ((x.0.0, x.0.1), last));
-                l.fill(xs.collect());
+                term.0.of(self).fill(xs.collect());
             }
         }
     }
@@ -219,9 +194,10 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
     fn obstruction(&self, p: u32, y: Gen) -> Vec<QMono> {
         let context = self.context();
         let mut out = Vec::new();
-        for (l, r, powers) in self.known_before(p) {
+        for term in self.equation().terms() {
+            let (l, r) = (term.0.of(self), term.1.of(self));
             let t = gen_degree(&y) - l.shift().1;
-            for i in powers {
+            for i in known_before(p, term) {
                 for (g, c) in l.on_cell(i, y).iter() {
                     let ks = r.modulo_boundaries(p - i, *g);
                     if ks.is_empty() {

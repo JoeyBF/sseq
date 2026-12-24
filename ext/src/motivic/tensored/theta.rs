@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     koszul_lift::{Classical, D1Source, Orders, Prepared},
-    motivic::lift::Factor,
+    motivic::equation::Equation,
     tau_lift::{Backbone, Gen},
 };
 
@@ -54,13 +54,8 @@ impl<B: Backbone + Sync> DoubledLift<B> for Thetas<'_, B> {
         (1, 0)
     }
 
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn DoubledLift<B> + '_>,
-        Factor<'_, dyn DoubledLift<B> + '_>,
-    )> {
-        vec![(Factor::This, Factor::This)]
+    fn equation(&self) -> Equation<'_, dyn DoubledLift<B> + '_> {
+        Equation::differential()
     }
 
     fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>> {
@@ -307,8 +302,8 @@ pub(crate) mod tests {
             products, source, ..
         } = lift.context();
         let mut sum: FxHashSet<(PackedXi, Gen)> = FxHashSet::default();
-        for (first, second) in &lift.composite() {
-            let (first, second) = (lift.factor(first), lift.factor(second));
+        for (first, second) in lift.equation().terms() {
+            let (first, second) = (first.of(lift), second.of(lift));
             for i in 0..=p {
                 for (r, g) in terms(first, i, x) {
                     let (dr, ir) = products.labels[&r];
@@ -397,17 +392,9 @@ pub(crate) mod tests {
             (self.class.0, 2 * self.class.1.0)
         }
 
-        fn composite(
-            &self,
-        ) -> Vec<(
-            Factor<'_, dyn DoubledLift<B> + '_>,
-            Factor<'_, dyn DoubledLift<B> + '_>,
-        )> {
+        fn equation(&self) -> Equation<'_, dyn DoubledLift<B> + '_> {
             let theta = self.thetas.lift();
-            vec![
-                (Factor::This, Factor::Other(theta)),
-                (Factor::Other(theta), Factor::This),
-            ]
+            Equation::map(theta, theta)
         }
 
         fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>> {

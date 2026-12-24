@@ -10,7 +10,7 @@ use super::{
 use crate::{
     algebraic_novikov::{QMono, qmono_len},
     koszul_lift::gen_degree,
-    motivic::lift::Factor,
+    motivic::equation::Equation,
     tau_lift::{Backbone, Gen},
 };
 
@@ -104,17 +104,9 @@ impl<B: Backbone + Sync> DoubledLift<B> for CellMap<'_, B> {
         self.order
     }
 
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn DoubledLift<B> + '_>,
-        Factor<'_, dyn DoubledLift<B> + '_>,
-    )> {
+    fn equation(&self) -> Equation<'_, dyn DoubledLift<B> + '_> {
         let theta = self.thetas.lift();
-        vec![
-            (Factor::This, Factor::Other(theta)),
-            (Factor::Other(theta), Factor::This),
-        ]
+        Equation::map(theta, theta)
     }
 
     /// The unit on the cells of the cocycle, the only ones taken to $\Gamma_0 \otimes P_0$.

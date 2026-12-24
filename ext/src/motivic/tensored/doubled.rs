@@ -19,7 +19,10 @@ use sseq::coordinates::Bidegree;
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
     koszul_lift::{Acting, Classical, D1Source, gen_degree},
-    motivic::{lift::Factor, tensored::start::Start},
+    motivic::{
+        equation::{Equation, Factor},
+        tensored::start::Start,
+    },
     nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
 };
@@ -562,16 +565,7 @@ pub struct Values {
 
 /// A series $X = \sum \tau^p X_p$ of maps
 /// $X_p \colon P_a \to \Gamma_{2p} \otimes P'_{a - 2p - s}$ on the classical resolutions, extended
-/// to $\Gamma \otimes P$ by the Cartan formula, that solves an equation $\sum L R = 0$ over pairs of
-/// such series, $L$ applied first.
-///
-/// The equation is what [`Self::composite`] gives:
-///
-/// * the differential $\Theta$ of a resolution, by $\Theta \Theta = 0$: `(This, This)`;
-/// * a map $\Phi$, by $\Phi \Theta' + \Theta \Phi = 0$: `(This, Other(Theta'))`,
-///   `(Other(Theta), This)`;
-/// * a homotopy $H$ from $\Phi \Psi$ to zero: those with $H$ for $\Phi$, and
-///   `(Other(Phi), Other(Psi))`.
+/// to $\Gamma \otimes P$ by the Cartan formula, that solves [`Self::equation`].
 ///
 /// Its part at $\tau^p$ gives the classical differential of $X_p(x)$ in terms of $X_i$ for $i < p$
 /// and of $X_p$ in lower filtration. Where $P'$ has filtration zero there is no differential to
@@ -589,15 +583,8 @@ pub trait DoubledLift<B: Backbone + Sync>: Sync {
     /// How much this lowers the filtration of $P$ at $p = 0$, and the degree.
     fn shift(&self) -> (i32, i32);
 
-    /// The pairs $(L, R)$, in the order they are applied. One is `This` followed by the
-    /// differential of the target, and any other with `This` second has the differential of the
-    /// source first.
-    fn composite(
-        &self,
-    ) -> Vec<(
-        Factor<'_, dyn DoubledLift<B> + '_>,
-        Factor<'_, dyn DoubledLift<B> + '_>,
-    )>;
+    /// What this solves.
+    fn equation(&self) -> Equation<'_, dyn DoubledLift<B> + '_>;
 
     /// The order of $X$ as a differential operator on $\Gamma$: it is determined by the values on the
     /// $x \otimes \gamma_L$ with $|L|$ at most this, and is linear over $\Gamma$ if this is zero.
@@ -613,17 +600,6 @@ pub trait DoubledLift<B: Backbone + Sync>: Sync {
 }
 
 impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
-    /// The lift `factor` stands for.
-    pub(crate) fn factor<'s>(
-        &'s self,
-        factor: &Factor<'s, dyn DoubledLift<B> + 's>,
-    ) -> &'s (dyn DoubledLift<B> + 's) {
-        match factor {
-            Factor::This => self,
-            Factor::Other(lift) => *lift,
-        }
-    }
-
     /// The filtration of $P$ that $X_p$ takes that of a cell to.
     fn target_filtration(&self, p: u32, g: Gen) -> i32 {
         g.0 - 2 * p as i32 - self.shift().0
@@ -702,19 +678,12 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         context.count(1, start, pairs);
     }
 
-    /// The differential of the target.
-    fn target_differential(&self) -> &(dyn DoubledLift<B> + '_) {
-        (self.composite().iter())
-            .find_map(|(l, r)| matches!(l, Factor::This).then(|| self.factor(r)))
-            .expect("This followed by the differential of the target")
-    }
-
     /// The part at $\tau^p$ of the equation on `x`, without the differential of $X_p(x)$.
-    fn composites(&self, p: u32, x: Gen) -> Sum {
+    fn known_part(&self, p: u32, x: Gen) -> Sum {
         let mut jobs: Vec<(&dyn DoubledLift<B>, u32, i32, Arc<Elt>)> = Vec::new();
-        for (l, r) in &self.composite() {
-            let known = if matches!(l, Factor::This) { p } else { p + 1 };
-            let (l, r) = (self.factor(l), self.factor(r));
+        for (l, r) in self.equation().terms() {
+            let known = if l.is_this() { p } else { p + 1 };
+            let (l, r) = (l.of(self), r.of(self));
             let t = gen_degree(&x) - l.shift().1;
             jobs.extend((0..known).map(|i| (r, p - i, t, l.on_cell(i, x))));
         }
@@ -735,10 +704,10 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
             })
     }
 
-    /// $X_p(x)$ as a preimage of [`Self::composites`].
+    /// $X_p(x)$ as a preimage of [`Self::known_part`].
     fn solve(&self, p: u32, x: Gen) -> Elt {
         let t = gen_degree(&x) - self.shift().1;
-        let mut rest = self.composites(p, x);
+        let mut rest = self.known_part(p, x);
         let a = self.target_filtration(p, x);
         let mut out = Sum::default();
         // d(c (x' (x) gamma_L)) is dc (x) gamma_L and terms on monomials of higher degree, so the
@@ -766,7 +735,8 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
     /// that changes only later ones.
     fn divide(&self, rest: &mut Sum, out: &mut Sum, (a, d, k): (i32, i32, QMono), t: i32) {
         let context = self.context();
-        let differential = self.target_differential();
+        let equation = self.equation();
+        let differential = equation.target_differential(self);
         let profile = MilnorSubalgebra::optimal_for(Bidegree::s_t(a, d)).profile;
         let sigs = Arc::clone(
             &context
@@ -886,15 +856,15 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
                     .collect()
             };
             let xs: Vec<Classical> = levels.values().flat_map(&todo).collect();
-            for (l, r) in &self.composite() {
+            for (l, r) in self.equation().terms() {
                 if let Factor::Other(l) = l {
                     l.fill(xs.iter().map(|&x| (x, p)).collect());
                 }
                 // The second factor is read on the cells of the first. X_p(x) itself is not known
                 // yet, and X_p on the differential of x is in a lower level.
-                let known = if matches!(l, Factor::This) { p } else { p + 1 };
-                let first = if matches!(r, Factor::This) { 1 } else { 0 };
-                let l = self.factor(l);
+                let known = if l.is_this() { p } else { p + 1 };
+                let first = u32::from(r.is_this());
+                let l = l.of(self);
                 let mut second: FxHashMap<Classical, u32> = FxHashMap::default();
                 for &x in &xs {
                     for i in first..known {
@@ -905,7 +875,7 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
                     }
                 }
                 if !second.is_empty() {
-                    self.factor(r).fill(second.into_iter().collect());
+                    r.of(self).fill(second.into_iter().collect());
                 }
             }
             for level in levels.values() {

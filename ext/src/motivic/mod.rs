@@ -2,6 +2,7 @@
 
 pub mod cochain;
 mod cohomology;
+pub mod equation;
 pub mod lift;
 pub mod minimal;
 pub mod resolution;
