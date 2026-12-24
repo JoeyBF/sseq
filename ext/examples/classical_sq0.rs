@@ -72,13 +72,13 @@ fn main() -> anyhow::Result<()> {
     let max_n: i32 = max_n.parse()?;
     // Above this Ext is zero in the stems of the values.
     let max_s = max_n / 2 + 2;
-    let store = ZarrSaveStore::create(&PathBuf::from(dir))?;
+    let store = ZarrSaveStore::create(PathBuf::from(dir))?;
     let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
     algebra.compute_basis(max_n + max_s + 1);
     let ops = OpTable::new(Arc::clone(&algebra));
     let (full_t, half_t) = (|a: i32| max_n + a, |a: i32| (max_n + a) / 2);
-    let full = BackboneSource::open(&store, &algebra, &ops, max_s, &full_t, None)?;
-    let half = BackboneSource::open(&store, &algebra, &ops, max_s, &half_t, None)?;
+    let full = BackboneSource::open(&store, &algebra, &ops, max_s, full_t, None)?;
+    let half = BackboneSource::open(&store, &algebra, &ops, max_s, half_t, None)?;
     let exponents = |mut r: u128| {
         let mut out = Vec::new();
         while r != 0 {
