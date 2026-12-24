@@ -347,7 +347,39 @@ checked, none failing; not `h_j`-multiples:
 | 4 | 1,308 | 797 |
 | 5 | 178 | 74 |
 
-## 7. Running it
+## 7. Chow degree zero
+
+Pulling back along `A_C → B` (section 2, "What is solved over the quotient") is a ring map from the
+classical `Ext`, doubled, with τ adjoined, to `Ext_{A_C}`. The class `(n, s)` goes to stem `2n + s`,
+filtration `s`, weight `n + s`, so its image is in `n + s = 2w`. At `τ = 1` it is `Sq⁰`. So:
+* the generators with `n + s = 2w` are the classical `Ext`;
+* the classical products are the products there;
+* a classical class goes to τ-power torsion exactly when `Sq⁰` kills it.
+
+All three hold in the page, compared with data that does not come from it:
+
+| | through stem | compared | differ |
+|---|---|---|---|
+| number of generators in each bidegree, with the classical ranks | 280 | 4,233 classes | 0 |
+| τ-torsion, as a subspace, with the kernel of `Sq⁰` | 200 | 1,340 bidegrees | 0 |
+| products in `Ext(Cτ)` with classical `h_0`, …, `h_4`, `c_0`, `Ph_1`, `Ph_2` | 160 | 6,164 products | 0 |
+| `{x : τ^e x = 0}`, times the classical generators, in itself | 280 | 226,950 products | 0 |
+
+`examples/classical_sq0.rs` computes `Sq⁰` as a chain map to the doubled resolution, from the save
+and with no motivic input. The second row has 70 bidegrees where the kernel is neither zero nor
+everything. A cell of the page is a sum of generators of the resolution, not always one, so the
+comparisons change basis.
+
+The order of torsion is finer than `Sq⁰`. In Chow degree zero, through stem 280:
+
+| order | 1 | 2 | 3 | 4 | 5 | 6 | 8 | free |
+|---|---|---|---|---|---|---|---|---|
+| classes | 2,607 | 528 | 140 | 44 | 10 | 9 | 1 | 894 |
+| first classical `(n, s)` | (0, 4) | (17, 8) | (17, 9) | (38, 16) | (85, 16) | (98, 18) | (118, 20) | (0, 0) |
+
+The one class of order 8 on the whole page is the image of a classical one, in stem 256.
+
+## 8. Running it
 
 ```
 CARGO_TARGET_DIR=... cargo build --release --no-default-features \
