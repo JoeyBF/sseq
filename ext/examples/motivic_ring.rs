@@ -8,10 +8,13 @@ use std::{
 };
 
 use ext::{
+    ext_algebra::lin::{Lin, LinRange},
     koszul_lift::{Build, KoszulLift},
-    motivic_products::{Ktilde, Ring},
+    motivic_products::{Ktilde, LiftedProducts},
     motivic_sphere::{SavedBackbone, TauExt, load_lift},
 };
+use fp::{prime::TWO, vector::FpVector};
+use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
 
 /// Resident memory now, in GB.
 fn rss() -> f64 {
@@ -69,22 +72,45 @@ fn main() -> anyhow::Result<()> {
     );
     let k = Ktilde::new(&lean, max_t, box_n - 2);
     let ring_start = Instant::now();
-    let ring = Ring::new(&k, &ext, max_n, max_n + 1, |n, i, l| {
-        eprintln!(
-            "  stem {n}: {i} indecomposables, {l} chain maps, {:.1?}, rss {:.2} GB",
-            ring_start.elapsed(),
-            rss()
-        );
-    });
+    let range = LinRange {
+        min_n: 0,
+        max_n,
+        max_s: max_n + 1,
+    };
+    let mut ring = Lin::ring(LiftedProducts::new(&k, &ext, range));
+    ring.extend(range, None)?;
+    // The generators over F_2[tau] that are indecomposable, by their number in the ring.
+    let class = |g: MultiDegreeGenerator<3>| ring.products().basis(g.degree())[g.idx()].0;
+    let indecomposables: BTreeMap<usize, u32> = (ring.gens.iter().enumerate())
+        .filter(|(_, g)| g.s() > 0)
+        .map(|(j, &g)| (j, class(g)))
+        .collect();
+    // Each unordered pair once.
+    let number: BTreeMap<u32, usize> = indecomposables.iter().map(|(&j, &c)| (c, j)).collect();
+    let mut products = Vec::new();
+    for (&j, &a) in &indecomposables {
+        for (c, class) in (0..).zip(&ext.classes) {
+            let d = MultiDegree::new([class.n(), class.h, class.w]);
+            let to = d + ring.gens[j].degree();
+            if class.h == 0 || !range.contains(to) || number.get(&c).is_some_and(|&i| i > j) {
+                continue;
+            }
+            let basis = ring.products().basis(d);
+            let mut x = FpVector::new(TWO, basis.len());
+            x.set_entry(basis.iter().position(|&b| b == (c, 0)).unwrap(), 1);
+            let y = ring.mul_vec(j, d, &x);
+            let basis = ring.products().basis(to);
+            let mut terms: Vec<_> = y.iter_nonzero().map(|(i, _)| basis[i]).collect();
+            terms.sort_unstable();
+            products.push((a, c, terms));
+        }
+    }
     let (blocks, cols) = k.block_sizes();
     eprintln!(
-        "ring: {} indecomposables, {} products, {} lifts over {} generators; sigma {} blocks, {} columns, {} non-unit pivots; {:.1?}, rss {:.2} GB",
-        ring.indecomposables.len(),
-        ring.products.len(),
-        ring.lifts,
-        ring.lifted_cells,
-        blocks,
-        cols,
+        "ring: {} indecomposables, {} products, {} chain maps; sigma {blocks} blocks, {cols} columns, {} non-unit pivots; {:.1?}, rss {:.2} GB",
+        indecomposables.len(),
+        products.len(),
+        ring.maps(),
         k.non_unit_pivots(),
         ring_start.elapsed(),
         rss()
@@ -117,7 +143,7 @@ fn main() -> anyhow::Result<()> {
     drop(f);
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("indecomposables.csv"))?);
     writeln!(f, "stem,filtration,weight,index,tau_order")?;
-    let mut ind: Vec<_> = ring.indecomposables.iter().map(|i| (name[i], *i)).collect();
+    let mut ind: Vec<_> = indecomposables.values().map(|i| (name[i], *i)).collect();
     ind.sort();
     for ((n, s, w, j), i) in &ind {
         writeln!(f, "{n},{s},{w},{j},{}", order(*i))?;
@@ -128,8 +154,7 @@ fn main() -> anyhow::Result<()> {
         f,
         "stem_1,filtration_1,weight_1,index_1,stem_2,filtration_2,weight_2,index_2,product"
     )?;
-    let mut rows: Vec<String> = ring
-        .products
+    let mut rows: Vec<String> = products
         .iter()
         .map(|(x, y, v)| {
             let (a, b) = (name[x], name[y]);

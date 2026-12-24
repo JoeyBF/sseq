@@ -1,5 +1,6 @@
 //! Ext as a bigraded ring and its modules.
 
+pub mod lin;
 pub mod lin_ring;
 pub mod massey;
 pub mod secondary;

@@ -133,11 +133,8 @@ fn main() -> anyhow::Result<()> {
         }
         let depth = partners.iter().map(|&a| ext.classes[a].h).max().unwrap();
         let reach = partners.iter().map(|&a| ext.classes[a].n()).max().unwrap();
-        let g = k.lift_cocycle(
-            &cb.rep,
-            (cb.h, cb.t, cb.w),
-            &vec![reach; depth as usize + 1],
-        );
+        let mut g = k.chain_map(&cb.rep, (cb.h, cb.t, cb.w));
+        k.extend(&mut g, (reach, depth));
         let (checked, bad) = k.check_chain_map(&g, cb.n() + reach);
         chain_checked += checked;
         chain_bad += bad;
