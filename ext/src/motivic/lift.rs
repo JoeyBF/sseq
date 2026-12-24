@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use fp::{matrix::AugmentedMatrix, prime::TWO, vector::FpVector};
 use maybe_rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sseq::coordinates::{Bidegree, BidegreeGenerator};
 
 use super::{
+    cochain::{self, Entries},
     cohomology::{Class, Cocycle, toggle},
     resolution::{Constants, Element, MotivicResolution, Shortcut, Sum, collect},
     tensored::doubled::{DashMap, ones, vanishes, xor},
@@ -452,37 +452,18 @@ impl<'a> NullHomotopy<'a> {
             .filter(|&g| source.weight(g) >= weight)
             .collect();
         let n = source.num_gens(b);
-        let mut m = AugmentedMatrix::<2>::new(TWO, unknowns.len(), [n, unknowns.len()]);
+        let mut entries = Entries::new();
         for j in 0..n {
             let g = BidegreeGenerator::s_t(b.s(), b.t(), j);
             for (g2, _) in first.source.lift().constants_of_value(g) {
                 if let Some(i) = unknowns.iter().position(|&x| x == g2) {
-                    m.row_segment_mut(i, 0, 0).add_basis_element(j, 1);
+                    entries.push((i, j));
                 }
             }
         }
-        m.segment(1, 1).add_identity();
-        m.row_reduce();
-        let mut want = FpVector::new(TWO, n);
-        for g in product {
-            want.add_basis_element(g.idx(), 1);
-        }
-        let mut found = FpVector::new(TWO, unknowns.len());
-        let inverse = m.compute_quasi_inverse();
-        inverse.apply(found.as_slice_mut(), 1, want.as_slice());
-        let cochain: Vec<_> = found.iter_nonzero().map(|(i, _)| unknowns[i]).collect();
-        // Applied to what is not in the image, a quasi-inverse gives something all the same.
-        for j in 0..n {
-            let g = BidegreeGenerator::s_t(b.s(), b.t(), j);
-            let constants = first.source.lift().constants_of_value(g);
-            let hits = constants
-                .iter()
-                .filter(|(g2, _)| cochain.contains(g2))
-                .count();
-            if hits as u32 % 2 != want.entry(j) {
-                return None;
-            }
-        }
+        let want = product.into_iter().map(|g| g.idx());
+        let found = cochain::solve((unknowns.len(), n), &entries, want).cochain?;
+        let cochain = found.iter_nonzero().map(|(i, _)| unknowns[i]).collect();
         Some(Self {
             first,
             second,

@@ -21,6 +21,7 @@ use self::{
     theta::{Start, Thetas},
 };
 use super::{
+    cochain::{self, Entries},
     cohomology::{Class, toggle},
     lift::Differential,
     resolution::{
@@ -35,6 +36,7 @@ use crate::{
 
 pub mod doubled;
 pub mod map;
+pub mod start;
 pub mod theta;
 
 /// The basis of $F_s$ in one degree and weight modulo $\tau$, with the differential inverted.
@@ -118,8 +120,11 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
     ///
     /// Those terms are the lift of the resolution of the classical algebra, doubled, to
     /// $A_\mathbb{C}/(Q_0, Q_1, \ldots)$. That alone has too many solutions; the right ones extend to
-    /// $A_\mathbb{C}$, which [`Self::correct`] then does. Solving `margin` stems further leaves
-    /// only them.
+    /// $A_\mathbb{C}$. Solving `margin` stems further leaves only them.
+    ///
+    /// # Panics
+    ///
+    /// If `margin` is too small for that.
     pub fn with_thetas(mut self, bb: &'a B, margin: i32) -> Self {
         let max_p = self.max.s() as u32 / 2;
         let start = Start::Solved {
@@ -129,8 +134,16 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
         let max_t = Self::classical_range(self.max, margin).t();
         let thetas = Thetas::new(self.source, bb, max_p, max_t, start);
         thetas.prepare(max_p);
+        // The one choice of theta_1 is whether it is zero.
+        for p in 2..=max_p {
+            let choices = thetas.choices(p, self.max.t());
+            assert_eq!(
+                choices, 0,
+                "theta_{p} is not determined by a margin of {margin}"
+            );
+        }
         self.thetas = Some(thetas);
-        self
+        self.completed()
     }
 
     /// The filtration and degree the classical resolution is needed through for
@@ -140,14 +153,13 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
         Bidegree::s_t(max.s() + 2, (max.t() + 3 * max_p + margin) / 2 + 2)
     }
 
-    /// Readies the general lifts, which take all of the differential, over what
-    /// [`Self::with_thetas`] solved.
+    /// Readies the general lifts, which take all of the differential, over the $\theta_p$.
     ///
     /// The terms with a $Q_i$ of the differential on $P_{2p}$ can be changed by
     /// $\tau^p d \gamma_M$, which no equation there sees, but which decides whether what
     /// [`Self::known`] gives on $P_{2p+1}$ can be completed. The obstruction there is in $\Gamma$, the
     /// homology modulo the $Q_i$, and the change $k$ adds its coboundary to it.
-    pub fn completed(mut self) -> Self {
+    fn completed(mut self) -> Self {
         let mut values = FxHashMap::default();
         for s in 1..self.max.s() {
             for p in 1..=s / 2 {
@@ -214,7 +226,7 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
             }
         }
         let mut cols: FxHashMap<(BidegreeGenerator, QMono), usize> = FxHashMap::default();
-        let mut entries: Vec<(usize, usize)> = Vec::new();
+        let mut entries = Entries::new();
         for &y in &ys {
             for (x, c) in self.differential(y) {
                 for (i, k) in unknowns.get(&x).into_iter().flatten() {
@@ -232,26 +244,12 @@ impl<'a, B: Backbone + Sync> Tensored<'a, B> {
                 toggle(&mut want, &[*at]);
             }
         }
-        let mut m = AugmentedMatrix::<2>::new(TWO, rows.len(), [cols.len(), rows.len()]);
-        for (i, j) in entries {
-            m.row_segment_mut(i, 0, 0).add_basis_element(j, 1);
-        }
-        let d = (0..rows.len())
-            .map(|i| m.row_segment(i, 0, 0).to_owned())
-            .collect::<Vec<_>>();
-        m.segment(1, 1).add_identity();
-        m.row_reduce();
-        let mut left = FpVector::new(TWO, cols.len());
-        want.into_iter().for_each(|j| left.add_basis_element(j, 1));
-        let mut k = FpVector::new(TWO, rows.len());
-        let inverse = m.compute_quasi_inverse();
-        inverse.apply(k.as_slice_mut(), 1, left.as_slice());
+        let k = cochain::solve((rows.len(), cols.len()), &entries, want).cochain;
+        let k = k.unwrap_or_else(|| panic!("no completion in filtration {s} at tau^{p}"));
         let mut out: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for (i, _) in k.iter_nonzero() {
-            left.add(&d[i], 1);
             out.entry(rows[i].0).or_default().push(rows[i].1);
         }
-        assert!(left.is_zero(), "no completion in filtration {s} at tau^{p}");
         out
     }
 
@@ -454,8 +452,8 @@ impl<B: Backbone + Sync> MotivicResolution for Tensored<'_, B> {
         }
         let weight = cells.iter().map(gen_weight).min()?;
         let map = CellMap::new(thetas, cells, self.max.s());
-        if let Err(p) = map.prepare(self.max.t()) {
-            panic!("no map for {class:?} at tau^{p}");
+        if let Err(e) = map.prepare(self.max.t()) {
+            panic!("no map for {class:?}: {e:?}");
         }
         Some(Box::new(QuickMap {
             resolution: self,

@@ -1,12 +1,12 @@
-//! The choices of starting values the equation for the $\\theta_p$ leaves.
+//! The choices of starting values the equation for the $\theta_p$ leaves.
 
 use ext::{
     koszul_lift::D1Source,
-    motivic_sphere::SavedBackbone,
     motivic::tensored::theta::{Start, Thetas},
+    motivic_sphere::SavedBackbone,
 };
 
-/// Usage: `motivic_theta_choices <save copy> <max stem> <max p>`. Prints [`Thetas::choices`] for
+/// Usage: `motivic_theta_choices <save copy> <max stem> <max p>`. Prints the choices for
 /// each $p$, by the stem they are restricted to.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -28,7 +28,12 @@ fn main() -> anyhow::Result<()> {
         let left: Vec<(i32, usize)> = (10..=max_t)
             .rev()
             .step_by(8)
-            .map(|low| (2 * low - 2 * p as i32 - 1, thetas.choices(p, max_t, low)))
+            .map(|low| {
+                (
+                    2 * low - 2 * p as i32 - 1,
+                    thetas.lift().choices(p, 2 * max_t, 2 * low),
+                )
+            })
             .collect();
         println!("theta_{p}, solved through stem {max_n}: (stem, choices left) {left:?}");
     }

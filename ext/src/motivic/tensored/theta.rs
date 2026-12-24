@@ -1,25 +1,14 @@
 //! The lifted differential with every $Q_i$ set to zero, solved over the classical Steenrod algebra.
 
-use std::sync::{Arc, OnceLock, atomic::Ordering::Relaxed};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 
-use fp::{
-    matrix::{AugmentedMatrix, Matrix, Subspace},
-    prime::TWO,
-    vector::FpVector,
+use super::{
+    doubled::{Context, DoubledLift, Elt, Sum, Values, collect, ones, operation_degree},
+    start::Found,
 };
-use maybe_rayon::prelude::*;
-use rustc_hash::FxHashMap;
-
 use crate::{
-    algebraic_novikov::QMono,
     koszul_lift::{Classical, D1Source, Orders, Prepared},
-    motivic::{
-        lift::Factor,
-        tensored::doubled::{
-            Context, DoubledLift, Elt, Sum, Values, collect, monomials, ones, operation_degree,
-            times,
-        },
-    },
+    motivic::lift::Factor,
     tau_lift::{Backbone, Gen},
 };
 
@@ -49,9 +38,6 @@ pub struct Thetas<'a, B> {
     context: Context<'a, B>,
     values: Values,
     start: Start<'a>,
-    /// By $p$, for [`Start::Solved`], filled by [`Self::prepare`], with the largest degree they are
-    /// known in.
-    solved: Vec<OnceLock<(i32, FxHashMap<Classical, Arc<Elt>>)>>,
     max_p: u32,
 }
 
@@ -94,12 +80,7 @@ impl<B: Backbone + Sync> DoubledLift<B> for Thetas<'_, B> {
                 }
                 Arc::new(collect(out))
             }),
-            Start::Solved { .. } => (x.0 == 2 * p as i32 + 1).then(|| {
-                let values = self.solved[p as usize].get();
-                let (max_t, values) = values.expect("prepare comes first");
-                assert!(x.1.0 <= *max_t, "no starting value on {x:?} at tau^{p}");
-                values.get(&x).cloned().unwrap_or_default()
-            }),
+            Start::Solved { .. } => None,
         }
     }
 }
@@ -117,7 +98,6 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             context: Context::new(source, bb, max_t),
             values: Values::default(),
             start,
-            solved: (0..=max_p).map(|_| OnceLock::new()).collect(),
             max_p,
         }
     }
@@ -140,47 +120,8 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
         Prepared::new(terms)
     }
 
-    /// The basis $(x, \gamma_L)$, $|L| = 2p$, of $\mathrm{Hom}_P(P_a, \Gamma_{2p})$ on generators
-    /// of degree at most `max_t`.
-    fn cochains(&self, p: u32, a: i32, max_t: i32) -> Vec<(Classical, QMono)> {
-        let mut out = Vec::new();
-        for t in p as i32..=max_t {
-            let n = self.context.bb.num_gens(a, t) as u32;
-            if n > 0 {
-                let monomials = monomials(2 * p, t - p as i32);
-                out.extend((0..n).flat_map(|z| monomials.iter().map(move |&k| ((a, (t, z)), k))));
-            }
-        }
-        out
-    }
-
-    /// The coboundary on [`Self::cochains`] from $P_a$, a row for each basis cochain.
-    fn coboundary(&self, p: u32, a: i32, max_t: i32) -> Matrix {
-        let source: FxHashMap<_, _> = (self.cochains(p, a, max_t).into_iter().enumerate())
-            .map(|(i, c)| (c, i))
-            .collect();
-        let target: FxHashMap<_, _> = (self.cochains(p, a + 1, max_t).into_iter().enumerate())
-            .map(|(i, c)| (c, i))
-            .collect();
-        let mut m = Matrix::new(TWO, source.len(), target.len());
-        for t in 0..=max_t {
-            for z in 0..self.context.bb.num_gens(a + 1, t) as u32 {
-                for (r, x) in self.context.bb.terms(a + 1, t, z) {
-                    for k in monomials(2 * p, x.0 - p as i32) {
-                        for k2 in self.context.source.up(r, k) {
-                            let (i, j) = (source[&((a, x), k)], target[&((a + 1, (t, z)), k2)]);
-                            m.row_mut(i).add_basis_element(j, 1);
-                        }
-                    }
-                }
-            }
-        }
-        m
-    }
-
-    /// Readies the $\theta_p$ for $p$ at most `max_p`. With [`Start::Solved`], solves the
-    /// equation for them on $P_{2p+1}$, $\Gamma_{2p}$-valued since $\Gamma \otimes P_0$ is that
-    /// modulo boundaries. Not to be called from several threads at once.
+    /// Readies the $\theta_p$ for $p$ at most `max_p`: with [`Start::Solved`], solves for them on
+    /// $P_{2p+1}$. Not to be called from several threads at once.
     ///
     /// # Panics
     ///
@@ -190,157 +131,39 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
             return;
         };
         for p in 1..=max_p {
-            if self.solved[p as usize].get().is_some() {
+            if self.values.starts.contains_key(&p) {
                 continue;
             }
             let start = std::time::Instant::now();
-            let a = 2 * p as i32 + 1;
-            let max_t = (max_n + a + 1) / 2;
-            let (rows, cols) = (self.cochains(p, a, max_t), self.cochains(p, a + 1, max_t));
-            let mut want = self.obstruction(p, &cols);
-            let mut m = AugmentedMatrix::<2>::new(TWO, rows.len(), [cols.len(), rows.len()]);
-            let d = self.coboundary(p, a, max_t);
-            for i in 0..rows.len() {
-                m.row_segment_mut(i, 0, 0).add(d.row(i), 1);
-            }
-            m.segment(1, 1).add_identity();
-            m.row_reduce();
-            let kernel = m.compute_kernel();
-            let inverse = m.compute_quasi_inverse();
-            let mut c = FpVector::new(TWO, rows.len());
-            inverse.apply(c.as_slice_mut(), 1, want.as_slice());
-            for (i, _) in c.iter_nonzero() {
-                want.as_slice_mut().add(d.row(i), 1);
-            }
-            assert!(want.is_zero(), "theta_{p} has no solution");
-            let mut image = self.coboundary(p, a - 1, max_t);
-            let free = kernel.dimension() - image.row_reduce();
+            let max_t = Self::solved_through(*max_n, p);
             // theta_1 is the class that is not zero.
-            if p == 1 || flips.iter().any(|f| f.0 == p) {
-                for (i, z) in Self::classes(&kernel, &image).iter().enumerate() {
-                    if p == 1 || flips.contains(&(p, i)) {
-                        c.add(z, 1);
-                    }
-                }
-            }
-            let mut on: FxHashMap<Classical, Sum> = FxHashMap::default();
-            for (i, _) in c.iter_nonzero() {
-                let (x, k) = rows[i];
-                self.context
-                    .add(on.entry(x).or_default(), (0, (0, 0), k), 0);
-            }
+            let choose = |i| p == 1 || flips.contains(&(p, i));
+            let found = self.lift().find_start(p, max_t, choose);
+            let Found {
+                unknowns,
+                classes,
+                nonzero,
+            } = found.unwrap_or_else(|_| panic!("theta_{p} has no solution"));
             eprintln!(
-                "theta_{p}: {} unknowns, {} classes to choose from, {} generators nonzero, {:.1?}",
-                rows.len(),
-                free,
-                on.len(),
+                "theta_{p}: {unknowns} unknowns, {classes} classes to choose from, {nonzero} \
+                 generators nonzero, {:.1?}",
                 start.elapsed()
             );
-            let values = on
-                .into_iter()
-                .map(|(x, e)| (x, Arc::new(collect(e))))
-                .collect();
-            let _ = self.solved[p as usize].set((max_t, values));
         }
     }
 
-    /// A basis of `cocycles` modulo the rows of `image`.
-    fn classes(cocycles: &Subspace, image: &Matrix) -> Vec<FpVector> {
-        let mut span = Subspace::new(TWO, image.columns());
-        for row in image.iter() {
-            span.add_vector(row);
-        }
-        let mut classes = Vec::new();
-        for z in cocycles.iter() {
-            let mut z = z.to_owned();
-            span.reduce(z.as_slice_mut());
-            if !z.is_zero() {
-                span.add_vector(z.as_slice());
-                classes.push(z);
-            }
-        }
-        classes
+    /// The dimension of the choices of $\theta_p$ the equation leaves on generators of degree at most
+    /// `low`, solved as far as [`Start::Solved`] says.
+    pub fn choices(&self, p: u32, low: i32) -> usize {
+        let Start::Solved { max_n, .. } = &self.start else {
+            return 0;
+        };
+        self.lift().choices(p, Self::solved_through(*max_n, p), low)
     }
 
-    /// $\sum_{0 < i < p} \theta_i \theta_{p-i}$ on $P_{2p+2}$ in $\Gamma_{2p} \otimes P_0$ modulo
-    /// boundaries, in the basis `cols` of [`Self::cochains`].
-    ///
-    /// Modulo boundaries $\theta_j(P(R)(\gamma_L \otimes x')) = P(R)(\gamma_L \theta_j(x'))$, with
-    /// $\theta_j(x')$ a starting value.
-    fn obstruction(&self, p: u32, cols: &[(Classical, QMono)]) -> FpVector {
-        let index: FxHashMap<_, _> = cols.iter().enumerate().map(|(j, &c)| (c, j)).collect();
-        let mut ys: Vec<Classical> = cols.iter().map(|c| c.0).collect();
-        ys.dedup();
-        if p > 1 {
-            self.lift().fill(ys.iter().map(|&y| (y, p - 1)).collect());
-        }
-        let hit: Vec<Vec<usize>> = ys
-            .into_maybe_par_iter()
-            .map(|y| {
-                let mut hit = Vec::new();
-                for i in 1..p {
-                    for (g, v) in self.lift().value(i, y).iter() {
-                        let right = self.lift().value(p - i, (g.0, g.1));
-                        let ks: Vec<QMono> = right
-                            .iter()
-                            .filter_map(|(m, _)| times(&g.2, &m.2))
-                            .collect();
-                        if ks.is_empty() {
-                            continue;
-                        }
-                        for l in ones(v) {
-                            let r = self.context.products.exponents
-                                [operation_degree(2 * y.1.0, g) as usize][l];
-                            for &k in &ks {
-                                hit.extend(
-                                    self.context
-                                        .source
-                                        .up(r, k)
-                                        .into_iter()
-                                        .map(|k| index[&(y, k)]),
-                                );
-                            }
-                        }
-                    }
-                }
-                hit
-            })
-            .collect();
-        let mut out = FpVector::new(TWO, cols.len());
-        for j in hit.into_iter().flatten() {
-            out.add_basis_element(j, 1);
-        }
-        out
-    }
-
-    /// The dimension of the cohomology of degree $2p + 1$ of
-    /// $\mathrm{Hom}_P(P_\bullet, \Gamma_{2p})$ on generators of degree at most `low` that is
-    /// restricted from those of degree at most `max_t`: the choices of $\theta_p$ on
-    /// $P_{2p+1}$ the equation leaves there once solved through `max_t`.
-    pub fn choices(&self, p: u32, max_t: i32, low: i32) -> usize {
-        let a = 2 * p as i32 + 1;
-        let rows = self.cochains(p, a, max_t);
-        // The generators are listed by degree, so those of degree at most `low` come first.
-        let n = rows.partition_point(|c| c.0.1.0 <= low);
-        let d = self.coboundary(p, a, max_t);
-        let mut m = AugmentedMatrix::<2>::new(TWO, rows.len(), [d.columns(), rows.len()]);
-        for i in 0..rows.len() {
-            m.row_segment_mut(i, 0, 0).add(d.row(i), 1);
-        }
-        m.segment(1, 1).add_identity();
-        m.row_reduce();
-        let kernel = m.compute_kernel();
-        let image = self.coboundary(p, a - 1, low);
-        // The rank of the image, and of the image with the restricted kernel.
-        let mut both = Matrix::new(TWO, image.rows() + kernel.dimension(), n);
-        for (i, row) in image.iter().enumerate() {
-            both.row_mut(i).add(row, 1);
-        }
-        let boundaries = both.row_reduce();
-        for (i, z) in kernel.iter().enumerate() {
-            both.row_mut(boundaries + i).add(z.restrict(0, n), 1);
-        }
-        both.row_reduce() - boundaries
+    /// The largest degree on $P_{2p+1}$ of a generator of stem at most `max_n`.
+    fn solved_through(max_n: i32, p: u32) -> i32 {
+        2 * ((max_n + 2 * p as i32 + 2) / 2)
     }
 
     /// Thread-seconds and work so far by step, and the terms of the $\theta_p$ in memory.
@@ -389,10 +212,14 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use algebra::{Algebra, MilnorAlgebra};
-    use rustc_hash::FxHashSet;
+    use fp::{prime::TWO, vector::FpVector};
+    use rustc_hash::{FxHashMap, FxHashSet};
     use sseq::coordinates::Bidegree;
 
-    use super::*;
+    use super::{
+        super::doubled::{monomials, times},
+        *,
+    };
     use crate::{
         algebraic_novikov::{PackedXi, qmono_len},
         chain_complex::{ChainComplex, FiniteChainComplex, FreeChainComplex},

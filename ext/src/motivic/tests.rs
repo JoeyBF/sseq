@@ -42,9 +42,7 @@ fn with_resolutions(
     let bb = Resolved(&*classical);
     let source = D1Source::new(&bb, max.s(), 2 * range.t());
     let cells = Tensored::new(&engine, &source, &bb, max);
-    let quick = Tensored::new(&engine, &source, &bb, max)
-        .with_thetas(&bb, MARGIN)
-        .completed();
+    let quick = Tensored::new(&engine, &source, &bb, max).with_thetas(&bb, MARGIN);
     check([&minimal, &cells, &quick], Arc::clone(&classical));
 }
 

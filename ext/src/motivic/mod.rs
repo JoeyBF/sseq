@@ -1,6 +1,7 @@
 //! $\mathrm{Ext}$ over the $\mathbb{C}$-motivic Steenrod algebra by lifting from $A_\mathbb{C}/\tau$.
 
-pub mod cohomology;
+pub mod cochain;
+mod cohomology;
 pub mod lift;
 pub mod minimal;
 pub mod resolution;

@@ -19,7 +19,7 @@ use sseq::coordinates::Bidegree;
 use crate::{
     algebraic_novikov::{PackedXi, QMono, pack, qmono_len, unpack, v_degree},
     koszul_lift::{Acting, Classical, D1Source, gen_degree},
-    motivic::lift::Factor,
+    motivic::{lift::Factor, tensored::start::Start},
     nassau::MilnorSubalgebra,
     tau_lift::{Backbone, Gen, qdeg},
 };
@@ -556,6 +556,8 @@ pub struct Values {
     pub(crate) base: DashMap<(u32, Gen), Arc<Elt>>,
     /// $X_p$ on others.
     pub(crate) cells: DashMap<(u32, Gen), Arc<Elt>>,
+    /// $X_p$ where the target has filtration zero, by $p$.
+    pub(crate) starts: DashMap<u32, Arc<Start>>,
 }
 
 /// A series $X = \sum \tau^p X_p$ of maps
@@ -573,7 +575,8 @@ pub struct Values {
 ///
 /// Its part at $\tau^p$ gives the classical differential of $X_p(x)$ in terms of $X_i$ for $i < p$
 /// and of $X_p$ in lower filtration. Where $P'$ has filtration zero there is no differential to
-/// invert, and [`Self::given`] must supply values for which the equation can be solved further up.
+/// invert, and the values are those of [`Self::given`] or of a [`Start`], for which the equation can
+/// be solved further up.
 ///
 /// The methods that solve it are on `dyn DoubledLift<B>`.
 pub trait DoubledLift<B: Backbone + Sync>: Sync {
@@ -605,8 +608,7 @@ pub trait DoubledLift<B: Backbone + Sync>: Sync {
         0
     }
 
-    /// $X_p$ on a cell with $|L|$ at most [`Self::order`], if it is not to be solved for. Asked only
-    /// where the target has filtration at least zero, and must answer where it is zero.
+    /// $X_p$ on a cell with $|L|$ at most [`Self::order`], if it is known from the start.
     fn given(&self, p: u32, g: Gen) -> Option<Arc<Elt>>;
 }
 
@@ -637,13 +639,20 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         if let Some(v) = self.values().base.get(&(p, g)) {
             return Arc::clone(&v);
         }
-        let made = self.given(p, g).unwrap_or_else(|| {
-            assert!(
-                self.target_filtration(p, g) > 0,
-                "X_{p} on {g:?} must be given"
-            );
-            Arc::new(self.solve(p, g))
-        });
+        let made = match self.given(p, g) {
+            Some(given) => given,
+            None if self.length(p, &g) < 0 => Arc::default(),
+            None if self.target_filtration(p, g) == 0 => {
+                let start = self.values().starts.get(&p);
+                let start = start.unwrap_or_else(|| panic!("no start at tau^{p}"));
+                assert!(
+                    gen_degree(&g) <= start.max_t,
+                    "no start on {g:?} at tau^{p}"
+                );
+                start.values.get(&g).cloned().unwrap_or_default()
+            }
+            None => Arc::new(self.solve(p, g)),
+        };
         self.values().base.insert((p, g), Arc::clone(&made));
         made
     }
@@ -862,7 +871,7 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
             let level = levels.get_mut(&a).unwrap();
             level.retain(|&x, p| (0..=*p).any(|i| missing(i, x)));
             let level: Vec<(Classical, u32)> = level.iter().map(|(&x, &p)| (x, p)).collect();
-            for (x, p) in level {
+            for (x, p) in level.into_iter().filter(|_| a > s) {
                 for (_, y) in self.context().bb.terms(x.0, x.1.0, x.1.1) {
                     ask(&mut levels, (x.0 - 1, y), p);
                 }
