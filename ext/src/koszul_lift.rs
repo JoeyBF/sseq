@@ -1,10 +1,14 @@
 //! The first $\tau$-Bockstein differential on $\mathrm{Ext}_P(Q)$ in the Koszul gauge.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
     milnor_algebra::{MilnorBasisElement, PPart},
+    motivic::milnor::{Bigraded, multiply_closed},
 };
 use fp::{prime::TWO, vector::FpVector};
 use rustc_hash::FxHashMap;
@@ -1328,11 +1332,49 @@ impl LeanLift {
     }
 }
 
+/// Values computed once each, by a degree, a number below a bound, and an index that has a range
+/// for each such pair, allocated when the pair is first asked for.
+struct Slots<T> {
+    bound: usize,
+    pairs: Vec<OnceLock<Box<[OnceLock<Box<[T]>>]>>>,
+}
+
+impl<T> Slots<T> {
+    /// No values yet, for degrees below `degrees` and numbers below `bound`.
+    fn new(degrees: usize, bound: usize) -> Self {
+        Self {
+            bound,
+            pairs: (0..degrees * bound).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// The value at `at` for the degree and number `pair`, of the `len()` there are.
+    fn get(
+        &self,
+        (d, i): (i32, usize),
+        len: impl FnOnce() -> usize,
+        at: usize,
+        make: impl FnOnce() -> Box<[T]>,
+    ) -> &[T] {
+        let pair = self.pairs[d as usize * self.bound + i]
+            .get_or_init(|| (0..len()).map(|_| OnceLock::new()).collect());
+        pair[at].get_or_init(make)
+    }
+}
+
+/// The positions of the ones of `v`.
+fn ones(v: &[u64]) -> impl Iterator<Item = u16> + '_ {
+    (0..).zip(v).flat_map(|(i, &word)| {
+        let next = |w: &u64| Some(w & (w - 1)).filter(|&w| w != 0);
+        let rest = std::iter::successors(Some(word).filter(|&w| w != 0), next);
+        rest.map(move |w| 64 * i + w.trailing_zeros() as u16)
+    })
+}
+
 impl KoszulLift {
     /// [`Self::all_orders`] with sparse terms, memoised products and the generators of one
     /// $(a, |K|)$ in parallel, keeping every $D_m$; takes $D_1$ out of `self`.
     pub fn lean(&mut self) -> LeanLift {
-        use dashmap::DashMap;
         use maybe_rayon::prelude::*;
 
         let compact = self.compact.take();
@@ -1407,37 +1449,31 @@ impl KoszulLift {
         self.d1 = FxHashMap::default();
         let this: &Self = self;
 
-        // a · b in A_C with the τ-exponent of each term; the engine's order is opposite.
-        let products: DashMap<u64, Arc<[(u16, u8)]>> = DashMap::default();
-        let mul = |d1: i32, i1: u16, d2: i32, i2: u16| -> Arc<[(u16, u8)]> {
-            let key = (d1 as u64) << 48 | (i1 as u64) << 32 | (d2 as u64) << 16 | i2 as u64;
-            if let Some(v) = products.get(&key) {
-                return Arc::clone(&v);
-            }
-            let (x, y) = (
-                *engine.basis_element(d2, i2 as usize),
-                *engine.basis_element(d1, i1 as usize),
-            );
-            let v: Arc<[(u16, u8)]> = algebra::motivic::milnor::multiply_closed(x, y)
-                .into_iter()
-                .map(|z| {
-                    let idx = engine
-                        .index_of(d1 + d2, &z)
-                        .expect("product landed outside the basis");
-                    let e = engine.tau_exponent(d2, i2 as usize, d1, i1 as usize, idx);
-                    (u16::try_from(idx).expect("Milnor index past u16"), e as u8)
-                })
-                .collect();
-            products.insert(key, Arc::clone(&v));
-            v
+        let dim = |d: i32| this.algebra.dimension(d);
+        // a · b in A_C, the powers of τ given by the weights; the engine's order is opposite.
+        let products = Slots::new((max_t + 1) as usize, (max_t + 1) as usize);
+        let mul = |d1: i32, i1: u16, d2: i32, i2: u16| -> &[u16] {
+            let make = || {
+                let (x, y) = (
+                    *engine.basis_element(d2, i2 as usize),
+                    *engine.basis_element(d1, i1 as usize),
+                );
+                multiply_closed(x, y)
+                    .into_iter()
+                    .map(|z| {
+                        let idx = engine.index_of(d1 + d2, &z);
+                        let idx = idx.expect("product landed outside the basis");
+                        u16::try_from(idx).expect("Milnor index past u16")
+                    })
+                    .collect()
+            };
+            let at = i1 as usize * dim(d2) + i2 as usize;
+            products.get((d1, d2 as usize), || dim(d1) * dim(d2), at, make)
         };
         // The Koszul contraction of b in degree d on a generator whose K first has index
         // `min_k`: for each term, the index i moved into K and the Milnor indices of the rest.
-        let contractions: DashMap<(i32, u16, u8), Arc<[(u8, u16)]>> = DashMap::default();
-        let contract_basis = |d: i32, c: u16, min_k: u8| -> Arc<[(u8, u16)]> {
-            if let Some(v) = contractions.get(&(d, c, min_k)) {
-                return Arc::clone(&v);
-            }
+        let contractions = Slots::new((max_t + 1) as usize, QDOWN_VARS + 1);
+        let make_contraction = |d: i32, c: u16, min_k: u8| -> Box<[(u8, u16)]> {
             let mut out = Vec::new();
             for (l, _) in this.bases(d as usize).1[c as usize].iter_nonzero() {
                 let elt = this.algebra.basis_element_from_index(d, l);
@@ -1461,11 +1497,25 @@ impl KoszulLift {
                     out.push((i as u8, j as u16));
                 }
             }
-            let v: Arc<[(u8, u16)]> = out.into();
-            contractions.insert((d, c, min_k), Arc::clone(&v));
-            v
+            out.into()
         };
-        let min_k = |k: &QMono| -> u8 { (0..QDOWN_VARS).find(|&i| k[i] > 0).unwrap_or(99) as u8 };
+        let contract_basis = |d: i32, c: u16, min_k: u8| -> &[(u8, u16)] {
+            let make = || make_contraction(d, c, min_k);
+            contractions.get((d, min_k as usize), || dim(d), c as usize, make)
+        };
+        let min_k =
+            |k: &QMono| -> u8 { (0..QDOWN_VARS).find(|&i| k[i] > 0).unwrap_or(QDOWN_VARS) as u8 };
+        // The power of τ on a term follows from the weights: that of an operation is its number
+        // of ξ's, which the engine may count negatively.
+        let weight: Vec<i32> = gens.iter().map(gen_weight).collect();
+        let operation_weights: Vec<Vec<i32>> = (0..=max_t)
+            .map(|d| {
+                (0..dim(d))
+                    .map(|i| engine.basis_element(d, i).bidegree().1.abs())
+                    .collect()
+            })
+            .collect();
+        let zeros = |d: i32| -> Box<[u64]> { vec![0; dim(d).div_ceil(64)].into() };
 
         let mut layers: Vec<Vec<u32>> = Vec::new();
         let mut last = None;
@@ -1502,50 +1552,65 @@ impl KoszulLift {
                     .filter_map(|(l, gl)| Some((l, *id.get(&gl)?)))
                     .collect();
                 for m in 2..=g.0 as usize {
-                    let mut arg: Vec<Term> = Vec::new();
-                    for i in 1..m {
-                        let inner = &dm[m - i - 1];
-                        for &(g2, c, tc) in inner {
-                            let dc = t - deg[g2 as usize];
-                            if i == 1 {
-                                for &(pd, pi, g1) in &d1[g2 as usize] {
-                                    for &(idx, x) in mul(dc, c, pd, pi).iter() {
-                                        arg.push((g1, idx, tc + x));
-                                    }
-                                }
-                            } else {
-                                for &(g3, c2, t2) in get(g2, i) {
-                                    let vd = deg[g2 as usize] - deg[g3 as usize];
-                                    for &(idx, x) in mul(dc, c, vd, c2).iter() {
-                                        arg.push((g3, idx, tc + t2 + x));
+                    // By generator, the basis elements on it.
+                    let mut arg: FxHashMap<u32, Box<[u64]>> = FxHashMap::default();
+                    // Adds each of `left`, of degree `dl`, times the terms `right` on `g2`.
+                    let mut add = |dl: i32, left: &[Term], g2: u32, right: &[Term]| {
+                        for right in right.chunk_by(|a, b| a.0 == b.0) {
+                            let g3 = right[0].0;
+                            let dr = deg[g2 as usize] - deg[g3 as usize];
+                            let v = arg.entry(g3).or_insert_with(|| zeros(dl + dr));
+                            for &(_, c, _) in left {
+                                for &(_, c2, _) in right {
+                                    for &idx in mul(dl, c, dr, c2) {
+                                        v[idx as usize / 64] ^= 1 << (idx % 64);
                                     }
                                 }
                             }
+                        }
+                    };
+                    for i in 1..m {
+                        for left in dm[m - i - 1].chunk_by(|a, b| a.0 == b.0) {
+                            let g2 = left[0].0;
+                            add(t - deg[g2 as usize], left, g2, get(g2, i));
                         }
                     }
                     for &(l, gl) in &lowered {
                         let (qd, qi) = q_of[l];
-                        for &(g3, c2, t2) in get(gl, m) {
-                            let vd = deg[gl as usize] - deg[g3 as usize];
-                            for &(idx, x) in mul(qd, qi, vd, c2).iter() {
-                                arg.push((g3, idx, t2 + x));
-                            }
-                        }
+                        add(qd, &[(gl, qi, 0)], gl, get(gl, m));
                     }
-                    normalize(&mut arg);
-                    let mut out: Vec<Term> = Vec::new();
-                    for &(g3, c, tc) in &arg {
+                    let mut sum: FxHashMap<u32, Box<[u64]>> = FxHashMap::default();
+                    for (g3, v) in arg {
                         let gen3 = gens[g3 as usize];
                         let dd = t - deg[g3 as usize];
-                        for &(i, j) in contract_basis(dd, c, min_k(&gen3.2)).iter() {
-                            let mut k2 = gen3.2;
-                            k2[i as usize] += 1;
-                            if let Some(&g4) = id.get(&(gen3.0, gen3.1, k2)) {
-                                out.push((g4, j, tc));
+                        let min_k = min_k(&gen3.2);
+                        // The generator with K raised by each v_i, once needed.
+                        let mut raised = [None; QDOWN_VARS];
+                        for c in ones(&v) {
+                            for &(i, j) in contract_basis(dd, c, min_k) {
+                                let g4 = *raised[i as usize].get_or_insert_with(|| {
+                                    let mut k2 = gen3.2;
+                                    k2[i as usize] += 1;
+                                    id.get(&(gen3.0, gen3.1, k2)).copied()
+                                });
+                                if let Some(g4) = g4 {
+                                    let v = sum.entry(g4);
+                                    let v = v.or_insert_with(|| zeros(t - deg[g4 as usize]));
+                                    v[j as usize / 64] ^= 1 << (j % 64);
+                                }
                             }
                         }
                     }
-                    normalize(&mut out);
+                    let mut out: Vec<Term> = Vec::new();
+                    for (&g4, v) in &sum {
+                        let power = weight[gi as usize] - weight[g4 as usize];
+                        let weights = &operation_weights[(t - deg[g4 as usize]) as usize];
+                        out.extend(ones(v).map(|j| {
+                            let e = u8::try_from(power - weights[j as usize]);
+                            (g4, j, e.expect("a negative power of tau"))
+                        }));
+                    }
+                    out.sort_unstable();
                     out.shrink_to_fit();
                     dm.push(out);
                 }
@@ -1555,19 +1620,6 @@ impl KoszulLift {
                 dm.shrink_to_fit();
                 d[gi as usize].set(dm).unwrap();
             });
-        }
-        if std::env::var("KOSZUL_STATS").is_ok() {
-            let prod_entries: usize = products.iter().map(|e| e.value().len()).sum();
-            let con_entries: usize = contractions.iter().map(|e| e.value().len()).sum();
-            let vecs: usize = d.iter().map(|x| x.get().map_or(0, Vec::len)).sum();
-            eprintln!(
-                "lean memo: {} products ({} entries), {} contractions ({} entries), {} D_m vectors",
-                products.len(),
-                prod_entries,
-                contractions.len(),
-                con_entries,
-                vecs
-            );
         }
         let d0 = gens
             .iter()
