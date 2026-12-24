@@ -8,6 +8,7 @@ pub mod minimal;
 pub mod partial;
 pub mod resolution;
 pub mod retract;
+pub mod ring;
 pub mod tensored;
 pub mod transfer;
 
@@ -20,5 +21,6 @@ pub use self::{
     minimal::Minimal,
     resolution::{Element, MotivicResolution},
     retract::Retract,
+    ring::MotivicProducts,
     tensored::Tensored,
 };

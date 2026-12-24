@@ -1,5 +1,6 @@
 //! $\mathrm{Ext}$ over $A_\mathbb{C}$ from the constant terms of a lifted differential.
 
+use maybe_rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sseq::coordinates::{Bidegree, BidegreeGenerator};
 
@@ -36,17 +37,29 @@ pub struct Cohomology {
 impl Cohomology {
     /// The cohomology of the constant terms of the lifted differential.
     pub fn new(differential: &Differential<'_>) -> Self {
+        Self::through_stem(differential, differential.resolution.max().t())
+    }
+
+    /// The cohomology in stems at most `max_n`, lifting the differential only as far as that needs.
+    pub fn through_stem(differential: &Differential<'_>, max_n: i32) -> Self {
         let resolution = differential.resolution;
         let max = resolution.max();
+        // The boundaries in the last stem come from the one after it.
+        let near = |g: &BidegreeGenerator| g.n() <= max_n + 1;
         if resolution.quick_differential().is_none() {
-            differential.lift().fill(max.s(), max.t());
+            for s in 0..=max.s() {
+                let xs: Vec<_> = resolution.gens(s, max.t()).filter(near).collect();
+                xs.into_maybe_par_iter().for_each(|x| {
+                    differential.lift().value(x);
+                });
+            }
         }
         // By degree and filtration, in the order of decreasing weight in which multiplication by
         // powers of tau brings the generators in.
         let mut weights = FxHashMap::default();
         let mut gens: FxHashMap<Bidegree, Vec<BidegreeGenerator>> = FxHashMap::default();
         for s in 0..=max.s() {
-            for g in resolution.gens(s, max.t()) {
+            for g in resolution.gens(s, max.t()).filter(near) {
                 weights.insert(g, resolution.weight(g));
                 gens.entry(Bidegree::s_t(s, g.t())).or_default().push(g);
             }
@@ -66,7 +79,8 @@ impl Cohomology {
                 let here = gens.get(&b).map_or(&[][..], |v| v);
                 let mut coboundary: FxHashMap<BidegreeGenerator, Vec<usize>> = FxHashMap::default();
                 for (j, &g) in next.iter().enumerate() {
-                    for (g2, p) in differential.lift().constants(g) {
+                    let constants = differential.lift().constants(g).into_iter();
+                    for (g2, p) in constants.filter(|(g2, _)| near(g2)) {
                         assert_eq!(weights[&g] - weights[&g2], p as i32);
                         coboundary.entry(g2).or_default().push(j);
                     }
@@ -113,7 +127,7 @@ impl Cohomology {
                         (next[last], (w, c.into_iter().map(|j| next[j]).collect()))
                     })
                     .collect();
-                if !found.is_empty() {
+                if !found.is_empty() && b.n() <= max_n {
                     classes.insert(b, found);
                 }
             }
