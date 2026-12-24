@@ -199,6 +199,11 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
         }
     }
 
+    /// What it reads.
+    pub fn products(&self) -> &P {
+        &self.products
+    }
+
     /// The range decided so far.
     pub fn range(&self) -> Option<LinRange> {
         self.range
@@ -315,8 +320,8 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
         v
     }
 
-    /// `w · a_k` for `w ∈ Ext(b)`.
-    fn mul_vec(&mut self, k: usize, b: MultiDegree<N>, w: &FpVector) -> FpVector {
+    /// `w · a_k` for `w ∈ Ext(b)`, the product in range.
+    pub fn mul_vec(&mut self, k: usize, b: MultiDegree<N>, w: &FpVector) -> FpVector {
         let mut out = FpVector::new(self.products.prime(), self.dim(b + self.gens[k].degree()));
         for (e, c) in self.coords(b, w) {
             let p = self.mul(k, e);
