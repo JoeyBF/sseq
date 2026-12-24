@@ -69,14 +69,12 @@ fn main() -> anyhow::Result<()> {
     );
     let k = Ktilde::new(&lean, max_t, box_n - 2);
     let ring_start = Instant::now();
-    let ring = Ring::new(&k, &ext, max_n, max_n + 1, |t, i, l| {
-        if t % 10 == 0 {
-            eprintln!(
-                "  t {t}: {i} indecomposables, {l} chain maps, {:.1?}, rss {:.2} GB",
-                ring_start.elapsed(),
-                rss()
-            );
-        }
+    let ring = Ring::new(&k, &ext, max_n, max_n + 1, |n, i, l| {
+        eprintln!(
+            "  stem {n}: {i} indecomposables, {l} chain maps, {:.1?}, rss {:.2} GB",
+            ring_start.elapsed(),
+            rss()
+        );
     });
     let (blocks, cols) = k.block_sizes();
     eprintln!(

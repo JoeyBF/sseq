@@ -74,6 +74,16 @@ impl AcMul {
         self.engine.basis_element(d, i as usize).0
     }
 
+    /// The index in degree $2^j$ of $Q_0$ for `j` zero and of $P^{2^{j-1}}$ otherwise, the dual of
+    /// the primitive that $h_j$ is the class of.
+    fn dual_of_h(&self, j: u32) -> u32 {
+        let x = match j {
+            0 => Monomial::new(1, PPart::default()),
+            _ => Monomial::from_paper(0, &[0, 1 << (j - 1)]).expect("exponent out of range"),
+        };
+        self.engine.index_of(1 << j, &Dual(x)).expect("no dual") as u32
+    }
+
     /// The basis elements in $a \cdot b$, the Milnor algebra's order.
     pub fn mul(&self, d1: i32, i1: u32, d2: i32, i2: u32) -> Arc<[u32]> {
         if d1 == 0 {
@@ -670,8 +680,8 @@ impl<'a> Ktilde<'a> {
     }
 
     /// The chain map $G = g f$ lifting the cocycle with cells `rep` of level `s`, degree `t`
-    /// and weight `w`, through $G_{\mathrm{depth}}$, on generators of degree at most
-    /// `t + extra` and stem at most `max_stem`.
+    /// and weight `w`: $G_i$ on generators of stem at most `reach[i]` above that of the cocycle, for
+    /// `reach` not increasing.
     ///
     /// $f\colon \tilde K \to B(A_\mathbb{C})$ lifts the cocycle along the contracting homotopy
     /// of the normalized bar resolution and $g\colon B(A_\mathbb{C}) \to \tilde K$ along
@@ -679,14 +689,7 @@ impl<'a> Ktilde<'a> {
     /// $\theta z'$ of $D z$ with $\theta$ of positive degree. Each such step lowers the degree
     /// by at least one and the level by one, so $G$ on a generator reads only generators of no
     /// larger stem: a product in stem at most [`Self::max_stem`] is computed inside the box.
-    pub fn lift_cocycle(
-        &self,
-        rep: &[u32],
-        (s, t, w): (i32, i32, i32),
-        depth: i32,
-        extra: i32,
-        max_stem: i32,
-    ) -> ChainMap {
+    pub fn lift_cocycle(&self, rep: &[u32], (s, t, w): (i32, i32, i32), reach: &[i32]) -> ChainMap {
         let deg = &self.lift.deg;
         let mut levels: Vec<FxHashMap<u32, Vec<Cell>>> = vec![
             rep.iter()
@@ -694,9 +697,10 @@ impl<'a> Ktilde<'a> {
                 .map(|&z| (z, vec![(self.unit, 0)]))
                 .collect(),
         ];
-        for i in 1..=depth {
+        for (i, &reach) in (0..).zip(reach).skip(1) {
             let prev = &levels[i as usize - 1];
-            let cells: Vec<u32> = self.cells_to(s + i, t, t + extra, max_stem).collect();
+            let max_stem = t - s + reach;
+            let cells: Vec<u32> = (self.cells_to(s + i, t, t + reach + i, max_stem)).collect();
             let next: FxHashMap<u32, Vec<Cell>> = cells
                 .as_slice()
                 .into_maybe_par_iter()
@@ -744,6 +748,31 @@ impl<'a> Ktilde<'a> {
         }
         normalize(&mut x);
         x
+    }
+
+    /// The cells of a cocycle of $h_0$ for `j` zero and of $h_j$ otherwise times that with cells
+    /// `rep`: those with an odd number of terms $Q_0 z$, or $P^{2^{j-1}} z$, of $z$ in `rep` in their
+    /// differential.
+    pub fn times_h(&self, j: u32, rep: &[u32]) -> Vec<u32> {
+        let Some(&z) = rep.first() else {
+            return Vec::new();
+        };
+        let (h, t) = (self.level[z as usize], self.lift.deg[z as usize]);
+        let rep: FxHashSet<u32> = rep.iter().copied().collect();
+        let (d, dual) = (1 << j, self.ac.dual_of_h(j));
+        let mut out: Vec<u32> = self
+            .cells(h + 1, t + d, t + d)
+            .filter(|&y| {
+                let terms = self.d_of(y);
+                terms
+                    .filter(|(z, cd, c)| *cd == d && *c == dual && rep.contains(z))
+                    .count()
+                    % 2
+                    == 1
+            })
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// Checks $D G_i = G_{i-1} D$ on the generators of `g` whose $D$ lands where $G$ is known
@@ -823,6 +852,9 @@ pub struct Ring {
 /// An element of the persistence basis $\tau^p g$ of one tridegree: `(generator, p)`.
 type Pers = (u32, u32);
 
+/// The stem of $c_0$, the first indecomposable that is not one of the $h_i$ or $\tau$.
+const WINDOW: i32 = 8;
+
 /// How a basis monomial was built.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -861,7 +893,7 @@ struct Lin<'k, 'a> {
     max_s: i32,
     /// The generators of each $(n, s)$.
     gens_at: FxHashMap<(i32, i32), Vec<u32>>,
-    /// The indecomposables by index, $\tau$ (`None`) first, and their basis monomials.
+    /// The indecomposables by index, $\tau$ (`None`) first and then by stem, and their basis monomials.
     inds: Vec<Option<u32>>,
     ind_mono: Vec<usize>,
     ind_of: FxHashMap<u32, usize>,
@@ -1059,56 +1091,102 @@ impl Lin<'_, '_> {
         fresh
     }
 
-    /// Lifts the chain map of the monomial `m` over the corner of the indecomposables
-    /// $a_j \leq a_{\mathrm{lo}(m)}$, and reads off the products $m \cdot a_j$.
-    fn read_direct(&mut self, m: usize) {
-        let classes = &self.ext.classes;
-        let (n, s, w) = self.monos[m].d;
-        let partners: Vec<usize> = (1..=self.monos[m].lo)
-            .filter(|&j| {
-                let (nj, sj, _) = self.ind_d(j);
-                n + nj <= self.max_n && s + sj <= self.max_s
-            })
-            .collect();
-        if partners.is_empty() {
-            return;
-        }
-        let mut rep: Vec<u32> = Vec::new();
-        for &(g, _) in &self.monos[m].value {
-            let mut r = classes[g as usize].rep.clone();
+    /// The $i$ with $a_j = h_i$, if there is one.
+    fn hopf(&self, j: usize) -> Option<u32> {
+        let (n, s, _) = self.ind_d(j);
+        (s == 1).then(|| (n + 1).trailing_zeros())
+    }
+
+    /// The indecomposables $a_j \leq a_{\mathrm{lo}(m)}$ whose products with the monomial `m` are in
+    /// range, $\tau$ aside.
+    fn partners(&self, m: usize) -> impl Iterator<Item = usize> + '_ {
+        let (n, s, _) = self.monos[m].d;
+        (1..=self.monos[m].lo).filter(move |&j| {
+            let (nj, sj, _) = self.ind_d(j);
+            n + nj <= self.max_n && s + sj <= self.max_s
+        })
+    }
+
+    /// The cells of a cocycle of the monomial `m`.
+    fn cocycle(&self, m: usize) -> Vec<u32> {
+        (self.monos[m].value.iter()).fold(Vec::new(), |rep, &(g, _)| {
+            let mut r = self.ext.classes[g as usize].rep.clone();
             r.sort_unstable();
-            rep = xor_sorted(&rep, &r);
+            xor_sorted(&rep, &r)
+        })
+    }
+
+    /// The class of the cocycle `cells` of $m \cdot a_j$.
+    fn classify(&self, (m, j): (usize, usize), cells: &[u32]) -> Vec<Pers> {
+        let w = self.monos[m].d.2 + self.ind_d(j).2;
+        let v = self.ext.classify(cells, w);
+        let mut v = v.unwrap_or_else(|| panic!("monomial {m} * a_{j}: not a cocycle"));
+        v.sort_unstable();
+        v
+    }
+
+    /// Records the product $m \cdot a_j$ for $a_j \leq a_{\mathrm{lo}(m)}$.
+    fn record(&mut self, (m, j): (usize, usize), v: Vec<Pers>) {
+        let ((n, s, w), (nj, sj, wj)) = (self.monos[m].d, self.ind_d(j));
+        let landing = self.landing.entry((n + nj, s + sj, w + wj)).or_default();
+        landing.push((m, j));
+        self.direct.insert((m, j), v);
+    }
+
+    /// Reads the products of the monomial `m` with each $h_i \leq a_{\mathrm{lo}(m)}$ off the
+    /// differential.
+    fn read_hopf(&mut self, m: usize) {
+        let rep = self.cocycle(m);
+        let hopf: Vec<(usize, u32)> = (self.partners(m))
+            .filter_map(|j| Some((j, self.hopf(j)?)))
+            .collect();
+        for (j, i) in hopf {
+            let v = self.classify((m, j), &self.k.times_h(i, &rep));
+            self.record((m, j), v);
         }
-        let cls = |j: usize| &classes[self.inds[j].unwrap() as usize];
-        let depth = partners.iter().map(|&j| cls(j).h).max().unwrap();
-        let extra = partners.iter().map(|&j| cls(j).t).max().unwrap();
-        let reach = partners.iter().map(|&j| cls(j).n()).max().unwrap();
-        let f = self
-            .k
-            .lift_cocycle(&rep, (s, n + s, w), depth, extra, n + reach);
-        self.lifts += 1;
-        self.lifted_cells += f.levels.iter().map(FxHashMap::len).sum::<usize>();
-        let (k, ext) = (self.k, self.ext);
-        let out: Vec<(usize, Vec<Pers>)> = partners
-            .as_slice()
-            .into_maybe_par_iter()
-            .map(|&j| {
-                let c = cls(j);
-                let cells = k.product(&f, &c.rep, c.h, c.t);
-                let mut v = ext
-                    .classify(&cells, w + c.w)
-                    .unwrap_or_else(|| panic!("monomial {m} * a_{j}: not a cocycle"));
-                v.sort_unstable();
-                (j, v)
+    }
+
+    /// The products of the monomial `m` with the other $a_j \leq a_{\mathrm{lo}(m)}$, read off its
+    /// chain map, and the number of generators that is lifted over: at each filtration, those that
+    /// the $a_j$ of at least that filtration need.
+    fn lift(&self, m: usize) -> Option<(Vec<(usize, Vec<Pers>)>, usize)> {
+        let partners: Vec<usize> = (self.partners(m))
+            .filter(|&j| self.hopf(j).is_none())
+            .collect();
+        let depth = partners.iter().map(|&j| self.ind_d(j).1).max()?;
+        let reach: Vec<i32> = (0..=depth)
+            .map(|i| {
+                let past = partners.iter().map(|&j| self.ind_d(j));
+                past.filter(|d| d.1 >= i).map(|d| d.0).max().unwrap()
             })
             .collect();
-        for (j, v) in out {
-            let (nj, sj, wj) = self.ind_d(j);
-            self.landing
-                .entry((n + nj, s + sj, w + wj))
-                .or_default()
-                .push((m, j));
-            self.direct.insert((m, j), v);
+        let (n, s, w) = self.monos[m].d;
+        let f = (self.k).lift_cocycle(&self.cocycle(m), (s, n + s, w), &reach);
+        let products = (partners.into_iter())
+            .map(|j| {
+                let c = &self.ext.classes[self.inds[j].unwrap() as usize];
+                let cells = self.k.product(&f, &c.rep, c.h, c.t);
+                (j, self.classify((m, j), &cells))
+            })
+            .collect();
+        Some((products, f.levels.iter().map(FxHashMap::len).sum()))
+    }
+
+    /// Lifts the monomials `ms` and records the products read off them.
+    fn lift_all(&mut self, ms: &[usize]) {
+        let this = &*self;
+        let lifted: Vec<_> = (ms.into_maybe_par_iter())
+            .map(|&m| (m, this.lift(m)))
+            .collect();
+        for (m, lifted) in lifted {
+            let Some((products, cells)) = lifted else {
+                continue;
+            };
+            self.lifts += 1;
+            self.lifted_cells += cells;
+            for (j, v) in products {
+                self.record((m, j), v);
+            }
         }
     }
 
@@ -1168,10 +1246,12 @@ impl Lin<'_, '_> {
 
 impl Ring {
     /// Computes the ring by Lin's method over $\mathbb{F}_2$ with $\tau$ an indecomposable:
-    /// tridegrees are decided in order of $t$, each basis monomial not a multiple of $\tau$ is
+    /// tridegrees are decided in order of the stem, each basis monomial not a multiple of $\tau$ is
     /// lifted over the corner of the indecomposables up to its smallest factor, and every other
-    /// product follows by commutativity and associativity. `progress` gets $t$, the
-    /// indecomposables and the chain maps so far.
+    /// product follows by commutativity and associativity. Products with the $h_i$ are read off
+    /// the differential, so that the products read off a chain map land [`WINDOW`] stems on at
+    /// least, and the monomials of that many stems are lifted together. `progress` gets the last
+    /// stem done, the indecomposables and the chain maps so far.
     pub fn new(
         k: &Ktilde,
         ext: &crate::motivic_sphere::TauExt,
@@ -1181,11 +1261,11 @@ impl Ring {
     ) -> Self {
         let classes = &ext.classes;
         let mut gens_at: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
-        let mut tris: Vec<(i32, i32, i32, i32)> = Vec::new();
+        let mut tris: Vec<(i32, i32, i32)> = Vec::new();
         for (i, c) in classes.iter().enumerate() {
             if c.h >= 1 && c.n() <= max_n && c.h <= max_s {
                 gens_at.entry((c.n(), c.h)).or_default().push(i as u32);
-                tris.push((c.t, c.h, c.n(), -c.w));
+                tris.push((c.n(), c.h, -c.w));
             }
         }
         tris.sort_unstable();
@@ -1207,15 +1287,18 @@ impl Ring {
             lifts: 0,
             lifted_cells: 0,
         };
-        let mut last_t = None;
-        for (t, s, n, w) in tris {
-            if last_t.is_some_and(|l| l != t) {
-                progress(last_t.unwrap(), lin.inds.len() - 1, lin.lifts);
+        for window in tris.chunk_by(|a, b| a.0 / WINDOW == b.0 / WINDOW) {
+            let mut fresh = Vec::new();
+            for &(n, s, w) in window {
+                for m in lin.decide((n, s, -w)) {
+                    let shortest = lin.ind_d(lin.monos[m].lo).0;
+                    assert!(shortest >= WINDOW || lin.hopf(lin.monos[m].lo).is_some());
+                    lin.read_hopf(m);
+                    fresh.push(m);
+                }
             }
-            last_t = Some(t);
-            for m in lin.decide((n, s, -w)) {
-                lin.read_direct(m);
-            }
+            lin.lift_all(&fresh);
+            progress(window[window.len() - 1].0, lin.inds.len() - 1, lin.lifts);
         }
         // The products of each generator with each indecomposable, each unordered pair once.
         let mut order: Vec<u32> = lin.gens_at.values().flatten().copied().collect();
@@ -1245,5 +1328,67 @@ impl Ring {
             lifts: lin.lifts,
             lifted_cells: lin.lifted_cells,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use algebra::{MilnorAlgebra, module::FDModule};
+    use bivec::BiVec;
+    use fp::prime::TWO;
+    use sseq::coordinates::Bidegree;
+
+    use super::*;
+    use crate::{
+        chain_complex::{ChainComplex, FiniteChainComplex},
+        koszul_lift::{Build, KoszulLift},
+        motivic_sphere::TauExt,
+        resolution::Resolution,
+        tau_lift::Resolved,
+    };
+
+    /// The products with the $h_j$ read off the differential are those of chain maps.
+    #[test]
+    fn hopf_products() {
+        const MAX_N: i32 = 18;
+        let (box_n, max_h) = (MAX_N + 3, MAX_N + 2);
+        let max_t = box_n + max_h + 1;
+        let mut unit = BiVec::new(0);
+        unit.push(1);
+        let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
+        let unit = Arc::new(FDModule::new(algebra, "F2".into(), unit));
+        let sphere: FiniteChainComplex<FDModule<MilnorAlgebra>> = FiniteChainComplex::ccdz(unit);
+        let res = Resolution::new(Arc::new(sphere));
+        res.compute_through_bidegree(Bidegree::s_t(max_h + 1, max_t));
+        let lean = KoszulLift::new_box(&Resolved(&res), max_h, max_t, box_n, Build::Lean).lean();
+        let ext = TauExt::new(&lean, max_h);
+        let k = Ktilde::new(&lean, max_t, box_n - 2);
+        let (hopf, rest): (Vec<_>, Vec<_>) = (ext.classes.iter())
+            .filter(|c| c.h >= 1 && c.n() <= MAX_N)
+            .partition(|c| c.h == 1);
+        assert_eq!(hopf.len(), 5);
+        let (mut checked, mut nonzero) = (0, 0);
+        for c in rest {
+            for h in &hopf {
+                if c.n() + h.n() > MAX_N || c.h >= max_h - 1 {
+                    continue;
+                }
+                let j = (h.n() + 1).trailing_zeros();
+                let f = k.lift_cocycle(&c.rep, (c.h, c.t, c.w), &[h.n(); 2]);
+                let by_map = ext.classify(&k.product(&f, &h.rep, 1, h.t), c.w + h.w);
+                let mut rep = c.rep.clone();
+                rep.sort_unstable();
+                let read = ext.classify(&k.times_h(j, &rep), c.w + h.w);
+                assert!(
+                    read.is_some() && read == by_map,
+                    "h_{j} on ({}, {})",
+                    c.n(),
+                    c.h
+                );
+                checked += 1;
+                nonzero += usize::from(read.is_some_and(|v| !v.is_empty()));
+            }
+        }
+        assert!(nonzero > 20, "{nonzero} of {checked} products");
     }
 }
