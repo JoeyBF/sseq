@@ -181,6 +181,7 @@ static TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 static SUMS_LOG: std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration, X, usize)>> =
     std::sync::Mutex::new(Vec::new());
 static HREV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HREV").is_ok());
+static UNSOLVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static VISITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1340,6 +1341,79 @@ fn main() -> anyhow::Result<()> {
             );
         }
     }
+    // COCYCLE=1: chain maps of classes by the composite homotopy (section 2), checked and
+    // compared with the solved chain maps on products.
+    if std::env::var("COCYCLE").is_ok() {
+        let cl_max_t = |a: i32| max_t.min((box_n + a) / 2 + 2);
+        let k = Ktilde::new(&formula, max_t, box_n - 2);
+        let ext = TauExt::new(&formula, max_h);
+        let lifter = Lifter {
+            k: &k,
+            c: &c,
+            bb: &bb,
+            cl_max_t: &cl_max_t,
+            conv: Default::default(),
+            ech: Default::default(),
+        };
+        let max_class_n: i32 = std::env::var("CLASS_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let tests: Vec<usize> = (0..ext.classes.len())
+            .filter(|&b| ext.classes[b].n() <= max_class_n && ext.classes[b].h >= 1)
+            .collect();
+        let (mut t_ours, mut t_solved) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let (mut all_same, mut all_differ, mut all_unread, mut all_bad) = (0, 0, 0, 0);
+        for b in tests {
+            let cb = &ext.classes[b];
+            let partners: Vec<usize> = (0..ext.classes.len())
+                .filter(|&a| {
+                    let ca = &ext.classes[a];
+                    ca.n() + cb.n() <= k.max_stem.min(max_n) && ca.h + cb.h <= max_h
+                })
+                .collect();
+            if partners.is_empty() {
+                continue;
+            }
+            let depth = partners.iter().map(|&a| ext.classes[a].h).max().unwrap();
+            let reach = partners.iter().map(|&a| ext.classes[a].t).max().unwrap();
+            let reach_n = partners.iter().map(|&a| ext.classes[a].n()).max().unwrap();
+            let t = Instant::now();
+            let ours = lifter.lift(&cb.rep, (cb.h, cb.t, cb.w), depth, reach);
+            t_ours += t.elapsed();
+            let (checked, bad) = k.check_chain_map(&ours, cb.n() + reach_n);
+            let t = Instant::now();
+            let mut solved = k.chain_map(&cb.rep, (cb.h, cb.t, cb.w));
+            k.extend(&mut solved, (reach_n, depth));
+            t_solved += t.elapsed();
+            let (mut same, mut differ, mut unread) = (0, 0, 0);
+            for &a in &partners {
+                let ca = &ext.classes[a];
+                let p = ext.classify(&k.product(&ours, &ca.rep, ca.h, ca.t), ca.w + cb.w);
+                let q = ext.classify(&k.product(&solved, &ca.rep, ca.h, ca.t), ca.w + cb.w);
+                match (p, q) {
+                    (Some(p), Some(q)) if p == q => same += 1,
+                    (Some(_), Some(_)) => differ += 1,
+                    _ => unread += 1,
+                }
+            }
+            eprintln!(
+                "class {b} (n {}, h {}, w {}, order {:?}): D Phi = Phi D on {checked}, {bad} fail; products {same} agree, {differ} differ, {unread} unread; unsolved {}",
+                cb.n(),
+                cb.h,
+                cb.w,
+                cb.order,
+                UNSOLVED.swap(0, std::sync::atomic::Ordering::Relaxed)
+            );
+            all_same += same;
+            all_differ += differ;
+            all_unread += unread;
+            all_bad += bad;
+        }
+        eprintln!(
+            "cocycle lifts: {all_bad} chain map failures; products {all_same} agree, {all_differ} differ, {all_unread} unread; time {t_ours:.1?} against {t_solved:.1?} solved"
+        );
+    }
     // Compare: D squared and weights, then the E_2 page.
     if noref || std::env::var("NOCHECK").is_ok() {
         return Ok(());
@@ -1656,4 +1730,266 @@ fn transfer<B: Backbone + Sync>(
         g.insert((a, x), out);
     }
     g
+}
+
+/// An element of the tensored resolution: cells with coefficients, the powers of tau implicit.
+type Elt = Vec<motivic_products::Cell>;
+
+/// Reduces `v` mod 2, sorted.
+fn reduce2(mut v: Elt) -> Elt {
+    v.sort_unstable();
+    let mut out = Vec::with_capacity(v.len());
+    for run in v.chunk_by(|a, b| a == b) {
+        if run.len() % 2 == 1 {
+            out.push(run[0]);
+        }
+    }
+    out
+}
+
+/// Chain maps lifting arbitrary cocycles, by the composite homotopy
+/// S = sum_n (H delta)^n (H + i s_C p) of the perturbation lemma, H the homotopy of K applied
+/// through the basis P(R) Q^E and s_C the classical one, solved on cycles.
+struct Lifter<'a, 'k, B> {
+    k: &'k Ktilde<'a>,
+    c: &'k Ctx<'k, B>,
+    bb: &'k B,
+    cl_max_t: &'k (dyn Fn(i32) -> i32 + Sync),
+    /// By degree, for each basis element Q^E P(R) of the engine, the P(R') Q^E' summing to it.
+    conv: DashMap<i32, Arc<Vec<Vec<u32>>>, FxBuildHasher>,
+    /// The classical d by (filtration, degree) in echelon form.
+    ech: DashMap<(i32, i32), Arc<Echelon>, FxBuildHasher>,
+}
+
+impl<'a, 'k, B: Backbone + Sync> Lifter<'a, 'k, B> {
+    /// The engine index of Q^E P(R) in its degree.
+    fn index(&self, e: u32, r: &PPart) -> (i32, u32) {
+        let m = Monomial::new(e, r.clone());
+        let d = qdeg(e) + pdeg(pack(r.iter().map(|x| x as u32)));
+        (
+            d,
+            self.c.eng.index_of(d, &Dual(m)).expect("in the basis") as u32,
+        )
+    }
+
+    /// The table [`Self::conv`] of degree `d`.
+    fn conv(&self, d: i32) -> Arc<Vec<Vec<u32>>> {
+        if let Some(v) = self.conv.get(&d) {
+            return Arc::clone(&v);
+        }
+        let n = self.k.ac.dim(d);
+        // Column j: P(R_j) Q^{E_j} in the engine basis, with its label.
+        let mut pivots: Vec<(usize, Vec<u64>, Vec<u64>)> = Vec::new();
+        for j in 0..n {
+            let Dual(m) = self.c.eng.basis_element(d, j).clone();
+            let mut v = Vec::new();
+            if m.q_part == 0 || m.p_part.iter().all(|x| x == 0) {
+                flip(&mut v, j);
+            } else {
+                let (dp, ip) = self.index(0, &m.p_part);
+                let (dq, iq) = self.index(m.q_part, &PPart::default());
+                for &i in self.k.ac.mul(dp, ip, dq, iq) {
+                    flip(&mut v, i as usize);
+                }
+            }
+            let mut combo = Vec::new();
+            flip(&mut combo, j);
+            for (p, pv, pc) in &pivots {
+                if bit(&v, *p) {
+                    xor(&mut v, pv);
+                    xor(&mut combo, pc);
+                }
+            }
+            let p = (0..v.len() * 64)
+                .find(|&i| bit(&v, i))
+                .expect("P(R) Q^E is a basis");
+            pivots.push((p, v, combo));
+        }
+        // Back substitution: each unit vector as a combination of the columns.
+        let mut out = vec![Vec::new(); n];
+        for i in 0..n {
+            let mut v = Vec::new();
+            flip(&mut v, i);
+            let mut combo = Vec::new();
+            loop {
+                let Some(low) = (0..v.len() * 64).find(|&x| bit(&v, x)) else {
+                    break;
+                };
+                let (_, pv, pc) = pivots
+                    .iter()
+                    .find(|(p, _, _)| *p == low)
+                    .expect("full rank");
+                xor(&mut v, pv);
+                xor(&mut combo, pc);
+            }
+            out[i] = (0..n)
+                .filter(|&j| bit(&combo, j))
+                .map(|j| j as u32)
+                .collect();
+        }
+        let v = Arc::new(out);
+        self.conv.insert(d, Arc::clone(&v));
+        v
+    }
+
+    /// The degree of the coefficient of cell `g` in an element of degree `d`.
+    fn bd(&self, d: i32, g: u32) -> i32 {
+        d - self.k.lift.deg[g as usize]
+    }
+
+    /// H on an element of degree `d`.
+    fn h(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
+        let lift = self.k.lift;
+        let mut out = Vec::new();
+        for &(g, b) in x {
+            let (a, y, l) = lift.gens[g as usize];
+            let bd = self.bd(d, g);
+            for &j in &self.conv(bd)[b as usize] {
+                let Dual(m) = self.c.eng.basis_element(bd, j as usize).clone();
+                let Some((e2, l2)) = h((m.q_part, l)) else {
+                    continue;
+                };
+                let Some(&g2) = lift.id.get(&(a, y, l2)) else {
+                    continue;
+                };
+                let (dp, ip) = self.index(0, &m.p_part);
+                if e2 == 0 {
+                    out.push((g2, ip));
+                    continue;
+                }
+                let (dq, iq) = self.index(e2, &PPart::default());
+                debug_assert_eq!(dp + dq, self.bd(d, g2));
+                out.extend(self.k.ac.mul(dp, ip, dq, iq).iter().map(|&i| (g2, i)));
+            }
+        }
+        reduce2(out)
+    }
+
+    /// delta = D minus its Koszul part, on an element of degree `d`.
+    fn delta(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
+        let lift = self.k.lift;
+        let mut out = Vec::new();
+        for &(g, b) in x {
+            let bd = self.bd(d, g);
+            for &(g2, c, _) in lift.d[g as usize].iter().flatten() {
+                let cd = lift.deg[g as usize] - lift.deg[g2 as usize];
+                out.extend(self.k.ac.mul(bd, b, cd, c as u32).iter().map(|&i| (g2, i)));
+            }
+        }
+        reduce2(out)
+    }
+
+    /// i s_C p on a cycle of degree `d`: the classical part solved one filtration up.
+    fn isp(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
+        let lift = self.k.lift;
+        let mut rhs: Vec<(R, (i32, u32))> = Vec::new();
+        let mut a0 = None;
+        for &(g, b) in x {
+            let (a, y, l) = lift.gens[g as usize];
+            if l != L::default() {
+                continue;
+            }
+            let Dual(m) = self.c.eng.basis_element(self.bd(d, g), b as usize).clone();
+            if m.q_part != 0 {
+                continue;
+            }
+            a0 = Some(a);
+            rhs.push((pack(m.p_part.iter().map(|x| x as u32)), y));
+        }
+        let Some(a) = a0 else { return Vec::new() };
+        if d == 0 {
+            return Vec::new();
+        }
+        assert!(d % 2 == 0, "classical part in odd degree");
+        let u = d / 2;
+        if u > (self.cl_max_t)(a + 1) {
+            return Vec::new();
+        }
+        let e = match self.ech.get(&(a + 1, u)) {
+            Some(e) => Arc::clone(&e),
+            None => {
+                let e = Arc::new(Echelon::new(self.c, self.bb, a + 1, u));
+                self.ech.insert((a + 1, u), Arc::clone(&e));
+                e
+            }
+        };
+        let Some(v) = e.solve(&normalize(rhs)) else {
+            // Only where the cycle reaches past the box.
+            UNSOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (r, y) in v {
+            let Some(&g) = lift.id.get(&(a + 1, y, L::default())) else {
+                continue;
+            };
+            let p = PPart::from_slice(&unpack(r).iter().map(|&x| x as _).collect::<Vec<_>>());
+            out.push((g, self.index(0, &p).1));
+        }
+        reduce2(out)
+    }
+
+    /// S on a cycle of degree `d`.
+    fn s(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
+        let mut first = self.h(x, d);
+        first.extend(self.isp(x, d));
+        let mut cur = reduce2(first);
+        let mut out = cur.clone();
+        while !cur.is_empty() {
+            cur = self.h(&self.delta(&cur, d), d);
+            out.extend(cur.iter().copied());
+        }
+        reduce2(out)
+    }
+
+    /// The chain map of the cocycle with cells `rep` of level `s`, degree `t` and weight `w`, by
+    /// Phi_i(z) = S(Phi_{i-1}(D z)) on the cells of level s + i and degree up to `t + reach + i`.
+    fn lift(
+        &self,
+        rep: &[u32],
+        (s, t, w): (i32, i32, i32),
+        depth: i32,
+        reach: i32,
+    ) -> motivic_products::ChainMap {
+        let lift = self.k.lift;
+        let unit = self.k.unit;
+        let mut levels: Vec<FxHashMap<u32, Vec<motivic_products::Cell>>> = vec![
+            rep.iter()
+                .filter(|&&z| lift.deg[z as usize] == t)
+                .map(|&z| (z, vec![(unit, 0)]))
+                .collect(),
+        ];
+        for i in 1..=depth {
+            let prev = &levels[i as usize - 1];
+            // D keeps the degree, so every level is needed through the same degree.
+            let cells: Vec<u32> = self.k.cells(s + i, t, t + reach).collect();
+            let next: Vec<(u32, Elt)> = cells
+                .into_maybe_par_iter()
+                .filter_map(|z| {
+                    let mut x = Vec::new();
+                    let d_of = lift.d[z as usize]
+                        .iter()
+                        .flatten()
+                        .chain(&lift.d0[z as usize]);
+                    for &(z2, c, _) in d_of {
+                        let Some(gz) = prev.get(&z2) else { continue };
+                        let cd = lift.deg[z as usize] - lift.deg[z2 as usize];
+                        let od = lift.deg[z2 as usize] - t;
+                        for &(g, b) in gz {
+                            let bd = od - lift.deg[g as usize];
+                            x.extend(self.k.ac.mul(cd, c as u32, bd, b).iter().map(|&i| (g, i)));
+                        }
+                    }
+                    let x = reduce2(x);
+                    if x.is_empty() {
+                        return None;
+                    }
+                    let y = self.s(&x, lift.deg[z as usize] - t);
+                    (!y.is_empty()).then_some((z, y))
+                })
+                .collect();
+            levels.push(next.into_iter().collect());
+        }
+        motivic_products::ChainMap::from_levels((s, t, w), levels)
+    }
 }
