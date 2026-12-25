@@ -258,7 +258,7 @@ impl<'a, B: Backbone + Sync> Ctx<'a, B> {
                 let second = self.mu(&bs[k..]);
                 compose(self, &second, &first, &mut omega);
             }
-            for i in 0..n - 1 {
+            for i in (0..n - 1).filter(|_| std::env::var("NOD2").is_err()) {
                 for &p in self.bmul(bs[i], bs[i + 1]).iter() {
                     let mut t: Vec<R> = bs[..i].to_vec();
                     t.push(p);
@@ -337,6 +337,67 @@ fn compose<B: Backbone + Sync>(
             }
         }
     }
+}
+
+/// A classical generator (a, (t, index)).
+type X = (i32, (i32, u32));
+/// M_N(x) for N = 1, 2, ...: by end of path y, the sum over paths of mu_N.
+type Sums = Arc<Vec<Vec<((i32, u32), Op)>>>;
+
+/// The sums over paths from `x`, one for each length, built from those of the generators below:
+/// the terms with a product of two b's cancel over paths, since d^2 = 0 classically.
+fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -> Sums {
+    if let Some(v) = memo.get(&x) {
+        return Arc::clone(&v);
+    }
+    let (a, z) = x;
+    let mut out: Vec<Vec<((i32, u32), Op)>> = Vec::new();
+    if a > 0 {
+        let mut first: Vec<((i32, u32), (Km, R))> = bb
+            .terms(a, z.0, z.1)
+            .into_iter()
+            .map(|(r, y)| (y, ((0, L::default()), r)))
+            .collect();
+        first = normalize(first);
+        let group = |v: Vec<((i32, u32), (Km, R))>| -> Vec<((i32, u32), Op)> {
+            v.chunk_by(|p, q| p.0 == q.0)
+                .map(|run| (run[0].0, run.iter().map(|t| t.1).collect::<Vec<_>>().into()))
+                .collect()
+        };
+        out.push(group(first));
+        let below: FxHashMap<(i32, u32), Sums> = out[0]
+            .iter()
+            .map(|(y, _)| (*y, sums(c, bb, memo, (a - 1, *y))))
+            .collect();
+        for n in 2..=a as usize {
+            let mut omega: Vec<((i32, u32), (Km, R))> = Vec::new();
+            let mut scratch = Vec::new();
+            for k in 1..n {
+                for (y, op1) in &out[k - 1] {
+                    let sy = match below.get(y).filter(|_| k == 1) {
+                        Some(s) => Arc::clone(s),
+                        None => sums(c, bb, memo, (a - k as i32, *y)),
+                    };
+                    let Some(level) = sy.get(n - k - 1) else {
+                        continue;
+                    };
+                    for (y2, op2) in level {
+                        scratch.clear();
+                        compose(c, op2, op1, &mut scratch);
+                        omega.extend(scratch.iter().map(|&t| (*y2, t)));
+                    }
+                }
+            }
+            let hs: Vec<((i32, u32), (Km, R))> = normalize(omega)
+                .into_iter()
+                .filter_map(|(y, (k, b))| Some((y, (h(k)?, b))))
+                .collect();
+            out.push(group(normalize(hs)));
+        }
+    }
+    let v: Sums = Arc::new(out);
+    memo.insert(x, Arc::clone(&v));
+    v
 }
 
 fn main() -> anyhow::Result<()> {
@@ -463,12 +524,151 @@ fn main() -> anyhow::Result<()> {
         }
         normalize(out)
     };
+    {
+        // Classical d^2 = 0, as products in B summed over the middle generator.
+        let (mut checked, mut bad, mut bad_rev) = (0, 0, 0);
+        let mut xs: Vec<X> = lean.gens.iter().map(|g| (g.0, g.1)).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        for &(a, z) in xs.iter().filter(|x| x.0 >= 2) {
+            let (mut sum, mut rev): (Vec<((i32, u32), R)>, Vec<((i32, u32), R)>) = (vec![], vec![]);
+            for (b1, y) in bb.terms(a, z.0, z.1) {
+                for (b2, y2) in bb.terms(a - 1, y.0, y.1) {
+                    sum.extend(c.bmul(b1, b2).iter().map(|&p| (y2, p)));
+                    rev.extend(c.bmul(b2, b1).iter().map(|&p| (y2, p)));
+                }
+            }
+            checked += 1;
+            bad += usize::from(!normalize(sum).is_empty());
+            bad_rev += usize::from(!normalize(rev).is_empty());
+        }
+        eprintln!(
+            "classical d^2 by B products: {checked} generators, {bad} nonzero; other order {bad_rev}"
+        );
+    }
+    let memo: Map<X, Sums> = Map::default();
+    let expand_sums = |(a, x): X| -> Vec<Ex> {
+        let mut out: Vec<Ex> = Vec::new();
+        for (n, level) in sums(&c, &bb, &memo, (a, x)).iter().enumerate() {
+            let ay = a - 1 - n as i32;
+            for (y, op) in level {
+                for &((f, l), beta) in op.iter() {
+                    for &(b1, b2) in c.splits(beta).iter() {
+                        if let Some((_, oi)) = index_of(f, b1) {
+                            out.push((oi, b2, l, *y, ay));
+                        }
+                    }
+                }
+            }
+        }
+        normalize(out)
+    };
     let build = || -> Vec<Vec<Vec<(u32, u16, u8)>>> {
         let mut xs: Vec<(i32, (i32, u32))> = lean.gens.iter().map(|g| (g.0, g.1)).collect();
         xs.sort_unstable();
         xs.dedup();
-        let expanded: FxHashMap<(i32, (i32, u32)), Vec<Ex>> =
-            xs.into_maybe_par_iter().map(|x| (x, expand(x))).collect();
+        let expanded: FxHashMap<(i32, (i32, u32)), Vec<Ex>> = if std::env::var("BYTUPLE").is_ok() {
+            xs.into_maybe_par_iter().map(|x| (x, expand(x))).collect()
+        } else {
+            // Lowest filtration first, so that the sums below are there.
+            let mut by_a: BTreeMap<i32, Vec<X>> = BTreeMap::new();
+            for &x in &xs {
+                by_a.entry(x.0).or_default().push(x);
+            }
+            for v in by_a.values() {
+                v.as_slice().into_maybe_par_iter().for_each(|&x| {
+                    sums(&c, &bb, &memo, x);
+                });
+            }
+            let out: FxHashMap<X, Vec<Ex>> = xs
+                .into_maybe_par_iter()
+                .map(|x| (x, expand_sums(x)))
+                .collect();
+            if std::env::var("COMPARE").is_ok() {
+                // By path length and end, the tuples summed over paths against the sums.
+                let mut first_bad: Option<(X, usize, usize, usize)> = None;
+                let mut keys: Vec<X> = out.keys().copied().collect();
+                keys.sort_unstable();
+                for &(a, z) in &keys {
+                    let mut by_paths: Vec<(usize, (i32, u32), (Km, R))> = Vec::new();
+                    let mut stack: Vec<((i32, u32), i32, Vec<R>)> = vec![(z, a, vec![])];
+                    while let Some((y, ay, bs)) = stack.pop() {
+                        if !bs.is_empty() {
+                            by_paths.extend(c.mu(&bs).iter().map(|&t| (bs.len(), y, t)));
+                        }
+                        if ay > 0 {
+                            for (r, y2) in bb.terms(ay, y.0, y.1) {
+                                let mut b2 = bs.clone();
+                                b2.push(r);
+                                stack.push((y2, ay - 1, b2));
+                            }
+                        }
+                    }
+                    let by_paths = normalize(by_paths);
+                    let s = sums(&c, &bb, &memo, (a, z));
+                    let mut by_sums: Vec<(usize, (i32, u32), (Km, R))> = Vec::new();
+                    for (n, level) in s.iter().enumerate() {
+                        for (y, op) in level {
+                            by_sums.extend(op.iter().map(|&t| (n + 1, *y, t)));
+                        }
+                    }
+                    let by_sums = normalize(by_sums);
+                    if by_paths != by_sums && (a, z) == (3, (12, 0)) {
+                        let only_p: Vec<_> =
+                            by_paths.iter().filter(|t| !by_sums.contains(t)).collect();
+                        let only_s: Vec<_> =
+                            by_sums.iter().filter(|t| !by_paths.contains(t)).collect();
+                        let show = |v: &[&(usize, (i32, u32), (Km, R))]| -> Vec<String> {
+                            v.iter()
+                                .map(|(n, y, ((f, l), r))| {
+                                    format!("N{n} y{y:?} Q{f:b} L{:?} R{:?}", &l[..4], unpack(*r))
+                                })
+                                .collect()
+                        };
+                        eprintln!(
+                            "only by paths: {:?}\nonly by sums: {:?}",
+                            show(&only_p),
+                            show(&only_s)
+                        );
+                        eprintln!(
+                            "dx = {:?}",
+                            bb.terms(a, z.0, z.1)
+                                .iter()
+                                .map(|(r, y)| (unpack(*r), *y))
+                                .collect::<Vec<_>>()
+                        );
+                        for (r, y) in bb.terms(a, z.0, z.1) {
+                            eprintln!(
+                                "  d{y:?} = {:?}",
+                                bb.terms(a - 1, y.0, y.1)
+                                    .iter()
+                                    .map(|(r, y)| (unpack(*r), *y))
+                                    .collect::<Vec<_>>()
+                            );
+                            let _ = r;
+                        }
+                    }
+                    if by_paths != by_sums {
+                        let n_bad = (1..=a as usize)
+                            .find(|&n| {
+                                by_paths.iter().filter(|t| t.0 == n).collect::<Vec<_>>()
+                                    != by_sums.iter().filter(|t| t.0 == n).collect::<Vec<_>>()
+                            })
+                            .unwrap();
+                        if first_bad.is_none_or(|f| (a, n_bad) < (f.0.0, f.1)) {
+                            first_bad = Some(((a, z), n_bad, by_paths.len(), by_sums.len()));
+                        }
+                    }
+                }
+                eprintln!("first generator whose sums differ, and the path length: {first_bad:?}");
+                let differ = out.iter().filter(|(x, v)| **v != expand(**x)).count();
+                eprintln!(
+                    "sums against tuples: {differ} of {} generators differ",
+                    out.len()
+                );
+            }
+            out
+        };
         (0..lean.gens.len())
             .into_maybe_par_iter()
             .map(|gi| {
