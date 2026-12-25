@@ -13,6 +13,7 @@ use dashmap::DashMap;
 use ext::{
     ctau::{PackedXi, XI_BITS, pack, unpack},
     koszul_lift::{Build, D1Source, KoszulLift, LeanLift, gen_weight},
+    motivic_products,
     motivic_products::Ktilde,
     motivic_sphere::{SavedBackbone, TauExt},
     tau_lift::{Backbone, Gen},
@@ -179,6 +180,7 @@ static GROUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 static TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUMS_LOG: std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration, X, usize)>> =
     std::sync::Mutex::new(Vec::new());
+static HREV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HREV").is_ok());
 static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static VISITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -453,6 +455,22 @@ fn kmul((f1, l1): &Km, (f2, l2): &Km) -> Option<Km> {
 
 /// The lexicographic contracting homotopy of K.
 fn h((s, l): Km) -> Option<Km> {
+    if *HREV {
+        // By the largest index instead (HREV=1).
+        let js = if s == 0 {
+            None
+        } else {
+            Some(31 - s.leading_zeros() as usize)
+        };
+        let jl = (0..l.len()).rev().find(|&i| l[i] > 0);
+        let j = js.max(jl)?;
+        if js != Some(j) || j >= l.len() {
+            return None;
+        }
+        let mut l2 = l;
+        l2[j] += 1;
+        return Some((s & !(1 << j), l2));
+    }
     let js = if s == 0 {
         32
     } else {
@@ -811,6 +829,19 @@ fn main() -> anyhow::Result<()> {
                     "  sums: {} generators, summed time {total:.2?}, of it reducing {serial:.2?}",
                     log.len()
                 );
+                let mut seen = rustc_hash::FxHashSet::default();
+                let terms: usize = log.iter().filter(|e| seen.insert(e.2)).map(|e| e.3).sum();
+                eprintln!("  sums: {terms} terms over distinct generators");
+                let mut by_n: Vec<usize> = Vec::new();
+                for e in memo.iter() {
+                    for (n, level) in e.value().iter().enumerate() {
+                        if by_n.len() <= n {
+                            by_n.resize(n + 1, 0);
+                        }
+                        by_n[n] += level.iter().map(|(_, o)| o.len()).sum::<usize>();
+                    }
+                }
+                eprintln!("  sums by N (from 1): {by_n:?}");
                 for e in log.iter().take(6) {
                     eprintln!(
                         "    {:.2?} (reducing {:.2?}) {:?} {} terms",
@@ -1134,6 +1165,135 @@ fn main() -> anyhow::Result<()> {
         }
         eprintln!("mu_N by N: (tuples, nonzero, terms with no Q): {by_n:?}");
     }
+    // CHAIN=1: transfer classical chain maps by the path-summed recursion and check D F = F D.
+    if std::env::var("CHAIN").is_ok() {
+        let classes: Vec<(i32, i32, u32)> = std::env::var("CLASSES")
+            .unwrap_or_else(|_| "1,1,0;1,2,0;1,4,0;2,4,0;3,11,0".into())
+            .split(';')
+            .map(|c| {
+                let v: Vec<i32> = c.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                (v[0], v[1], v[2] as u32)
+            })
+            .collect();
+        let cl_max_t = |a: i32| max_t.min((box_n + a) / 2 + 2);
+        let k = Ktilde::new(&formula, max_t, box_n - 2);
+        for (sf, tf, xi) in classes {
+            let t = Instant::now();
+            let f = classical_chain_map(&c, &bb, (sf, tf, xi), max_h + 1, cl_max_t);
+            let t_cl = t.elapsed();
+            // d f = f d classically, on the generators where f is defined.
+            let (mut cl_checked, mut cl_bad, mut cl_missing) = (0, 0, 0);
+            for (&(a, x), fx) in &f {
+                if a == sf {
+                    continue;
+                }
+                let mut lhs: Vec<(R, (i32, u32))> = Vec::new();
+                for &(r, y) in fx {
+                    for (s2, z) in bb.terms(a - sf, y.0, y.1) {
+                        lhs.extend(c.bmul(r, s2).iter().map(|&p| (p, z)));
+                    }
+                }
+                let mut rhs: Vec<(R, (i32, u32))> = Vec::new();
+                for (r, z) in bb.terms(a, x.0, x.1) {
+                    match f.get(&(a - 1, z)) {
+                        Some(fz) => {
+                            for &(s2, y) in fz {
+                                rhs.extend(c.bmul(r, s2).iter().map(|&p| (p, y)));
+                            }
+                        }
+                        None => cl_missing += usize::from(z.0 >= tf && a - 1 >= sf),
+                    }
+                }
+                cl_checked += 1;
+                cl_bad += usize::from(normalize(lhs) != normalize(rhs));
+            }
+            eprintln!(
+                "  classical d f = f d on {cl_checked}, {cl_bad} fail; targets without f {cl_missing}"
+            );
+            let t = Instant::now();
+            let g = transfer(&c, &bb, &memo, &f, sf, max_h + 1, cl_max_t);
+            let n_terms: usize = g.values().flatten().flatten().map(|(_, o)| o.len()).sum();
+            let max_n_level = g.values().map(|v| v.len()).max().unwrap_or(0);
+            let t_g = t.elapsed();
+            // F on every cell above the class.
+            let Some(&x0) = lean.id.get(&(sf, (tf, xi), L::default())) else {
+                eprintln!("chain map ({sf}, {tf}, {xi}): the class is outside the box");
+                continue;
+            };
+            let (deg_f, w_f) = (lean.deg[x0 as usize], gen_weight(&lean.gens[x0 as usize]));
+            let mut levels: Vec<FxHashMap<u32, Vec<motivic_products::Cell>>> = Vec::new();
+            let (mut neg, mut wrong_degree) = (0usize, 0usize);
+            for (gi, cell) in lean.gens.iter().enumerate() {
+                let (a, x, kk) = *cell;
+                if a < sf {
+                    continue;
+                }
+                let Some(gx) = g.get(&(a, x)) else { continue };
+                let mut terms: Vec<(u32, u16)> = Vec::new();
+                for (n, level) in gx.iter().enumerate() {
+                    let ay = a - sf - n as i32;
+                    for (y, op) in level {
+                        for &((fq, l), beta) in op.iter() {
+                            for &(b1, b2) in c.splits(beta).iter() {
+                                let Some((od, oi)) = index_of(fq, b1) else {
+                                    continue;
+                                };
+                                let Some((_, kl)) = kmul(&(0, kk), &(0, l)) else {
+                                    continue;
+                                };
+                                let ks: Vec<L> = if b2 == 0 {
+                                    vec![kl]
+                                } else {
+                                    source.act(b2, kl).to_vec()
+                                };
+                                for k2 in ks {
+                                    if let Some(&j) = lean.id.get(&(ay, *y, k2)) {
+                                        if lean.deg[gi] - deg_f - lean.deg[j as usize] != od {
+                                            wrong_degree += 1;
+                                        }
+                                        let e = gen_weight(cell)
+                                            - w_f
+                                            - op_weight(od, oi)
+                                            - gen_weight(&lean.gens[j as usize]);
+                                        if e < 0 {
+                                            neg += 1;
+                                        }
+                                        terms.push((j, oi));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let terms = normalize(terms);
+                if terms.is_empty() {
+                    continue;
+                }
+                let i = (k.level[gi] - sf) as usize;
+                if levels.len() <= i {
+                    levels.resize_with(i + 1, Default::default);
+                }
+                levels[i].insert(
+                    gi as u32,
+                    terms.iter().map(|&(j, oi)| (j, oi as u32)).collect(),
+                );
+            }
+            let cm = motivic_products::ChainMap::from_levels((sf, deg_f, w_f), levels);
+            let by_cut: Vec<(i32, usize, usize)> = (0..=12)
+                .step_by(2)
+                .map(|cut| {
+                    let (c, b) = k.check_chain_map(&cm, max_n - cut);
+                    (max_n - cut, c, b)
+                })
+                .collect();
+            eprintln!("  (stem bound, checked, fail): {by_cut:?}");
+            let (checked, bad) = k.check_chain_map(&cm, max_n);
+            eprintln!(
+                "chain map of ({sf}, {tf}, {xi}): classical {} generators in {t_cl:.1?}; G {n_terms} terms, levels up to {max_n_level}, in {t_g:.1?}; negative tau {neg}, wrong degree {wrong_degree}; D F = F D on {checked} cells, {bad} fail",
+                f.len()
+            );
+        }
+    }
     // Compare: D squared and weights, then the E_2 page.
     if noref || std::env::var("NOCHECK").is_ok() {
         return Ok(());
@@ -1187,4 +1347,267 @@ fn main() -> anyhow::Result<()> {
     );
     let _ = FxHashMap::<u8, u8>::default();
     Ok(())
+}
+
+/// The classical Milnor basis of classical degree `d`, packed.
+fn milnor_basis(d: i32) -> Vec<R> {
+    fn rec(i: usize, rem: i32, cur: &mut Vec<u32>, out: &mut Vec<R>) {
+        let w = (1 << (i + 1)) - 1;
+        if w > rem {
+            if rem == 0 {
+                out.push(pack(cur.iter().copied()));
+            }
+            return;
+        }
+        for r in 0..=rem / w {
+            cur[i] = r as u32;
+            rec(i + 1, rem - r * w, cur, out);
+        }
+        cur[i] = 0;
+    }
+    let mut out = Vec::new();
+    rec(0, d, &mut vec![0; 12], &mut out);
+    out
+}
+
+/// A classical element: terms Sq(R) y.
+type ClTerms = Vec<(R, (i32, u32))>;
+
+/// The image of d on the classical free module in filtration `b` and degree `u`, in echelon
+/// form: the columns Sq(R) y, the row of each term, and per pivot its row, reduced vector and
+/// combination of columns.
+struct Echelon {
+    cols: Vec<(R, (i32, u32))>,
+    rows: FxHashMap<(R, (i32, u32)), usize>,
+    pivots: Vec<(usize, Vec<u64>, Vec<u64>)>,
+}
+
+/// Sets bit `i` of `v`, growing it.
+fn flip(v: &mut Vec<u64>, i: usize) {
+    if v.len() <= i / 64 {
+        v.resize(i / 64 + 1, 0);
+    }
+    v[i / 64] ^= 1 << (i % 64);
+}
+
+/// Bit `i` of `v`.
+fn bit(v: &[u64], i: usize) -> bool {
+    v.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+}
+
+/// `a ^= b`.
+fn xor(a: &mut Vec<u64>, b: &[u64]) {
+    if a.len() < b.len() {
+        a.resize(b.len(), 0);
+    }
+    for (x, y) in a.iter_mut().zip(b) {
+        *x ^= y;
+    }
+}
+
+impl Echelon {
+    /// The image of d from filtration `b` in degree `u`.
+    fn new<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, b: i32, u: i32) -> Self {
+        let mut e = Echelon {
+            cols: Vec::new(),
+            rows: FxHashMap::default(),
+            pivots: Vec::new(),
+        };
+        for ty in 0..=u {
+            for i in 0..bb.num_gens(b, ty) as u32 {
+                let d = bb.terms(b, ty, i);
+                for r in milnor_basis(u - ty) {
+                    let mut image: Vec<(R, (i32, u32))> = Vec::new();
+                    for &(s, z) in &d {
+                        image.extend(c.bmul(r, s).iter().map(|&p| (p, z)));
+                    }
+                    let col = e.cols.len();
+                    e.cols.push((r, (ty, i)));
+                    let mut v = Vec::new();
+                    for term in normalize(image) {
+                        let n = e.rows.len();
+                        flip(&mut v, *e.rows.entry(term).or_insert(n));
+                    }
+                    let mut combo = Vec::new();
+                    flip(&mut combo, col);
+                    e.add(v, combo);
+                }
+            }
+        }
+        e
+    }
+
+    /// Reduces `v` with its combination, keeping it as a pivot if nonzero.
+    fn add(&mut self, mut v: Vec<u64>, mut combo: Vec<u64>) {
+        for (p, pv, pc) in &self.pivots {
+            if bit(&v, *p) {
+                xor(&mut v, pv);
+                xor(&mut combo, pc);
+            }
+        }
+        if let Some(p) = (0..v.len() * 64).find(|&i| bit(&v, i)) {
+            self.pivots.push((p, v, combo));
+        }
+    }
+
+    /// Some element whose d is `rhs`, if any.
+    fn solve(&self, rhs: &[(R, (i32, u32))]) -> Option<ClTerms> {
+        let mut v = Vec::new();
+        for term in rhs {
+            flip(&mut v, *self.rows.get(term)?);
+        }
+        let mut combo = Vec::new();
+        for (p, pv, pc) in &self.pivots {
+            if bit(&v, *p) {
+                xor(&mut v, pv);
+                xor(&mut combo, pc);
+            }
+        }
+        if v.iter().any(|&w| w != 0) {
+            return None;
+        }
+        Some(
+            (0..self.cols.len())
+                .filter(|&i| bit(&combo, i))
+                .map(|i| self.cols[i])
+                .collect(),
+        )
+    }
+}
+
+/// The classical chain map lifting the dual of generator `xi` in filtration `sf` and degree `tf`,
+/// on every generator of filtration below `max_a` where the backbone is complete (`cl_max_t`).
+fn classical_chain_map<B: Backbone + Sync>(
+    c: &Ctx<'_, B>,
+    bb: &B,
+    (sf, tf, xi): (i32, i32, u32),
+    max_a: i32,
+    cl_max_t: impl Fn(i32) -> i32,
+) -> FxHashMap<X, ClTerms> {
+    let mut f: FxHashMap<X, ClTerms> = FxHashMap::default();
+    let mut ech: FxHashMap<(i32, i32), Echelon> = FxHashMap::default();
+    for a in sf..max_a {
+        let b = a - sf;
+        for t in tf..=cl_max_t(a) {
+            let u = t - tf;
+            if u > cl_max_t(b) {
+                continue;
+            }
+            for i in 0..bb.num_gens(a, t) as u32 {
+                if a == sf {
+                    if (t, i) == (tf, xi) {
+                        f.insert((a, (t, i)), vec![(0, (0, 0))]);
+                    }
+                    continue;
+                }
+                let mut rhs: Vec<(R, (i32, u32))> = Vec::new();
+                let mut known = true;
+                for (r, z) in bb.terms(a, t, i) {
+                    assert_eq!(t - z.0, pdeg(r) / 2, "classical degrees");
+                    match f.get(&(a - 1, z)) {
+                        Some(fz) => {
+                            for &(s, y) in fz {
+                                rhs.extend(c.bmul(r, s).iter().map(|&p| (p, y)));
+                            }
+                        }
+                        None if z.0 - tf > cl_max_t(b - 1) => known = false,
+                        None => {}
+                    }
+                }
+                if !known {
+                    continue;
+                }
+                let rhs = normalize(rhs);
+                if rhs.is_empty() {
+                    continue;
+                }
+                let e = ech
+                    .entry((b, u))
+                    .or_insert_with(|| Echelon::new(c, bb, b, u));
+                let v = e
+                    .solve(&rhs)
+                    .unwrap_or_else(|| panic!("f not liftable at {:?}", (a, t, i)));
+                f.insert((a, (t, i)), v);
+            }
+        }
+    }
+    f
+}
+
+/// G_n(x) by target, from the path-summed recursion of the transfer of `f` (of filtration `sf`).
+type Transfer = FxHashMap<(i32, (i32, u32)), Vec<Vec<((i32, u32), Op)>>>;
+
+/// The transfer of the classical chain map `f`: G_0 the edges of f, G_n = h(Psi_n) with
+/// Psi_n = sum_k G_{n-k}(y) M_k(x)[y] + sum_l M_l(y') G_{n-l}(x)[y'].
+fn transfer<B: Backbone + Sync>(
+    c: &Ctx<'_, B>,
+    bb: &B,
+    memo: &Map<X, Sums>,
+    f: &FxHashMap<X, ClTerms>,
+    sf: i32,
+    max_a: i32,
+    cl_max_t: impl Fn(i32) -> i32,
+) -> Transfer {
+    let group = |v: Vec<((i32, u32), (Km, R))>| -> Vec<((i32, u32), Op)> {
+        v.chunk_by(|p, q| p.0 == q.0)
+            .map(|run| (run[0].0, run.iter().map(|t| t.1).collect::<Vec<_>>().into()))
+            .collect()
+    };
+    let mut g: Transfer = FxHashMap::default();
+    // Every generator in filtration at least sf: G_n(x) can be nonzero where f(x) is zero.
+    let mut xs: Vec<X> = Vec::new();
+    for a in sf..max_a {
+        for t in 0..=cl_max_t(a) {
+            xs.extend((0..bb.num_gens(a, t) as u32).map(|i| (a, (t, i))));
+        }
+    }
+    for &(a, x) in &xs {
+        let fx = f.get(&(a, x)).map_or(&[][..], Vec::as_slice);
+        let g0: Vec<((i32, u32), (Km, R))> = normalize(
+            fx.iter()
+                .map(|&(r, y)| (y, ((0, L::default()), r)))
+                .collect(),
+        );
+        let mut out: Vec<Vec<((i32, u32), Op)>> = vec![group(g0)];
+        let mx = sums(c, bb, memo, (a, x));
+        for n in 1..=(a - sf) as usize {
+            let mut psi: Vec<((i32, u32), (Km, R))> = Vec::new();
+            let mut scratch = Vec::new();
+            for k in 1..=n {
+                let Some(mk) = mx.get(k - 1) else { continue };
+                for (y, op1) in mk {
+                    let Some(level) = g.get(&(a - k as i32, *y)).and_then(|v| v.get(n - k)) else {
+                        continue;
+                    };
+                    for (y2, op2) in level {
+                        scratch.clear();
+                        compose(c, op2, op1, &mut scratch);
+                        psi.extend(scratch.iter().map(|&t| (*y2, t)));
+                    }
+                }
+            }
+            for l in (1..=n).filter(|_| std::env::var("BREAK").is_err()) {
+                let b = a - sf - (n - l) as i32;
+                for (y1, op1) in out[n - l].clone() {
+                    let my = sums(c, bb, memo, (b, y1));
+                    let Some(level) = my.get(l - 1) else { continue };
+                    for (y2, op2) in level {
+                        scratch.clear();
+                        compose(c, op2, &op1, &mut scratch);
+                        psi.extend(scratch.iter().map(|&t| (*y2, t)));
+                    }
+                }
+            }
+            let hs: Vec<((i32, u32), (Km, R))> = normalize(psi)
+                .into_iter()
+                .filter_map(|(y, (k, b))| Some((y, (h(k)?, b))))
+                .collect();
+            out.push(group(normalize(hs)));
+        }
+        while out.last().is_some_and(Vec::is_empty) && out.len() > 1 {
+            out.pop();
+        }
+        g.insert((a, x), out);
+    }
+    g
 }

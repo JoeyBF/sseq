@@ -930,6 +930,18 @@ pub struct ChainMap {
     reach: Vec<i32>,
 }
 
+impl ChainMap {
+    /// The chain map of degree `degree` with $G_i$ given by `levels`, known on every generator.
+    pub fn from_levels(degree: (i32, i32, i32), levels: Vec<FxHashMap<u32, Vec<Cell>>>) -> Self {
+        let reach = vec![i32::MAX; levels.len()];
+        ChainMap {
+            degree,
+            levels,
+            reach,
+        }
+    }
+}
+
 /// $\mathrm{Ext}_{A_\mathbb{C}}$ in stems and filtrations up to some bounds as an algebra over
 /// $\mathbb{F}_2$, graded by stem, filtration and weight, with $\tau$ one of its elements.
 ///
