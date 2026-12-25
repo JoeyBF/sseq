@@ -12,7 +12,7 @@ use algebra::{
 use dashmap::DashMap;
 use ext::{
     ctau::{PackedXi, XI_BITS, pack, unpack},
-    koszul_lift::{Build, D1Source, KoszulLift, LeanLift, gen_degree, gen_weight},
+    koszul_lift::{Build, D1Source, KoszulLift, LeanLift, gen_weight},
     motivic_products::Ktilde,
     motivic_sphere::{SavedBackbone, TauExt},
     tau_lift::{Backbone, Gen},
@@ -25,6 +25,80 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 type R = PackedXi;
 
 static PATHS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The cells $(a, x, K)$ by number: each $K$ is numbered by its length and its rank among the
+/// $K$ of that length, and the cells of one $(a, x)$ and length are a block of a dense table.
+struct CellIndex {
+    /// The number `length << RANK_BITS | rank` of each $K$ of some cell.
+    ids: FxHashMap<L, u32>,
+    /// By $(a, x)$ and then length, the start of its block in `dense`, or [`ABSENT`].
+    blocks: FxHashMap<X, Arc<[u32]>>,
+    /// The generator at each block position, or [`ABSENT`].
+    dense: Vec<u32>,
+}
+
+/// The bits of a rank in a number of [`CellIndex::ids`].
+const RANK_BITS: u32 = 20;
+/// No block, or no cell.
+const ABSENT: u32 = u32::MAX;
+
+impl CellIndex {
+    /// The index of `gens`.
+    fn new(gens: &[(i32, (i32, u32), L)]) -> Self {
+        let len = |k: &L| k.iter().map(|&e| e as usize).sum::<usize>();
+        let mut by_len: BTreeMap<usize, Vec<L>> = BTreeMap::new();
+        for g in gens {
+            by_len.entry(len(&g.2)).or_default().push(g.2);
+        }
+        let max_len = *by_len.keys().max().unwrap_or(&0);
+        let mut size = vec![0usize; max_len + 1];
+        let mut ids = FxHashMap::default();
+        for (&n, ks) in &mut by_len {
+            ks.sort_unstable();
+            ks.dedup();
+            assert!(ks.len() < 1 << RANK_BITS);
+            size[n] = ks.len();
+            for (r, k) in ks.iter().enumerate() {
+                ids.insert(*k, ((n as u32) << RANK_BITS) | r as u32);
+            }
+        }
+        let mut blocks: FxHashMap<X, Vec<u32>> = FxHashMap::default();
+        let mut dense = Vec::new();
+        for (i, g) in gens.iter().enumerate() {
+            let id = ids[&g.2];
+            let n = (id >> RANK_BITS) as usize;
+            let offs = blocks
+                .entry((g.0, g.1))
+                .or_insert_with(|| vec![ABSENT; max_len + 1]);
+            if offs[n] == ABSENT {
+                offs[n] = dense.len() as u32;
+                dense.resize(dense.len() + size[n], ABSENT);
+            }
+            dense[offs[n] as usize + (id & ((1 << RANK_BITS) - 1)) as usize] = i as u32;
+        }
+        let blocks = blocks.into_iter().map(|(x, v)| (x, v.into())).collect();
+        CellIndex { ids, blocks, dense }
+    }
+
+    /// The generator whose $K$ is numbered `id`, in the generator with block starts `offs`.
+    #[inline]
+    fn find(&self, offs: &[u32], id: u32) -> Option<u32> {
+        let o = *offs.get((id >> RANK_BITS) as usize)?;
+        if o == ABSENT {
+            return None;
+        }
+        let j = self.dense[o as usize + (id & ((1 << RANK_BITS) - 1)) as usize];
+        (j != ABSENT).then_some(j)
+    }
+}
+
+thread_local! {
+    /// The action of chi(P(R)) on gamma_K, per thread so that hits touch nothing shared.
+    static THREAD_ACTS: std::cell::RefCell<FxHashMap<(R, L), Arc<[u32]>>> = Default::default();
+}
+static VISITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LOOKUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RAW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static APPLIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 type L = <Gen as Tup>::K;
 /// The monomial Q^F gamma_L of K.
@@ -563,6 +637,15 @@ fn main() -> anyhow::Result<()> {
         }
         normalize(out)
     };
+    let weights: Vec<i32> = lean.gens.iter().map(gen_weight).collect();
+    let index = CellIndex::new(&lean.gens);
+    let op_weights: Vec<Vec<i32>> = (0..=max_t)
+        .map(|d| {
+            (0..c.eng.dimension(d))
+                .map(|i| op_weight(d, i as u16))
+                .collect()
+        })
+        .collect();
     let build = || -> Vec<Vec<Vec<(u32, u16, u8)>>> {
         let mut xs: Vec<(i32, (i32, u32))> = lean.gens.iter().map(|g| (g.0, g.1)).collect();
         xs.sort_unstable();
@@ -575,15 +658,19 @@ fn main() -> anyhow::Result<()> {
             for &x in &xs {
                 by_a.entry(x.0).or_default().push(x);
             }
+            let t = Instant::now();
             for v in by_a.values() {
                 v.as_slice().into_maybe_par_iter().for_each(|&x| {
                     sums(&c, &bb, &memo, x);
                 });
             }
+            eprintln!("  sums {:.2?}", t.elapsed());
+            let t = Instant::now();
             let out: FxHashMap<X, Vec<Ex>> = xs
                 .into_maybe_par_iter()
                 .map(|x| (x, expand_sums(x)))
                 .collect();
+            eprintln!("  expand {:.2?}", t.elapsed());
             if std::env::var("COMPARE").is_ok() {
                 // By path length and end, the tuples summed over paths against the sums.
                 let mut first_bad: Option<(X, usize, usize, usize)> = None;
@@ -669,44 +756,125 @@ fn main() -> anyhow::Result<()> {
             }
             out
         };
-        (0..lean.gens.len())
-            .into_maybe_par_iter()
-            .map(|gi| {
-                let g = lean.gens[gi];
-                let (a, x, k) = g;
-                let mut terms: Vec<(u32, u16)> = Vec::new();
-                for &(oi, b2, l, y, ay) in &expanded[&(a, x)] {
-                    let Some((_, kl)) = kmul(&(0, k), &(0, l)) else {
-                        continue;
-                    };
-                    let mut add = |k2| {
-                        if let Some(&j) = lean.id.get(&(ay, y, k2)) {
-                            terms.push((j, oi));
-                        }
-                    };
-                    if b2 == 0 {
-                        add(kl);
-                    } else {
-                        source.act(b2, kl).iter().for_each(|&k2| add(k2));
-                    }
-                }
-                let mut out: Vec<(u32, u16, u8)> = normalize(terms)
-                    .into_iter()
-                    .filter_map(|(j, oi)| {
-                        let od = gen_degree(&g) - gen_degree(&lean.gens[j as usize]);
-                        let e =
-                            gen_weight(&g) - gen_weight(&lean.gens[j as usize]) - op_weight(od, oi);
-                        if e < 0 {
-                            negative.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return None;
-                        }
-                        Some((j, oi, e as u8))
+        // By (b2, l, y, a_y), the operations: what a cell does with them is shared.
+        let t = Instant::now();
+        type Group = ((R, L), Option<Arc<[u32]>>, Vec<u16>);
+        let grouped: FxHashMap<X, Vec<Group>> = expanded
+            .into_iter()
+            .map(|(x, mut v)| {
+                v.sort_unstable_by_key(|&(oi, b2, l, y, ay)| (b2, l, y, ay, oi));
+                let groups = v
+                    .chunk_by(|p, q| (p.1, p.2, p.3, p.4) == (q.1, q.2, q.3, q.4))
+                    .map(|run| {
+                        let offs = index.blocks.get(&(run[0].4, run[0].3)).cloned();
+                        (
+                            (run[0].1, run[0].2),
+                            offs,
+                            run.iter().map(|t| t.0).collect(),
+                        )
                     })
                     .collect();
-                out.sort_unstable();
-                vec![out]
+                (x, groups)
             })
-            .collect()
+            .collect();
+        eprintln!(
+            "  group {:.2?}, {} groups",
+            t.elapsed(),
+            grouped.values().map(Vec::len).sum::<usize>()
+        );
+        let t = Instant::now();
+        // The cells of each classical generator, done together with a cache of their own.
+        let mut by_x: FxHashMap<X, Vec<usize>> = FxHashMap::default();
+        for (gi, g) in lean.gens.iter().enumerate() {
+            by_x.entry((g.0, g.1)).or_default().push(gi);
+        }
+        let chunk: usize = std::env::var("CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let mut tasks: Vec<(X, Vec<usize>)> = by_x
+            .into_iter()
+            .flat_map(|(x, v)| v.chunks(chunk).map(|c| (x, c.to_vec())).collect::<Vec<_>>())
+            .collect();
+        // The largest first, for the balance.
+        tasks.sort_unstable_by_key(|(x, v)| std::cmp::Reverse(v.len() * grouped[x].len()));
+        let done: Vec<Vec<(usize, Vec<(u32, u16, u8)>)>> = tasks
+            .into_maybe_par_iter()
+            .map(|(x, cells)| {
+                let groups = &grouped[&x];
+                let mut terms: Vec<(u32, u16)> = Vec::new();
+                cells
+                    .into_iter()
+                    .map(|gi| {
+                        let k = lean.gens[gi].2;
+                        terms.clear();
+                        for ((b2, l), offs, ois) in groups {
+                            let Some(offs) = offs else { continue };
+                            let Some((_, kl)) = kmul(&(0, k), &(0, *l)) else {
+                                continue;
+                            };
+                            let mut add = |id: u32| {
+                                if let Some(j) = index.find(offs, id) {
+                                    terms.extend(ois.iter().map(|&oi| (j, oi)));
+                                }
+                            };
+                            if *b2 == 0 {
+                                if let Some(&id) = index.ids.get(&kl) {
+                                    add(id);
+                                }
+                            } else {
+                                THREAD_ACTS.with_borrow_mut(|acts| {
+                                    let v = acts.entry((*b2, kl)).or_insert_with(|| {
+                                        source
+                                            .act(*b2, kl)
+                                            .iter()
+                                            .filter_map(|k2| index.ids.get(k2).copied())
+                                            .collect()
+                                    });
+                                    v.iter().for_each(|&id| add(id));
+                                });
+                            }
+                        }
+                        let (dg, wg) = (lean.deg[gi], weights[gi]);
+                        let t2 = std::mem::take(&mut terms);
+                        let t2 = normalize(t2);
+                        let out: Vec<(u32, u16, u8)> = t2
+                            .into_iter()
+                            .filter_map(|(j, oi)| {
+                                let od = dg - lean.deg[j as usize];
+                                let e =
+                                    wg - weights[j as usize] - op_weights[od as usize][oi as usize];
+                                if e < 0 {
+                                    negative.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    return None;
+                                }
+                                Some((j, oi, e as u8))
+                            })
+                            .collect();
+                        (gi, out)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut out: Vec<Vec<Vec<(u32, u16, u8)>>> = vec![Vec::new(); lean.gens.len()];
+        for (gi, v) in done.into_iter().flatten() {
+            out[gi] = vec![v];
+        }
+        eprintln!(
+            "  act cache (misses since clear, clears): {:?}",
+            source.act_stats()
+        );
+        let ld =
+            |a: &std::sync::atomic::AtomicUsize| a.swap(0, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "  cells {:.2?}: group visits {}, act calls {}, id lookups {}, raw terms {}",
+            t.elapsed(),
+            ld(&VISITS),
+            ld(&ACTS),
+            ld(&LOOKUPS),
+            ld(&RAW)
+        );
+        out
     };
     let t0 = Instant::now();
     let _ = build();
