@@ -697,6 +697,71 @@ fn main() -> anyhow::Result<()> {
         }
     }
     eprintln!("dh + hd = 1 - pi: {bad} failures");
+    // DIAG=1: the classical diagonal Delta_C on generators of classical degree up to that of
+    // the box at filtration 0, checked, and its size against all the classical Lin maps.
+    if std::env::var("DIAG").is_ok() {
+        let top = max_t.min(box_n / 2 + 2);
+        let dg = Diagonal {
+            c: &c,
+            bb: &bb,
+            ech: Default::default(),
+            s: Default::default(),
+            diag: Default::default(),
+        };
+        let t0 = Instant::now();
+        let mut by_stem: BTreeMap<i32, (usize, usize, usize)> = BTreeMap::new();
+        let mut bad = 0;
+        let mut all: Vec<X> = Vec::new();
+        for a in 0..=max_h {
+            let xs: Vec<X> = (0..=top)
+                .flat_map(|t| (0..bb.num_gens(a, t) as u32).map(move |i| (a, (t, i))))
+                .collect();
+            let sizes: Vec<(X, usize, usize, bool)> = xs
+                .into_maybe_par_iter()
+                .map(|x| {
+                    let v = dg.diag(x);
+                    let pairs: FxHashSet<(X, X)> =
+                        v.iter().map(|&((_, y), (_, z))| (y, z)).collect();
+                    (x, v.len(), pairs.len(), x.0 == 0 || dg.check(x))
+                })
+                .collect();
+            for (x, n, p, ok) in sizes {
+                let e = by_stem.entry(2 * x.1.0 - x.0).or_default();
+                e.0 += 1;
+                e.1 += n;
+                e.2 += p;
+                bad += usize::from(!ok);
+                all.push(x);
+            }
+        }
+        let t_diag = t0.elapsed();
+        // The Lin maps f_y of every generator y of positive filtration, on the same generators.
+        let t0 = Instant::now();
+        let maps: Vec<usize> = all
+            .iter()
+            .filter(|y| y.0 >= 1)
+            .collect::<Vec<_>>()
+            .into_maybe_par_iter()
+            .map(|&(sf, (tf, xi))| {
+                classical_chain_map(&c, &bb, (sf, tf, xi), max_h + 1, |_| top)
+                    .values()
+                    .map(Vec::len)
+                    .sum()
+            })
+            .collect();
+        let t_maps = t0.elapsed();
+        let total: usize = by_stem.values().map(|e| e.1).sum();
+        eprintln!(
+            "diagonal through classical degree {top}: {} generators, {bad} fail d Delta = Delta d, {total} terms in {t_diag:.1?}; contraction {} basis elements, {} echelon forms; Lin maps of {} generators: {} terms in {t_maps:.1?}",
+            all.len(),
+            dg.s.len(),
+            dg.ech.len(),
+            maps.len(),
+            maps.iter().sum::<usize>()
+        );
+        eprintln!("by motivic stem 2t - s (generators, terms, generator pairs): {by_stem:?}");
+        return Ok(());
+    }
 
     // D from the formula.
     let index_of = |f: u32, r: R| -> Option<(i32, u16)> {
@@ -2059,5 +2124,121 @@ impl<'a, 'k, B: Backbone + Sync> Lifter<'a, 'k, B> {
             levels.push(next.into_iter().collect());
         }
         motivic_products::ChainMap::from_levels((s, t, w), levels)
+    }
+}
+
+/// A basis element Sq(R) y of the classical resolution.
+type ClB = (R, X);
+
+/// The unit of the classical resolution.
+const IOTA: ClB = (0, (0, (0, 0)));
+
+/// The classical degree of a basis element.
+fn cl_deg((r, (_, (t, _))): ClB) -> i32 {
+    t + pdeg(r) / 2
+}
+
+/// A classical diagonal approximation, Delta(x) = S(Delta(d x)) with the contracting homotopy
+/// S = s ⊗ 1 + ηε ⊗ s of C ⊗ C, where s(u) = (d|_W)^{-1}(u - s(d u)) for the complement W
+/// fixed by the echelon forms of d.
+struct Diagonal<'c, 'k, B> {
+    c: &'c Ctx<'k, B>,
+    bb: &'c B,
+    ech: Map<(i32, i32), Arc<Echelon>>,
+    s: Map<ClB, Arc<[ClB]>>,
+    diag: Map<X, Arc<[(ClB, ClB)]>>,
+}
+
+impl<B: Backbone + Sync> Diagonal<'_, '_, B> {
+    /// d on a basis element.
+    fn d(&self, (r, (a, (t, i))): ClB) -> Vec<ClB> {
+        if a == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (r2, z) in self.bb.terms(a, t, i) {
+            out.extend(self.c.bmul(r, r2).iter().map(|&p| (p, (a - 1, z))));
+        }
+        out
+    }
+
+    /// The contracting homotopy s on a basis element.
+    fn s(&self, b: ClB) -> Arc<[ClB]> {
+        if let Some(v) = self.s.get(&b) {
+            return Arc::clone(&v);
+        }
+        let a = b.1.0;
+        let mut rhs = if b == IOTA { Vec::new() } else { vec![b] };
+        for z in normalize(self.d(b)) {
+            rhs.extend(self.s(z).iter().copied());
+        }
+        let rhs = normalize(rhs);
+        let out: Arc<[ClB]> = if rhs.is_empty() {
+            Arc::from([])
+        } else {
+            let u = cl_deg(b);
+            let e = Arc::clone(
+                &self
+                    .ech
+                    .entry((a + 1, u))
+                    .or_insert_with(|| Arc::new(Echelon::new(self.c, self.bb, a + 1, u))),
+            );
+            let terms: Vec<(R, (i32, u32))> = rhs.iter().map(|&(r, (_, y))| (r, y)).collect();
+            let v = e
+                .solve(&terms)
+                .unwrap_or_else(|| panic!("not a cycle at filtration {a}, degree {u}"));
+            v.into_iter().map(|(r, y)| (r, (a + 1, y))).collect()
+        };
+        self.s.insert(b, Arc::clone(&out));
+        out
+    }
+
+    /// Delta(d x), the cycle whose S is Delta(x).
+    fn diag_of_d(&self, (a, (t, i)): X) -> Vec<(ClB, ClB)> {
+        let mut z = Vec::new();
+        for (r, zz) in self.bb.terms(a, t, i) {
+            let dz = self.diag((a - 1, zz));
+            for &(r1, r2) in self.c.splits(r).iter() {
+                for &((p1, y1), (p2, y2)) in dz.iter() {
+                    for &q1 in self.c.bmul(r1, p1).iter() {
+                        for &q2 in self.c.bmul(r2, p2).iter() {
+                            z.push(((q1, y1), (q2, y2)));
+                        }
+                    }
+                }
+            }
+        }
+        normalize(z)
+    }
+
+    /// Delta on a generator.
+    fn diag(&self, x: X) -> Arc<[(ClB, ClB)]> {
+        if let Some(v) = self.diag.get(&x) {
+            return Arc::clone(&v);
+        }
+        let v: Arc<[(ClB, ClB)]> = if x.0 == 0 {
+            Arc::from([(IOTA, IOTA)])
+        } else {
+            let mut out = Vec::new();
+            for (u, v) in self.diag_of_d(x) {
+                out.extend(self.s(u).iter().map(|&w| (w, v)));
+                if u == IOTA {
+                    out.extend(self.s(v).iter().map(|&w| (IOTA, w)));
+                }
+            }
+            normalize(out).into()
+        };
+        self.diag.insert(x, Arc::clone(&v));
+        v
+    }
+
+    /// Whether d_⊗ Delta(x) = Delta(d x).
+    fn check(&self, x: X) -> bool {
+        let mut lhs = Vec::new();
+        for &(u, v) in self.diag(x).iter() {
+            lhs.extend(self.d(u).into_iter().map(|w| (w, v)));
+            lhs.extend(self.d(v).into_iter().map(|w| (u, w)));
+        }
+        normalize(lhs) == self.diag_of_d(x)
     }
 }
