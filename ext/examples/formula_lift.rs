@@ -1177,6 +1177,7 @@ fn main() -> anyhow::Result<()> {
             .collect();
         let cl_max_t = |a: i32| max_t.min((box_n + a) / 2 + 2);
         let k = Ktilde::new(&formula, max_t, box_n - 2);
+        let ext = TauExt::new(&formula, max_h);
         for (sf, tf, xi) in classes {
             let t = Instant::now();
             let f = classical_chain_map(&c, &bb, (sf, tf, xi), max_h + 1, cl_max_t);
@@ -1291,6 +1292,51 @@ fn main() -> anyhow::Result<()> {
             eprintln!(
                 "chain map of ({sf}, {tf}, {xi}): classical {} generators in {t_cl:.1?}; G {n_terms} terms, levels up to {max_n_level}, in {t_g:.1?}; negative tau {neg}, wrong degree {wrong_degree}; D F = F D on {checked} cells, {bad} fail",
                 f.len()
+            );
+            // Products with every class in range, by F and by the solved chain map of the same
+            // cocycle, read in Ext.
+            let stem_f = deg_f - sf;
+            let Some(bottom) = ext.classify(&[x0], w_f) else {
+                eprintln!("  the cell is not a cocycle");
+                continue;
+            };
+            let partners: Vec<usize> = (0..ext.classes.len())
+                .filter(|&a| {
+                    let ca = &ext.classes[a];
+                    ca.n() + stem_f <= k.max_stem.min(max_n) && ca.h + sf <= max_h
+                })
+                .collect();
+            let depth = partners
+                .iter()
+                .map(|&a| ext.classes[a].h)
+                .max()
+                .unwrap_or(0);
+            let reach = partners
+                .iter()
+                .map(|&a| ext.classes[a].n())
+                .max()
+                .unwrap_or(0);
+            let t = Instant::now();
+            let mut solved = k.chain_map(&[x0], (sf, deg_f, w_f));
+            k.extend(&mut solved, (reach, depth));
+            let t_solved = t.elapsed();
+            let (mut same, mut differ, mut nonzero, mut unread) = (0, 0, 0, 0);
+            for &a in &partners {
+                let ca = &ext.classes[a];
+                let by_f = ext.classify(&k.product(&cm, &ca.rep, ca.h, ca.t), ca.w + w_f);
+                let by_solved = ext.classify(&k.product(&solved, &ca.rep, ca.h, ca.t), ca.w + w_f);
+                match (by_f, by_solved) {
+                    (Some(p), Some(q)) if p == q => {
+                        same += 1;
+                        nonzero += usize::from(!p.is_empty());
+                    }
+                    (Some(_), Some(_)) => differ += 1,
+                    _ => unread += 1,
+                }
+            }
+            eprintln!(
+                "  products with {} classes: {same} agree ({nonzero} nonzero), {differ} differ, {unread} unread; the class is {bottom:?}; solved map in {t_solved:.1?}",
+                partners.len()
             );
         }
     }
