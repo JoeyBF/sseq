@@ -9,8 +9,9 @@ use algebra::{
     milnor_algebra::{MilnorBasisElement, PPart},
     motivic::milnor::{Bigraded, Dual, Monomial},
 };
+use dashmap::DashMap;
 use ext::{
-    ctau::{pack, unpack},
+    ctau::{PackedXi, XI_BITS, pack, unpack},
     koszul_lift::{Build, D1Source, KoszulLift, LeanLift, gen_degree, gen_weight},
     motivic_products::Ktilde,
     motivic_sphere::{SavedBackbone, TauExt},
@@ -18,17 +19,19 @@ use ext::{
 };
 use fp::{prime::TWO, vector::FpVector};
 use maybe_rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-type R = Vec<u32>;
+/// P(R) of B, packed as by `ctau::pack`.
+type R = PackedXi;
 
 static PATHS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static APPLIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 type L = <Gen as Tup>::K;
 /// The monomial Q^F gamma_L of K.
 type Km = (u32, L);
-/// An operator xi -> sum (xi . k) <| P(R), in normal form.
-type Op = FxHashSet<(Km, R)>;
+/// An operator xi -> sum (xi . k) <| P(R), in normal form: sorted, each once.
+type Op = Arc<[(Km, R)]>;
+type Map<K, V> = DashMap<K, V, FxBuildHasher>;
 
 trait Tup {
     type K;
@@ -37,12 +40,7 @@ impl<A, B, C> Tup for (A, B, C) {
     type K = C;
 }
 
-fn trim(mut v: R) -> R {
-    while v.last() == Some(&0) {
-        v.pop();
-    }
-    v
-}
+const MASK: u128 = (1 << XI_BITS) - 1;
 
 fn toggle<T: std::hash::Hash + Eq>(s: &mut FxHashSet<T>, x: T) {
     if !s.remove(&x) {
@@ -50,22 +48,16 @@ fn toggle<T: std::hash::Hash + Eq>(s: &mut FxHashSet<T>, x: T) {
     }
 }
 
-/// All (R', R'') with R' + R'' = R.
-fn splits(r: &[u32]) -> Vec<(R, R)> {
-    let mut out = vec![(vec![], vec![])];
-    for &x in r {
-        let mut next = Vec::new();
-        for (a, b) in &out {
-            for y in 0..=x {
-                let (mut a, mut b) = (a.clone(), b.clone());
-                a.push(y);
-                b.push(x - y);
-                next.push((a, b));
-            }
+/// The terms that occur an odd number of times, sorted.
+fn normalize<T: Ord + Copy>(mut v: Vec<T>) -> Vec<T> {
+    v.sort_unstable();
+    let mut out = Vec::with_capacity(v.len());
+    for run in v.chunk_by(|a, b| a == b) {
+        if run.len() % 2 == 1 {
+            out.push(run[0]);
         }
-        out = next;
     }
-    out.into_iter().map(|(a, b)| (trim(a), trim(b))).collect()
+    out
 }
 
 fn qdeg(f: u32) -> i32 {
@@ -75,8 +67,8 @@ fn qdeg(f: u32) -> i32 {
         .sum()
 }
 
-fn pdeg(r: &[u32]) -> i32 {
-    2 * r
+fn pdeg(r: R) -> i32 {
+    2 * unpack(r)
         .iter()
         .enumerate()
         .map(|(i, &x)| x as i32 * ((1 << (i + 1)) - 1))
@@ -87,17 +79,44 @@ struct Ctx<'a, B> {
     cl: MilnorAlgebra,
     eng: MotivicMilnorAlgebra,
     source: &'a D1Source<'a, B>,
-    bmul: dashmap::DashMap<(R, R), Arc<[R]>>,
-    ctil: dashmap::DashMap<(R, R), Arc<[u32]>>,
-    mu: dashmap::DashMap<Vec<R>, Arc<Op>>,
+    splits: Map<R, Arc<[(R, R)]>>,
+    bmul: Map<(R, R), Arc<[R]>>,
+    ctil: Map<(R, R), Arc<[u32]>>,
+    star: Map<(R, Km), Arc<[Km]>>,
+    mu: Map<Vec<R>, Op>,
 }
 
 impl<'a, B: Backbone + Sync> Ctx<'a, B> {
-    fn classical(&self, a: &[u32], b: &[u32]) -> Vec<R> {
-        let el = |r: &[u32]| {
+    /// All (R', R'') with R' + R'' = R.
+    fn splits(&self, r: R) -> Arc<[(R, R)]> {
+        if let Some(v) = self.splits.get(&r) {
+            return Arc::clone(&v);
+        }
+        let mut out: Vec<(R, R)> = vec![(0, 0)];
+        let mut rest = r;
+        let mut shift = 0;
+        while rest != 0 {
+            let x = rest & MASK;
+            let mut next = Vec::with_capacity(out.len() * (x as usize + 1));
+            for &(a, b) in &out {
+                for y in 0..=x {
+                    next.push((a | y << shift, b | (x - y) << shift));
+                }
+            }
+            out = next;
+            rest >>= XI_BITS;
+            shift += XI_BITS;
+        }
+        let v: Arc<[(R, R)]> = out.into();
+        self.splits.insert(r, Arc::clone(&v));
+        v
+    }
+
+    fn classical(&self, a: R, b: R) -> Vec<R> {
+        let el = |r: R| {
             let mut e = MilnorBasisElement {
                 q_part: 0,
-                p_part: PPart::from_slice(&r.iter().map(|&x| x as _).collect::<Vec<_>>()),
+                p_part: PPart::from_slice(&unpack(r).iter().map(|&x| x as _).collect::<Vec<_>>()),
                 degree: 0,
             };
             self.cl.compute_degree(&mut e);
@@ -109,74 +128,69 @@ impl<'a, B: Backbone + Sync> Ctx<'a, B> {
             .multiply_basis_elements(v.as_slice_mut(), 1, da, ia, db, ib);
         v.iter_nonzero()
             .map(|(i, _)| {
-                trim(
+                pack(
                     self.cl
                         .basis_element_from_index(da + db, i)
                         .p_part
                         .iter()
-                        .map(|x| x as u32)
-                        .collect(),
+                        .map(|x| x as u32),
                 )
             })
             .collect()
     }
 
     /// The product in B, the doubled classical algebra.
-    fn bmul(&self, a: &R, b: &R) -> Arc<[R]> {
-        if a.is_empty() {
-            return Arc::from([b.clone()]);
+    fn bmul(&self, a: R, b: R) -> Arc<[R]> {
+        if a == 0 {
+            return Arc::from([b]);
         }
-        if b.is_empty() {
-            return Arc::from([a.clone()]);
+        if b == 0 {
+            return Arc::from([a]);
         }
-        let key = (a.clone(), b.clone());
-        if let Some(v) = self.bmul.get(&key) {
+        if let Some(v) = self.bmul.get(&(a, b)) {
             return Arc::clone(&v);
         }
         let v: Arc<[R]> = self.classical(a, b).into();
-        self.bmul.insert(key, Arc::clone(&v));
+        self.bmul.insert((a, b), Arc::clone(&v));
         v
     }
 
-    /// c - eps on P(R), P(S): the masks F of the Q^F, tau implicit.
-    fn ctilde(&self, a: &R, b: &R) -> Arc<[u32]> {
-        if a.is_empty() || b.is_empty() {
-            return Arc::from([]);
-        }
-        let key = (a.clone(), b.clone());
-        if let Some(v) = self.ctil.get(&key) {
+    /// c - eps on P(R), P(S), both nonzero: the masks F of the Q^F, tau implicit.
+    fn ctilde(&self, a: R, b: R) -> Arc<[u32]> {
+        if let Some(v) = self.ctil.get(&(a, b)) {
             return Arc::clone(&v);
         }
-        let dbl = |v: &R| v.iter().map(|x| 2 * x).collect::<Vec<_>>();
-        let mut s = FxHashSet::default();
-        for t in self.classical(&dbl(a), &dbl(b)) {
-            if t.iter().all(|&x| x <= 1) && !t.is_empty() {
-                let f: u32 = t
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, x)| **x == 1)
-                    .map(|(i, _)| 1u32 << i)
-                    .sum();
-                toggle(&mut s, f);
-            }
-        }
-        let v: Arc<[u32]> = s.into_iter().collect();
-        self.ctil.insert(key, Arc::clone(&v));
+        let dbl = |r: R| pack(unpack(r).into_iter().map(|x| 2 * x));
+        let fs: Vec<u32> = self
+            .classical(dbl(a), dbl(b))
+            .into_iter()
+            .filter_map(|t| {
+                let t = unpack(t);
+                (t.iter().all(|&x| x <= 1) && !t.is_empty()).then(|| {
+                    t.iter()
+                        .enumerate()
+                        .filter(|(_, x)| **x == 1)
+                        .map(|(i, _)| 1u32 << i)
+                        .sum()
+                })
+            })
+            .collect();
+        let v: Arc<[u32]> = normalize(fs).into();
+        self.ctil.insert((a, b), Arc::clone(&v));
         v
     }
 
     /// P(R) acting on Q^F alone, by the Cartan formula.
-    fn star_e(&self, r: &[u32], f: u32) -> Vec<u32> {
+    fn star_e(r: R, f: u32) -> Vec<u32> {
         let bits: Vec<u32> = (0..32).filter(|i| f >> i & 1 == 1).collect();
-        let mut out = FxHashSet::default();
-        fn rec(bits: &[u32], rest: &mut Vec<u32>, mask: u32, out: &mut FxHashSet<u32>) {
+        let mut out = Vec::new();
+        fn rec(bits: &[u32], rest: &mut Vec<u32>, mask: u32, out: &mut Vec<u32>) {
             let Some((&k, tail)) = bits.split_first() else {
                 if rest.iter().all(|&x| x == 0) {
-                    toggle(out, mask);
+                    out.push(mask);
                 }
                 return;
             };
-            // Q_k stays.
             if mask >> k & 1 == 0 {
                 rec(tail, rest, mask | 1 << k, out);
             }
@@ -189,68 +203,70 @@ impl<'a, B: Backbone + Sync> Ctx<'a, B> {
                 }
             }
         }
-        rec(&bits, &mut r.to_vec(), 0, &mut out);
-        out.into_iter().collect()
+        rec(&bits, &mut unpack(r), 0, &mut out);
+        normalize(out)
     }
 
     /// P(R) acting on Q^F gamma_L.
-    fn star(&self, r: &R, (f, l): &Km) -> Vec<Km> {
-        let mut out = FxHashSet::default();
-        for (r1, r2) in splits(r) {
-            let es = self.star_e(&r1, *f);
+    fn star(&self, r: R, km: Km) -> Arc<[Km]> {
+        if r == 0 {
+            return Arc::from([km]);
+        }
+        if let Some(v) = self.star.get(&(r, km)) {
+            return Arc::clone(&v);
+        }
+        let (f, l) = km;
+        let mut out = Vec::new();
+        for &(r1, r2) in self.splits(r).iter() {
+            let es = Self::star_e(r1, f);
             if es.is_empty() {
                 continue;
             }
-            let ls = if r2.is_empty() {
-                vec![*l]
+            let ls = if r2 == 0 {
+                vec![l]
             } else {
-                self.source.up(pack(r2.iter().copied()), *l)
+                self.source.up(r2, l)
             };
             for &e in &es {
                 for &l2 in &ls {
-                    toggle(&mut out, (e, l2));
+                    out.push((e, l2));
                 }
             }
         }
-        out.into_iter().collect()
+        let v: Arc<[Km]> = normalize(out).into();
+        self.star.insert((r, km), Arc::clone(&v));
+        v
     }
 
     /// mu_N on a tuple of Milnor basis elements of B.
-    fn mu(&self, bs: &[R]) -> Arc<Op> {
+    fn mu(&self, bs: &[R]) -> Op {
         if let Some(v) = self.mu.get(bs) {
             return Arc::clone(&v);
         }
         let n = bs.len();
-        let out = if n == 1 {
-            Op::from_iter([((0, L::default()), bs[0].clone())])
+        let out: Op = if n == 1 {
+            Arc::from([((0, L::default()), bs[0])])
         } else {
-            let mut omega = Op::default();
+            let mut omega: Vec<(Km, R)> = Vec::new();
             for k in 1..n {
                 let first = self.mu(&bs[..k]);
                 let second = self.mu(&bs[k..]);
-                for x in compose(self, &second, &first) {
-                    toggle(&mut omega, x);
-                }
+                compose(self, &second, &first, &mut omega);
             }
             for i in 0..n - 1 {
-                for p in self.bmul(&bs[i], &bs[i + 1]).iter() {
+                for &p in self.bmul(bs[i], bs[i + 1]).iter() {
                     let mut t: Vec<R> = bs[..i].to_vec();
-                    t.push(p.clone());
+                    t.push(p);
                     t.extend_from_slice(&bs[i + 2..]);
-                    for x in self.mu(&t).iter() {
-                        toggle(&mut omega, x.clone());
-                    }
+                    omega.extend_from_slice(&self.mu(&t));
                 }
             }
-            let mut out = Op::default();
-            for (k, b) in omega {
-                if let Some(hk) = h(k) {
-                    toggle(&mut out, (hk, b));
-                }
-            }
-            out
+            let hs: Vec<(Km, R)> = normalize(omega)
+                .into_iter()
+                .filter_map(|(k, b)| Some((h(k)?, b)))
+                .collect();
+            normalize(hs).into()
         };
-        let out = Arc::new(out);
         self.mu.insert(bs.to_vec(), Arc::clone(&out));
         out
     }
@@ -288,35 +304,39 @@ fn h((s, l): Km) -> Option<Km> {
     Some((s & !(1 << j), l2))
 }
 
-/// op2 after op1.
-fn compose<B: Backbone + Sync>(c: &Ctx<'_, B>, op2: &Op, op1: &Op) -> Op {
-    let mut out = Op::default();
-    for (k1, b1) in op1 {
-        for (a, rest) in splits(b1) {
-            for (bb, c3) in splits(&rest) {
-                for (k2, b2) in op2 {
-                    let ak2 = c.star(&a, k2);
-                    if ak2.is_empty() {
-                        continue;
-                    }
-                    for (d, e) in splits(b2) {
-                        let mut cs: Vec<u32> = c.ctilde(&bb, &d).to_vec();
-                        if bb.is_empty() && d.is_empty() {
-                            cs.push(0);
-                        }
+/// Adds op2 after op1 to `out`, unnormalized.
+fn compose<B: Backbone + Sync>(
+    c: &Ctx<'_, B>,
+    op2: &[(Km, R)],
+    op1: &[(Km, R)],
+    out: &mut Vec<(Km, R)>,
+) {
+    for &(k1, b1) in op1 {
+        for &(a, rest) in c.splits(b1).iter() {
+            for &(k2, b2) in op2 {
+                let ak2 = c.star(a, k2);
+                if ak2.is_empty() {
+                    continue;
+                }
+                for &(bb, c3) in c.splits(rest).iter() {
+                    for &(d, e) in c.splits(b2).iter() {
+                        // c(bb, d) - eps(bb) eps(d) vanishes when exactly one is 1.
+                        let cs: Arc<[u32]> = match (bb == 0, d == 0) {
+                            (true, true) => Arc::from([0u32]),
+                            (false, false) => c.ctilde(bb, d),
+                            _ => continue,
+                        };
                         if cs.is_empty() {
                             continue;
                         }
-                        let prods = c.bmul(&c3, &e);
-                        for k in &ak2 {
-                            let Some(k12) = kmul(k1, k) else { continue };
-                            for &f in &cs {
+                        let prods = c.bmul(c3, e);
+                        for k in ak2.iter() {
+                            let Some(k12) = kmul(&k1, k) else { continue };
+                            for &f in cs.iter() {
                                 let Some(kk) = kmul(&k12, &(f, L::default())) else {
                                     continue;
                                 };
-                                for p in prods.iter() {
-                                    toggle(&mut out, (kk, p.clone()));
-                                }
+                                out.extend(prods.iter().map(|&p| (kk, p)));
                             }
                         }
                     }
@@ -324,7 +344,6 @@ fn compose<B: Backbone + Sync>(c: &Ctx<'_, B>, op2: &Op, op1: &Op) -> Op {
             }
         }
     }
-    out
 }
 
 fn main() -> anyhow::Result<()> {
@@ -348,8 +367,10 @@ fn main() -> anyhow::Result<()> {
         cl: MilnorAlgebra::new(TWO, false),
         eng: MotivicMilnorAlgebra::new(),
         source: &source,
+        splits: Default::default(),
         bmul: Default::default(),
         ctil: Default::default(),
+        star: Default::default(),
         mu: Default::default(),
     };
     c.cl.compute_basis(max_t + 2);
@@ -408,78 +429,94 @@ fn main() -> anyhow::Result<()> {
     eprintln!("dh + hd = 1 - pi: {bad} failures");
 
     // D from the formula.
-    let index_of = |f: u32, r: &R| -> Option<(i32, u16)> {
+    let index_of = |f: u32, r: R| -> Option<(i32, u16)> {
         let d = qdeg(f) + pdeg(r);
         if d > max_t {
             return None;
         }
-        let p = PPart::from_slice(&r.iter().map(|&x| x as _).collect::<Vec<_>>());
+        let p = PPart::from_slice(&unpack(r).iter().map(|&x| x as _).collect::<Vec<_>>());
         let i = c.eng.index_of(d, &Dual(Monomial::new(f, p)))?;
         Some((d, i as u16))
     };
     let op_weight = |d: i32, i: u16| c.eng.basis_element(d, i as usize).bidegree().1.abs();
     let negative = std::sync::atomic::AtomicUsize::new(0);
-    let d: Vec<Vec<Vec<(u32, u16, u8)>>> = (0..lean.gens.len())
-        .into_maybe_par_iter()
-        .map(|gi| {
-            let g = lean.gens[gi];
-            let (a, x, k) = g;
-            let mut terms: FxHashSet<(u32, u16)> = FxHashSet::default();
-            // Depth-first over paths x = y_0 -> y_1 -> ... with the b's.
-            let mut stack: Vec<((i32, u32), i32, Vec<R>)> = vec![(x, a, vec![])];
-            while let Some((y, ay, bs)) = stack.pop() {
-                if !bs.is_empty() {
-                    PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let m = c.mu(&bs);
-                    APPLIED.fetch_add(m.len(), std::sync::atomic::Ordering::Relaxed);
-                    for ((f, l), beta) in m.iter() {
-                        let (f, l) = (*f, *l);
-                        let Some((_, kl)) = kmul(&(0, k), &(0, l)) else {
-                            continue;
-                        };
-                        for (b1, b2) in splits(beta) {
-                            let Some((od, oi)) = index_of(f, &b1) else {
+    let build = || -> Vec<Vec<Vec<(u32, u16, u8)>>> {
+        (0..lean.gens.len())
+            .into_maybe_par_iter()
+            .map(|gi| {
+                let g = lean.gens[gi];
+                let (a, x, k) = g;
+                let mut terms: FxHashSet<(u32, u16)> = FxHashSet::default();
+                // Depth-first over paths x = y_0 -> y_1 -> ... with the b's.
+                let mut stack: Vec<((i32, u32), i32, Vec<R>)> = vec![(x, a, vec![])];
+                while let Some((y, ay, bs)) = stack.pop() {
+                    if !bs.is_empty() {
+                        PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let m = c.mu(&bs);
+                        APPLIED.fetch_add(m.len(), std::sync::atomic::Ordering::Relaxed);
+                        for ((f, l), beta) in m.iter() {
+                            let (f, l) = (*f, *l);
+                            let Some((_, kl)) = kmul(&(0, k), &(0, l)) else {
                                 continue;
                             };
-                            let targets = if b2.is_empty() {
-                                vec![kl]
-                            } else {
-                                source.act(pack(b2.iter().copied()), kl).to_vec()
-                            };
-                            for k2 in targets {
-                                let g2 = (ay, y, k2);
-                                let Some(&j) = lean.id.get(&g2) else { continue };
-                                assert_eq!(gen_degree(&g) - gen_degree(&g2), od, "{g:?} -> {g2:?}");
-                                toggle(&mut terms, (j, oi));
+                            for &(b1, b2) in c.splits(*beta).iter() {
+                                let Some((od, oi)) = index_of(f, b1) else {
+                                    continue;
+                                };
+                                let targets = if b2 == 0 {
+                                    vec![kl]
+                                } else {
+                                    source.act(b2, kl).to_vec()
+                                };
+                                for k2 in targets {
+                                    let g2 = (ay, y, k2);
+                                    let Some(&j) = lean.id.get(&g2) else { continue };
+                                    assert_eq!(
+                                        gen_degree(&g) - gen_degree(&g2),
+                                        od,
+                                        "{g:?} -> {g2:?}"
+                                    );
+                                    toggle(&mut terms, (j, oi));
+                                }
                             }
                         }
                     }
-                }
-                if ay == 0 {
-                    continue;
-                }
-                for (r, y2) in bb.terms(ay, y.0, y.1) {
-                    let mut bs2 = bs.clone();
-                    bs2.push(trim(unpack(r)));
-                    stack.push((y2, ay - 1, bs2));
-                }
-            }
-            let mut out: Vec<(u32, u16, u8)> = terms
-                .into_iter()
-                .filter_map(|(j, oi)| {
-                    let od = gen_degree(&g) - gen_degree(&lean.gens[j as usize]);
-                    let e = gen_weight(&g) - gen_weight(&lean.gens[j as usize]) - op_weight(od, oi);
-                    if e < 0 {
-                        negative.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return None;
+                    if ay == 0 {
+                        continue;
                     }
-                    Some((j, oi, e as u8))
-                })
-                .collect();
-            out.sort_unstable();
-            vec![out]
-        })
-        .collect();
+                    for (r, y2) in bb.terms(ay, y.0, y.1) {
+                        let mut bs2 = bs.clone();
+                        bs2.push(r);
+                        stack.push((y2, ay - 1, bs2));
+                    }
+                }
+                let mut out: Vec<(u32, u16, u8)> = terms
+                    .into_iter()
+                    .filter_map(|(j, oi)| {
+                        let od = gen_degree(&g) - gen_degree(&lean.gens[j as usize]);
+                        let e =
+                            gen_weight(&g) - gen_weight(&lean.gens[j as usize]) - op_weight(od, oi);
+                        if e < 0 {
+                            negative.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return None;
+                        }
+                        Some((j, oi, e as u8))
+                    })
+                    .collect();
+                out.sort_unstable();
+                vec![out]
+            })
+            .collect()
+    };
+    let t0 = Instant::now();
+    let _ = build();
+    let first = t0.elapsed();
+    let t1 = Instant::now();
+    let d = build();
+    eprintln!(
+        "build with mu computed: {first:.1?}; again, all mu cached: {:.1?}",
+        t1.elapsed()
+    );
     let formula = LeanLift {
         gens: lean.gens.clone(),
         id: lean.id.clone(),
