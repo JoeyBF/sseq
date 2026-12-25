@@ -1375,6 +1375,16 @@ impl KoszulLift {
     /// [`Self::all_orders`] with sparse terms, memoised products and the generators of one
     /// $(a, |K|)$ in parallel, keeping every $D_m$; takes $D_1$ out of `self`.
     pub fn lean(&mut self) -> LeanLift {
+        self.lean_with(true)
+    }
+
+    /// [`Self::lean`] without the higher $D_m$: the generators, their degrees and $D_0$ only.
+    pub fn lean_cells(&mut self) -> LeanLift {
+        self.lean_with(false)
+    }
+
+    /// [`Self::lean`], computing the higher $D_m$ only if `higher`.
+    fn lean_with(&mut self, higher: bool) -> LeanLift {
         use maybe_rayon::prelude::*;
 
         let compact = self.compact.take();
@@ -1536,7 +1546,7 @@ impl KoszulLift {
                 .and_then(|v| v.get(m - 1))
                 .map_or(&[], Vec::as_slice)
         };
-        for layer in &layers {
+        for layer in layers.iter().filter(|_| higher) {
             layer.into_maybe_par_iter().for_each(|&gi| {
                 let g = gens[gi as usize];
                 let t = deg[gi as usize];
@@ -1637,7 +1647,9 @@ impl KoszulLift {
             gens,
             id,
             deg,
-            d: d.into_iter().map(|x| x.into_inner().unwrap()).collect(),
+            d: d.into_iter()
+                .map(|x| x.into_inner().unwrap_or_default())
+                .collect(),
             d0,
         }
     }
