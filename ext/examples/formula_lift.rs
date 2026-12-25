@@ -1341,6 +1341,74 @@ fn main() -> anyhow::Result<()> {
             );
         }
     }
+    // MINIMAL=1: the size of the minimal resolution reached by cancelling the unit entries of
+    // D (coefficient 1 in degree 0, no tau), against the cells and the classes.
+    if std::env::var("MINIMAL").is_ok() {
+        let k = Ktilde::new(&formula, max_t, box_n - 2);
+        // By (level, degree, weight) of the source, the unit entries as (source, target).
+        let mut blocks: FxHashMap<(i32, i32, i32), Vec<(u32, u32)>> = FxHashMap::default();
+        let mut in_range = 0usize;
+        let mut by_stem: BTreeMap<i32, (usize, usize)> = BTreeMap::new();
+        for g in 0..formula.gens.len() {
+            let (d, h) = (formula.deg[g], k.level[g]);
+            if d - h > max_n {
+                continue;
+            }
+            in_range += 1;
+            by_stem.entry(d - h).or_default().0 += 1;
+            for &(j, c, e) in formula.d[g].iter().flatten().chain(&formula.d0[g]) {
+                if formula.deg[j as usize] == d && c == 0 && e == 0 {
+                    blocks
+                        .entry((h, d, k.weight[g]))
+                        .or_default()
+                        .push((g as u32, j));
+                }
+            }
+        }
+        let mut rank_by_stem: BTreeMap<i32, usize> = BTreeMap::new();
+        for ((h, d, _), entries) in &blocks {
+            // Rank over F_2 of the unit part of this block.
+            let mut cols: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
+            let mut rows: FxHashMap<u32, usize> = FxHashMap::default();
+            for &(g, j) in entries {
+                let n = rows.len();
+                let r = *rows.entry(j).or_insert(n);
+                flip(cols.entry(g).or_default(), r);
+            }
+            let mut pivots: Vec<(usize, Vec<u64>)> = Vec::new();
+            let mut rank = 0;
+            for (_, mut v) in cols {
+                for (p, pv) in &pivots {
+                    if bit(&v, *p) {
+                        xor(&mut v, pv);
+                    }
+                }
+                if let Some(p) = (0..v.len() * 64).find(|&i| bit(&v, i)) {
+                    pivots.push((p, v));
+                    rank += 1;
+                }
+            }
+            // The cancelled pair: a source in stem d - h and a target in stem d - h + 1.
+            *rank_by_stem.entry(d - h).or_default() += rank;
+            *rank_by_stem.entry(-(d - h + 1) - 1000).or_default() += rank;
+        }
+        let mut total_min = 0i64;
+        let mut rows_out = Vec::new();
+        for (&n, &(cells, _)) in &by_stem {
+            let r_src = rank_by_stem.get(&n).copied().unwrap_or(0);
+            let r_tgt = rank_by_stem.get(&(-n - 1000)).copied().unwrap_or(0);
+            let min = cells as i64 - r_src as i64 - r_tgt as i64;
+            total_min += min;
+            if n % 10 == 0 || n == max_n {
+                rows_out.push((n, cells, min));
+            }
+        }
+        let ext = TauExt::new(&formula, max_h);
+        let classes = ext.classes.iter().filter(|c| c.n() <= max_n).count();
+        eprintln!(
+            "minimal: {in_range} cells through stem {max_n}, minimal resolution {total_min} generators, Ext {classes} F_2[tau] generators; by stem (stem, cells, minimal): {rows_out:?}"
+        );
+    }
     // COCYCLE=1: chain maps of classes by the composite homotopy (section 2), checked and
     // compared with the solved chain maps on products.
     if std::env::var("COCYCLE").is_ok() {
