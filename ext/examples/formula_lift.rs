@@ -712,6 +712,7 @@ fn main() -> anyhow::Result<()> {
         let mut by_stem: BTreeMap<i32, (usize, usize, usize)> = BTreeMap::new();
         let mut bad = 0;
         let mut all: Vec<X> = Vec::new();
+        let mut untwisted = 0;
         for a in 0..=max_h {
             let xs: Vec<X> = (0..=top)
                 .flat_map(|t| (0..bb.num_gens(a, t) as u32).map(move |i| (a, (t, i))))
@@ -720,11 +721,13 @@ fn main() -> anyhow::Result<()> {
                 .into_maybe_par_iter()
                 .map(|x| {
                     let v = dg.diag(x);
-                    let pairs: FxHashSet<(X, X)> =
-                        v.iter().map(|&((_, y), (_, z))| (y, z)).collect();
-                    (x, v.len(), pairs.len(), x.0 == 0 || dg.check(x))
+                    let unit_first = v.iter().filter(|((b, _), _)| *b == 0).count();
+                    (x, v.len(), unit_first, x.0 == 0 || dg.check(x))
                 })
                 .collect();
+            for &(x, ..) in &sizes {
+                untwisted += dg.untwisted_size(x);
+            }
             for (x, n, p, ok) in sizes {
                 let e = by_stem.entry(2 * x.1.0 - x.0).or_default();
                 e.0 += 1;
@@ -751,6 +754,10 @@ fn main() -> anyhow::Result<()> {
             .collect();
         let t_maps = t0.elapsed();
         let total: usize = by_stem.values().map(|e| e.1).sum();
+        let unit_first: usize = by_stem.values().map(|e| e.2).sum();
+        eprintln!(
+            "diagonal sizes: {total} terms; {unit_first} with coefficient 1 on the first factor; {untwisted} in the free basis y ⊗ w"
+        );
         eprintln!(
             "diagonal through classical degree {top}: {} generators, {bad} fail d Delta = Delta d, {total} terms in {t_diag:.1?}; contraction {} basis elements, {} echelon forms; Lin maps of {} generators: {} terms in {t_maps:.1?}",
             all.len(),
@@ -2230,6 +2237,23 @@ impl<B: Backbone + Sync> Diagonal<'_, '_, B> {
         };
         self.diag.insert(x, Arc::clone(&v));
         v
+    }
+
+    /// The number of terms c (y ⊗ w) of Delta(x) in the free basis y ⊗ w of C ⊗ C, found by
+    /// peeling off the term with the largest coefficient on the first factor.
+    fn untwisted_size(&self, x: X) -> usize {
+        let mut rest: FxHashSet<(ClB, ClB)> = self.diag(x).iter().copied().collect();
+        let mut n = 0;
+        while let Some(&((b, y), w)) = rest.iter().max_by_key(|((b, _), _)| pdeg(*b)) {
+            n += 1;
+            let (r, z) = w;
+            for &(b1, b2) in self.c.splits(b).iter() {
+                for &p in self.c.bmul(b2, r).iter() {
+                    toggle(&mut rest, ((b1, y), (p, z)));
+                }
+            }
+        }
+        n
     }
 
     /// Whether d_⊗ Delta(x) = Delta(d x).
