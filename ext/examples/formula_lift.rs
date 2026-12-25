@@ -444,24 +444,29 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
             .map(|(y, _)| (*y, sums(c, bb, memo, (a - 1, *y))))
             .collect();
         for n in 2..=a as usize {
-            let mut omega: Vec<((i32, u32), (Km, R))> = Vec::new();
-            let mut scratch = Vec::new();
-            for k in 1..n {
-                for (y, op1) in &out[k - 1] {
+            let pairs: Vec<(usize, &((i32, u32), Op))> = (1..n)
+                .flat_map(|k| out[k - 1].iter().map(move |p| (k, p)))
+                .collect();
+            let omega: Vec<((i32, u32), (Km, R))> = pairs
+                .into_maybe_par_iter()
+                .with_max_len(1)
+                .flat_map_iter(|(k, (y, op1))| {
                     let sy = match below.get(y).filter(|_| k == 1) {
                         Some(s) => Arc::clone(s),
                         None => sums(c, bb, memo, (a - k as i32, *y)),
                     };
-                    let Some(level) = sy.get(n - k - 1) else {
-                        continue;
-                    };
-                    for (y2, op2) in level {
-                        scratch.clear();
-                        compose(c, op2, op1, &mut scratch);
-                        omega.extend(scratch.iter().map(|&t| (*y2, t)));
+                    let mut part = Vec::new();
+                    let mut scratch = Vec::new();
+                    if let Some(level) = sy.get(n - k - 1) {
+                        for (y2, op2) in level {
+                            scratch.clear();
+                            compose(c, op2, op1, &mut scratch);
+                            part.extend(scratch.iter().map(|&t| (*y2, t)));
+                        }
                     }
-                }
-            }
+                    part
+                })
+                .collect();
             let hs: Vec<((i32, u32), (Km, R))> = normalize(omega)
                 .into_iter()
                 .filter_map(|(y, (k, b))| Some((y, (h(k)?, b))))
@@ -659,10 +664,19 @@ fn main() -> anyhow::Result<()> {
                 by_a.entry(x.0).or_default().push(x);
             }
             let t = Instant::now();
-            for v in by_a.values() {
-                v.as_slice().into_maybe_par_iter().for_each(|&x| {
-                    sums(&c, &bb, &memo, x);
-                });
+            if std::env::var("LEVELS").is_ok() {
+                for v in by_a.values() {
+                    v.as_slice().into_maybe_par_iter().for_each(|&x| {
+                        sums(&c, &bb, &memo, x);
+                    });
+                }
+            } else {
+                xs.as_slice()
+                    .into_maybe_par_iter()
+                    .with_max_len(1)
+                    .for_each(|&x| {
+                        sums(&c, &bb, &memo, x);
+                    });
             }
             eprintln!("  sums {:.2?}", t.elapsed());
             let t = Instant::now();
@@ -758,21 +772,25 @@ fn main() -> anyhow::Result<()> {
         };
         // By (b2, l, y, a_y), the operations: what a cell does with them is shared.
         let t = Instant::now();
-        type Group = ((R, L), Option<Arc<[u32]>>, Vec<u16>);
+        // By (b2, l), and then by target generator, its block starts and the operations.
+        type Group = ((R, L), Vec<(Arc<[u32]>, Vec<u16>)>);
         let grouped: FxHashMap<X, Vec<Group>> = expanded
             .into_iter()
             .map(|(x, mut v)| {
                 v.sort_unstable_by_key(|&(oi, b2, l, y, ay)| (b2, l, y, ay, oi));
                 let groups = v
-                    .chunk_by(|p, q| (p.1, p.2, p.3, p.4) == (q.1, q.2, q.3, q.4))
-                    .map(|run| {
-                        let offs = index.blocks.get(&(run[0].4, run[0].3)).cloned();
-                        (
-                            (run[0].1, run[0].2),
-                            offs,
-                            run.iter().map(|t| t.0).collect(),
-                        )
+                    .chunk_by(|p, q| (p.1, p.2) == (q.1, q.2))
+                    .map(|op| {
+                        let targets = op
+                            .chunk_by(|p, q| (p.3, p.4) == (q.3, q.4))
+                            .filter_map(|run| {
+                                let offs = index.blocks.get(&(run[0].4, run[0].3))?;
+                                Some((Arc::clone(offs), run.iter().map(|t| t.0).collect()))
+                            })
+                            .collect();
+                        ((op[0].1, op[0].2), targets)
                     })
+                    .filter(|g: &Group| !g.1.is_empty())
                     .collect();
                 (x, groups)
             })
@@ -802,26 +820,20 @@ fn main() -> anyhow::Result<()> {
             .into_maybe_par_iter()
             .map(|(x, cells)| {
                 let groups = &grouped[&x];
-                let mut terms: Vec<(u32, u16)> = Vec::new();
+                let mut terms: Vec<u64> = Vec::new();
+                let mut ids: Vec<u32> = Vec::new();
                 cells
                     .into_iter()
                     .map(|gi| {
                         let k = lean.gens[gi].2;
                         terms.clear();
-                        for ((b2, l), offs, ois) in groups {
-                            let Some(offs) = offs else { continue };
+                        for ((b2, l), targets) in groups {
                             let Some((_, kl)) = kmul(&(0, k), &(0, *l)) else {
                                 continue;
                             };
-                            let mut add = |id: u32| {
-                                if let Some(j) = index.find(offs, id) {
-                                    terms.extend(ois.iter().map(|&oi| (j, oi)));
-                                }
-                            };
+                            ids.clear();
                             if *b2 == 0 {
-                                if let Some(&id) = index.ids.get(&kl) {
-                                    add(id);
-                                }
+                                ids.extend(index.ids.get(&kl).copied());
                             } else {
                                 THREAD_ACTS.with_borrow_mut(|acts| {
                                     let v = acts.entry((*b2, kl)).or_insert_with(|| {
@@ -831,14 +843,27 @@ fn main() -> anyhow::Result<()> {
                                             .filter_map(|k2| index.ids.get(k2).copied())
                                             .collect()
                                     });
-                                    v.iter().for_each(|&id| add(id));
+                                    ids.extend_from_slice(v);
                                 });
+                            }
+                            for (offs, ois) in targets {
+                                for &id in &ids {
+                                    if let Some(j) = index.find(offs, id) {
+                                        let j = (j as u64) << 16;
+                                        terms.extend(ois.iter().map(|&oi| j | oi as u64));
+                                    }
+                                }
                             }
                         }
                         let (dg, wg) = (lean.deg[gi], weights[gi]);
-                        let t2 = std::mem::take(&mut terms);
-                        let t2 = normalize(t2);
-                        let out: Vec<(u32, u16, u8)> = t2
+                        terms.sort_unstable();
+                        let mut odd: Vec<(u32, u16)> = Vec::with_capacity(terms.len());
+                        for run in terms.chunk_by(|a, b| a == b) {
+                            if run.len() % 2 == 1 {
+                                odd.push(((run[0] >> 16) as u32, run[0] as u16));
+                            }
+                        }
+                        let out: Vec<(u32, u16, u8)> = odd
                             .into_iter()
                             .filter_map(|(j, oi)| {
                                 let od = dg - lean.deg[j as usize];
