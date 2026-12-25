@@ -143,6 +143,33 @@ struct Ops {
     numbers: Vec<u32>,
 }
 
+/// A per-thread cache of `T` by `K`, holding plain reference counts.
+type Local<K, T> = std::cell::RefCell<FxHashMap<K, std::rc::Rc<[T]>>>;
+
+/// The value at `key` in the per-thread cache `cache`, filled from `shared` on a miss, so that
+/// hot entries are not reference counted across threads.
+fn local<K: std::hash::Hash + Eq + Copy + 'static, T: Copy + 'static>(
+    cache: &'static std::thread::LocalKey<Local<K, T>>,
+    key: K,
+    shared: impl FnOnce() -> Arc<[T]>,
+) -> std::rc::Rc<[T]> {
+    if let Some(v) = cache.with_borrow(|m| m.get(&key).cloned()) {
+        return v;
+    }
+    let v: std::rc::Rc<[T]> = std::rc::Rc::from(&*shared());
+    cache.with_borrow_mut(|m| m.insert(key, std::rc::Rc::clone(&v)));
+    v
+}
+
+thread_local! {
+    /// [`Ctx::splits`] per thread.
+    static SPLITS: Local<R, (R, R)> = Default::default();
+    /// [`Ctx::star`] per thread.
+    static STAR: Local<(R, Km), Km> = Default::default();
+    /// [`Ctx::wmul`] per thread.
+    static WMUL: Local<(R, R), (u32, R)> = Default::default();
+}
+
 thread_local! {
     /// The action of chi(P(R)) on gamma_K, per thread so that hits touch nothing shared.
     /// Per thread, by the number of (b2, l): the task stamp and the range in the pool.
@@ -150,6 +177,8 @@ thread_local! {
 }
 static GROUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUMS_LOG: std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration, X, usize)>> =
+    std::sync::Mutex::new(Vec::new());
 static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static VISITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -440,29 +469,43 @@ fn h((s, l): Km) -> Option<Km> {
 }
 
 /// Adds op2 after op1 to `out`, unnormalized.
+///
+/// The part not involving the $k_1$ of a term of op1 depends on its $b_1$ alone, so it is formed
+/// and reduced once per $b_1$ and then multiplied by each $k_1$; K is commutative.
 fn compose<B: Backbone + Sync>(
     c: &Ctx<'_, B>,
     op2: &[(Km, R)],
     op1: &[(Km, R)],
     out: &mut Vec<(Km, R)>,
 ) {
-    for &(k1, b1) in op1 {
-        for &(a, rest) in c.splits(b1).iter() {
+    let mut by_b1: Vec<(R, Km)> = op1.iter().map(|&(k1, b1)| (b1, k1)).collect();
+    by_b1.sort_unstable();
+    let mut inner: Vec<(Km, R)> = Vec::new();
+    for run in by_b1.chunk_by(|p, q| p.0 == q.0) {
+        let b1 = run[0].0;
+        inner.clear();
+        for &(a, rest) in local(&SPLITS, b1, || c.splits(b1)).iter() {
             for &(k2, b2) in op2 {
-                let ak2 = c.star(a, k2);
+                let ak2 = local(&STAR, (a, k2), || c.star(a, k2));
                 if ak2.is_empty() {
                     continue;
                 }
                 // sum over the splits of c(bb, d) (c3 e) is the product in A_C.
-                let w = c.wmul(rest, b2);
+                let w = local(&WMUL, (rest, b2), || c.wmul(rest, b2));
                 for k in ak2.iter() {
-                    let Some(k12) = kmul(&k1, k) else { continue };
                     for &(f, p) in w.iter() {
-                        let Some(kk) = kmul(&k12, &(f, L::default())) else {
-                            continue;
-                        };
-                        out.push((kk, p));
+                        if let Some(kk) = kmul(k, &(f, L::default())) {
+                            inner.push((kk, p));
+                        }
                     }
+                }
+            }
+        }
+        let inner = normalize(std::mem::take(&mut inner));
+        for &(_, k1) in run {
+            for &(kk, p) in &inner {
+                if let Some(k) = kmul(&k1, &kk) {
+                    out.push((k, p));
                 }
             }
         }
@@ -481,6 +524,8 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
         return Arc::clone(&v);
     }
     let (a, z) = x;
+    let started = Instant::now();
+    let mut serial = std::time::Duration::ZERO;
     let mut out: Vec<Vec<((i32, u32), Op)>> = Vec::new();
     if a > 0 {
         let mut first: Vec<((i32, u32), (Km, R))> = bb
@@ -523,13 +568,22 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
                     part
                 })
                 .collect();
+            let ts = Instant::now();
+            let n_omega = omega.len();
             let hs: Vec<((i32, u32), (Km, R))> = normalize(omega)
                 .into_iter()
                 .filter_map(|(y, (k, b))| Some((y, (h(k)?, b))))
                 .collect();
             out.push(group(normalize(hs)));
+            serial += ts.elapsed();
+            let _ = n_omega;
         }
     }
+    let terms: usize = out.iter().flatten().map(|(_, o)| o.len()).sum();
+    SUMS_LOG
+        .lock()
+        .unwrap()
+        .push((started.elapsed(), serial, x, terms));
     let v: Sums = Arc::new(out);
     memo.insert(x, Arc::clone(&v));
     v
@@ -748,6 +802,23 @@ fn main() -> anyhow::Result<()> {
                     });
             }
             eprintln!("  sums {:.2?}", t.elapsed());
+            {
+                let mut log = SUMS_LOG.lock().unwrap();
+                log.sort_unstable_by(|p, q| q.0.cmp(&p.0));
+                let total: std::time::Duration = log.iter().map(|e| e.0).sum();
+                let serial: std::time::Duration = log.iter().map(|e| e.1).sum();
+                eprintln!(
+                    "  sums: {} generators, summed time {total:.2?}, of it reducing {serial:.2?}",
+                    log.len()
+                );
+                for e in log.iter().take(6) {
+                    eprintln!(
+                        "    {:.2?} (reducing {:.2?}) {:?} {} terms",
+                        e.0, e.1, e.2, e.3
+                    );
+                }
+                log.clear();
+            }
             let t = Instant::now();
             let out: FxHashMap<X, Vec<Ex>> = xs
                 .into_maybe_par_iter()
@@ -1019,10 +1090,16 @@ fn main() -> anyhow::Result<()> {
         out
     };
     let t0 = Instant::now();
-    let _ = build();
+    let d = build();
     let first = t0.elapsed();
     let t1 = Instant::now();
-    let d = build();
+    // ONCE=1: one build only, for memory.
+    let d = if std::env::var("ONCE").is_ok() {
+        d
+    } else {
+        drop(d);
+        build()
+    };
     eprintln!(
         "build with mu computed: {first:.1?}; again, all mu cached: {:.1?}",
         t1.elapsed()
