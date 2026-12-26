@@ -473,6 +473,87 @@ impl ZarrSaveStore {
         Ok(root.attributes().clone())
     }
 
+    /// The group this store writes in.
+    fn group_path(&self) -> &str {
+        if self.group.is_empty() {
+            "/"
+        } else {
+            &self.group
+        }
+    }
+
+    /// Binds this store's group to `recipe`, the description of everything its data depends on:
+    /// on a group without one it is written, and otherwise it must be the one there, so that data
+    /// made one way is never extended another. The error names the entries that differ.
+    pub fn bind_recipe(&self, recipe: &serde_json::Value) -> anyhow::Result<()> {
+        let group =
+            zarrs::group::Group::open(self.store.clone(), self.group_path()).map_err(zarr_err)?;
+        let mut attrs = group.attributes().clone();
+        if let Some(stored) = attrs.get("recipe") {
+            if stored == recipe {
+                return Ok(());
+            }
+            let (empty, missing) = (serde_json::Map::new(), serde_json::Value::Null);
+            let old = stored.as_object().unwrap_or(&empty);
+            let new = recipe.as_object().unwrap_or(&empty);
+            let mut keys: Vec<&String> = old.keys().chain(new.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            let diff: Vec<String> = keys
+                .into_iter()
+                .filter(|k| old.get(*k) != new.get(*k))
+                .map(|k| {
+                    let (o, n) = (
+                        old.get(k).unwrap_or(&missing),
+                        new.get(k).unwrap_or(&missing),
+                    );
+                    format!("  {k}: stored {o}, this run {n}")
+                })
+                .collect();
+            anyhow::bail!(
+                "the store at {:?} was made with another recipe; refusing to extend it. Use a new \
+                 store, or rerun with the recipe it was made with:\n{}",
+                self.path,
+                diff.join("\n")
+            );
+        }
+        attrs.insert("recipe".into(), recipe.clone());
+        GroupBuilder::new()
+            .attributes(attrs)
+            .build(self.store.clone(), self.group_path())
+            .map_err(zarr_err)?
+            .store_metadata()
+            .map_err(zarr_err)?;
+        Ok(())
+    }
+
+    /// The runs logged by [`Self::log_run`] on this store's group, oldest first.
+    pub fn runs(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let group =
+            zarrs::group::Group::open(self.store.clone(), self.group_path()).map_err(zarr_err)?;
+        Ok(match group.attributes().get("runs") {
+            Some(serde_json::Value::Array(runs)) => runs.clone(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Appends `run` to the runs logged on this store's group.
+    pub fn log_run(&self, run: serde_json::Value) -> anyhow::Result<()> {
+        let group =
+            zarrs::group::Group::open(self.store.clone(), self.group_path()).map_err(zarr_err)?;
+        let mut attrs = group.attributes().clone();
+        let mut runs = self.runs()?;
+        runs.push(run);
+        attrs.insert("runs".into(), runs.into());
+        GroupBuilder::new()
+            .attributes(attrs)
+            .build(self.store.clone(), self.group_path())
+            .map_err(zarr_err)?
+            .store_metadata()
+            .map_err(zarr_err)?;
+        Ok(())
+    }
+
     /// Open a subgroup at `{self.group}/{name}`.
     ///
     /// Shares the same underlying store as `self`. The subgroup's `zarr.json` is created if

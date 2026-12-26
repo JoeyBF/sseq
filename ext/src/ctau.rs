@@ -1508,6 +1508,16 @@ pub struct Sections<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> {
 }
 
 impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> Sections<'a, CC> {
+    /// The resolution whose generators these are sections on.
+    pub fn resolution(&self) -> &'a CC {
+        self.res
+    }
+
+    /// Whether these are the resolution's own quasi-inverses rather than row reductions.
+    pub fn is_native(&self) -> bool {
+        self.native
+    }
+
     /// No sections yet of the differentials of `res`, whose operations `ops` packs.
     pub fn new(res: &'a CC, ops: &'a OpTable) -> Self {
         Self {

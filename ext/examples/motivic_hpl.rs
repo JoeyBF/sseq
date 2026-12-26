@@ -998,6 +998,123 @@ impl Products for LinTimes<'_, '_> {
     fn chosen(&mut self, _: &Factor) {}
 }
 
+/// The format of the products store and the method its data is made by; changed whenever either
+/// is, so that a store is only extended the way it was made.
+const STORE_VERSION: u32 = 1;
+
+/// The highest stem and filtration of the differentials in [`resolution_fingerprint`].
+const FINGERPRINT_STEM: i32 = 20;
+const FINGERPRINT_S: i32 = 4;
+
+/// The sources of the method the products store is made by, which [`code_fingerprint`] hashes.
+const METHOD_SOURCES: [&str; 5] = [
+    include_str!("motivic_hpl.rs"),
+    include_str!("../src/ext_algebra/lin.rs"),
+    include_str!("../src/ctau.rs"),
+    include_str!("../src/ctau_scale.rs"),
+    include_str!("../src/motivic_sphere.rs"),
+];
+
+/// The 64-bit FNV-1a hash of `bytes`, fixed by its definition, unlike the hashers of std.
+fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// A hash of the differentials of `res` through [`FINGERPRINT_STEM`] and [`FINGERPRINT_S`]: two
+/// resolutions of one module, say one minimal and one by Nassau's algorithm, differ in it.
+fn resolution_fingerprint(res: &ext::utils::QueryModuleResolution) -> anyhow::Result<String> {
+    use ext::chain_complex::{ChainComplex, FreeChainComplex};
+    let mut bytes = Vec::new();
+    for s in 1..=FINGERPRINT_S {
+        let d = res.differential(s);
+        for t in s..=s + FINGERPRINT_STEM {
+            for l in 0..res.number_of_gens_in_bidegree(Bidegree::s_t(s, t)) {
+                bytes.extend([s, t, l as i32].map(i32::to_le_bytes).concat());
+                d.output(t, l).to_bytes(&mut bytes)?;
+            }
+        }
+    }
+    Ok(format!("{:016x}", fnv1a(bytes)))
+}
+
+/// A hash of [`METHOD_SOURCES`] without comments or whitespace, so that only changes to the code
+/// itself change it.
+fn code_fingerprint() -> String {
+    let code = METHOD_SOURCES.iter().flat_map(|src| {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace()))
+    });
+    format!("{:016x}", fnv1a(code))
+}
+
+/// Binds `store` to the recipe of this run and logs the run in it. The recipe is everything the
+/// data depends on but the range: the complex, the resolution, the sections, the windows and
+/// [`STORE_VERSION`]; a store made by another is refused. The code must also be that of the last
+/// run logged, unless HPL_STORE_SAME_METHOD=1 vouches that a change leaves the data as it was, which
+/// the log records.
+fn bind_store(
+    options: &Options,
+    sections: &Sections<ext::utils::QueryModuleResolution>,
+    store: &ZarrSaveStore,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        options.max_n >= FINGERPRINT_STEM,
+        "a products store needs the resolution through stem {FINGERPRINT_STEM}"
+    );
+    let saved = ZarrSaveStore::read_root_attributes(&options.save)?;
+    let resolution: serde_json::Map<String, serde_json::Value> = (saved.into_iter())
+        .filter(|(k, _)| ["prime", "algebra_prefix", "module_spec"].contains(&k.as_str()))
+        .collect();
+    let recipe = serde_json::json!({
+        "version": STORE_VERSION,
+        "complex": options.cx.name,
+        "resolution": resolution,
+        "resolution_fingerprint": resolution_fingerprint(sections.resolution())?,
+        "sections": if sections.is_native() { "native" } else { "rref" },
+        "windows": if std::env::var("HPL_LIN_T").is_ok_and(|v| v == "1") { "t" } else { "stems" },
+        "theta_margin": options.margin,
+    });
+    store.bind_recipe(&recipe)?;
+    let code = code_fingerprint();
+    let vouched = std::env::var("HPL_STORE_SAME_METHOD").is_ok_and(|v| v == "1");
+    if let Some(last) = store.runs()?.last()
+        && last["code"] != code.as_str()
+    {
+        anyhow::ensure!(
+            vouched,
+            "the store at {:?} was last extended by other code ({}, commit {}) than this ({code}); \
+             use a new store, or set HPL_STORE_SAME_METHOD=1 if the change leaves the data as it was",
+            store.path(),
+            last["code"],
+            last["commit"],
+        );
+    }
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR")])
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    store.log_run(serde_json::json!({
+        "max_n": options.max_n,
+        "code": code,
+        "commit": git(&["rev-parse", "HEAD"]),
+        "dirty": git(&["status", "--porcelain", "--", "."]).map(|s| !s.is_empty()),
+        "vouched": vouched,
+        "unix_time": since_epoch,
+    }))?;
+    Ok(())
+}
+
 /// The ring $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ by Lin's method through the stem past those
 /// of `options`, checked against [`Multiplier`] on the products by the generators that are not read
 /// off, for the elements of up to `HPL_LIN_CHECK` degrees each.
@@ -1020,6 +1137,7 @@ fn lin_ring<'a, 'b>(
         .map(PathBuf::from)
         .unwrap_or_else(|_| options.out.join("products.zarr"));
     let store = ZarrSaveStore::create(&path)?;
+    bind_store(options, sections, &store)?;
     let mut products = CtauProducts::new(
         (elements, ext, q, bb),
         sections,
