@@ -214,9 +214,10 @@ struct Step<'a> {
     far: FxHashMap<(i32, i32), Arc<Vec<Tower>>>,
 }
 
-/// Whether the coboundaries are reduced a level of the source at a time
+/// Whether callers should reduce the coboundaries a level of the source at a time
 /// ([`Step::reduce_levels`]), building each row only as deep as it is read, rather than built
-/// whole first: `CTAU_BY_LEVELS=1`.
+/// whole first: `CTAU_BY_LEVELS=1`. An export reduces by levels exactly when its tables are
+/// sorted by levels dropped.
 static BY_LEVELS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CTAU_BY_LEVELS").is_ok_and(|v| v == "1"));
 
@@ -235,8 +236,8 @@ static LEVELS_AHEAD: std::sync::LazyLock<u16> = std::sync::LazyLock::new(|| {
 static OWN_FIRST: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("CTAU_OWN_FIRST").map_or(true, |v| v != "0"));
 
-/// Whether the export reduces level by level (`CTAU_BY_LEVELS=1`), and so needs its tables
-/// sorted by levels dropped ([`OpTables::reorder_by_drop`]).
+/// Whether the caller asks for the reduction level by level (`CTAU_BY_LEVELS=1`), by sorting the
+/// tables of its exports by levels dropped ([`OpTables::reorder_by_drop`]).
 pub fn by_levels() -> bool {
     *BY_LEVELS
 }
@@ -403,7 +404,7 @@ impl Step<'_> {
             largest: tgt.dim(),
             ..DualStats::default()
         };
-        let (functionals, rows, pivots) = if *BY_LEVELS {
+        let (functionals, rows, pivots) = if self.tables.is_by_drop() {
             let (functionals, levels) = timed(Phase::Solve, || {
                 self.reduce_levels(&src, &tgt, &is_cleared, &mut stats)
             });
@@ -875,7 +876,7 @@ impl Step<'_> {
             }
             let shift: PackedXi = 1 << j;
             let (rows, built_entries) = timed(Phase::MapBuild, || {
-                if *BY_LEVELS {
+                if self.tables.is_by_drop() {
                     self.map_rows_by_levels(&src, &tgt, shift, &depth)
                 } else {
                     pullback_rows(
@@ -1305,8 +1306,8 @@ pub fn export(
         )),
     };
     anyhow::ensure!(
-        options.products.is_empty() || (matches!(maps, Maps::Products) && *BY_LEVELS),
-        "products by bar cocycles need the sphere alone and CTAU_BY_LEVELS=1"
+        options.products.is_empty() || (matches!(maps, Maps::Products) && tables.is_by_drop()),
+        "products by bar cocycles need the sphere alone and tables sorted by levels dropped"
     );
     anyhow::ensure!(
         options.products.iter().all(|p| p.gamma.degree.a >= 1),
@@ -1338,10 +1339,6 @@ pub fn export(
         towers: FxHashMap::default(),
     };
     let cpu_start = cpu_secs();
-    anyhow::ensure!(
-        *BY_LEVELS == tables.is_by_drop(),
-        "the tables must be sorted by levels dropped exactly when CTAU_BY_LEVELS=1"
-    );
     let min_a = cx.min_a();
     // the lowest source filtration read at weight u
     let a_lo = |u: i32| (2 * u - max_n - 1).max(min_a);

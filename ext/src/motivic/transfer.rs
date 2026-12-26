@@ -488,15 +488,16 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
         }))
     }
 
-    /// The product of the element `x` by a class of $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of
-    /// polynomial degree zero, as elements: `map` takes each tower of the export (by filtration,
+    /// The product of the element `x` by a class of $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ born
+    /// at level `shift`, as elements: `map` takes each tower of the export (by filtration,
     /// weight and number) to the towers whose functionals pulled back along the product contain
-    /// its own, as the export writes products.
+    /// its own, as the export writes products. The product raises the level by `shift`.
     pub fn product(
         &mut self,
         elements: &Elements,
         map: &FxHashMap<(i32, i32, u32), Vec<(i32, i32, u32)>>,
         x: Element,
+        shift: i32,
     ) -> Vec<u32> {
         let (a, u, t, k) = x;
         let source = self.pairing((a, u, k));
@@ -522,13 +523,14 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
         let Some((a2, u2)) = target else {
             return Vec::new();
         };
-        let tgt = self.pairing((a2, u2, k));
+        let k2 = k + shift;
+        let tgt = self.pairing((a2, u2, k2));
         let vals: Vec<bool> = (tgt.alive.iter())
             .map(|&j| values.get(&(j as u32)).copied().unwrap_or(false))
             .collect();
-        self.towers((a2, u2, k), &vals)
+        self.towers((a2, u2, k2), &vals)
             .into_iter()
-            .filter_map(|t2| elements.index(&(a2, u2, t2 as u32, k)))
+            .filter_map(|t2| elements.index(&(a2, u2, t2 as u32, k2)))
             .collect()
     }
 }

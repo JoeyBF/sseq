@@ -11,8 +11,8 @@ use std::{
 use algebra::MilnorAlgebra;
 use anyhow::Context;
 use ext::{
-    ctau::{OpTable, QAlgebra},
-    ctau_dual::{DualOptions, Maps},
+    ctau::{BarComparison, OpTable, QAlgebra, QPoly, Tri},
+    ctau_dual::{BarProduct, DualOptions, Maps},
     ctau_scale::{
         BackboneSource, Complex, OpTables, ScaledExt, StreamedBackbone, needed_operations,
         set_keep_combos,
@@ -21,7 +21,7 @@ use ext::{
     motivic::{
         partial::PartialComplex,
         tensored::theta::Thetas,
-        transfer::{Elements, Transfer},
+        transfer::{Element, Elements, Transfer},
     },
     motivic_sphere::{SavedBackbone, TauExt},
     save::ZarrSaveStore,
@@ -78,6 +78,9 @@ struct Options {
     resume: Option<PathBuf>,
     /// `HPL_D3=<file>`: $\delta_1$ from the `DELTA_OUT` of `motivic_d3_ctau`.
     d3: Option<PathBuf>,
+    /// `HPL_FACTOR_N=<n>` (the largest stem by default): with [`Self::products`], the largest
+    /// stem of the generators that the kernel of $\tau$ is multiplied by.
+    factor_n: i32,
     /// `HPL_PRODUCTS=1`: keeps the tower export in `<out dir>/ctau_export` and writes the
     /// products by $h_1, \dots, h_4$ on the $\tau$-torsion ([`bockstein_h`]).
     products: bool,
@@ -117,6 +120,10 @@ impl Options {
             complex: path("HPL_COMPLEX"),
             resume: path("HPL_RESUME"),
             d3: path("HPL_D3"),
+            factor_n: match std::env::var("HPL_FACTOR_N") {
+                Ok(n) => n.parse()?,
+                Err(_) => max_n,
+            },
             products: std::env::var("HPL_PRODUCTS").is_ok(),
         })
     }
@@ -324,6 +331,64 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("raised {raised} elements for the Bockstein");
                 let homology = complex.homology(options.max_n + 2);
                 bockstein_h(&options, &elements, &complex, &homology, &mut transfer)?;
+                let factors = factors(&elements, &complex, &homology, options.factor_n);
+                let products = bar_products(&q, &bb, &ext, &ops, &options.save, &factors)?;
+                eprintln!(
+                    "{} factors, {} bar cocycles: {:.1?}",
+                    factors.len(),
+                    products.len(),
+                    begin.elapsed()
+                );
+                // The export of products by bar cocycles reduces level by level, which needs its
+                // own tables sorted by levels dropped and holding the letters of the cocycles.
+                let mut shifts = shifts.clone();
+                shifts.extend(
+                    products
+                        .iter()
+                        .flat_map(|p| p.gamma.values.keys().flatten()),
+                );
+                shifts.sort_unstable();
+                shifts.dedup();
+                let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
+                let mut tables = OpTables::new(
+                    &q,
+                    Some(&needed_operations(
+                        bb.operations(ScaledExt::reach(n_e1)),
+                        &shifts,
+                    )),
+                    q_degree,
+                );
+                tables.reorder_by_drop(&q);
+                let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
+                let dir = options.out.join("ctau_products");
+                std::fs::create_dir_all(&dir)?;
+                let (dual, _) = ext::ctau_dual::export(
+                    &q,
+                    &bsource,
+                    &tables,
+                    &options.cx,
+                    n_e1,
+                    &Maps::Products,
+                    &|_| true,
+                    &dir,
+                    &DualOptions {
+                        in_flight: 8,
+                        products,
+                    },
+                )?;
+                eprintln!("product export: {:.1?}", begin.elapsed());
+                let mut transfer =
+                    Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &dual);
+                bockstein_products(
+                    &options,
+                    &dir,
+                    &ext,
+                    &elements,
+                    &complex,
+                    &homology,
+                    &mut transfer,
+                    &factors,
+                )?;
             }
             break;
         }
@@ -449,54 +514,12 @@ fn bockstein_h(
     homology: &TauExt,
     transfer: &mut Transfer<'_, SavedBackbone>,
 ) -> anyhow::Result<()> {
-    use std::io::BufRead;
     let dir = options.out.join("ctau_export");
-    let path = std::fs::read_dir(&dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.to_string_lossy().ends_with("_h.csv"))
-        .context("no h.csv in the tower export")?;
-    let id = |s: &str| -> anyhow::Result<(i32, i32, u32)> {
-        let v: Vec<&str> = s.split('_').collect();
-        Ok((v[0].parse()?, v[1].parse()?, v[2].parse()?))
-    };
-    type Tower = (i32, i32, u32);
-    let mut h: [FxHashMap<Tower, Vec<Tower>>; 5] = Default::default();
-    for line in std::io::BufReader::new(std::fs::File::open(&path)?)
-        .lines()
-        .skip(1)
-    {
-        let line = line?;
-        let mut parts = line.splitn(3, ',');
-        let j: u8 = parts.next().context("j")?.parse()?;
-        let source = id(parts.next().context("source")?)?;
-        let targets = parts.next().unwrap_or("");
-        let v = targets.split(' ').filter(|t| !t.is_empty()).map(id);
-        h[j as usize].insert(source, v.collect::<anyhow::Result<_>>()?);
-    }
-    // ∂ of a sum of elements, as (class, power) sorted, or None if it does not classify.
-    let boundary = |xs: &[u32]| -> Option<Vec<(u32, u32)>> {
-        let Some(&x0) = xs.first() else {
-            return Some(Vec::new());
-        };
-        let mut ys: Vec<u32> = Vec::new();
-        for &x in xs {
-            for &(y, e) in &complex.columns[x as usize] {
-                debug_assert!(e >= 1);
-                ys.push(y);
-            }
-        }
-        ys.sort_unstable();
-        let mut odd = Vec::with_capacity(ys.len());
-        for run in ys.chunk_by(|a, b| a == b) {
-            if run.len() % 2 == 1 {
-                odd.push(run[0]);
-            }
-        }
-        let mut v = homology.classify(&odd, complex.weight[x0 as usize] + 1)?;
-        v.sort_unstable();
-        Some(v)
-    };
+    let maps = read_maps(&export_file(&dir, "_h.csv")?)?;
+    let h: Vec<FxHashMap<Tower, Vec<Tower>>> = (0..5)
+        .map(|j| maps.get(&j.to_string()).cloned().unwrap_or_default())
+        .collect();
+    let boundary = |xs: &[u32]| boundary(complex, homology, xs);
     type Key = (i32, i32, i32, u8);
     // By source tridegree and j: the pairs (∂u, ∂(h_j u)).
     let mut pairs: BTreeMap<Key, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> = BTreeMap::new();
@@ -513,7 +536,7 @@ fn bockstein_h(
             complex.weight[x as usize] + 1,
         );
         for j in 1..=4u8 {
-            let targets = transfer.product(elements, &h[j as usize], (a, u, i, k));
+            let targets = transfer.product(elements, &h[j as usize], (a, u, i, k), 0);
             let Some(dhx) = boundary(&targets) else {
                 unread += 1;
                 continue;
@@ -569,6 +592,301 @@ fn bockstein_h(
     f.flush()?;
     eprintln!(
         "Bockstein h_j products: rank {total_rank} in all, {total_bad} inconsistent, {unread} unread"
+    );
+    Ok(())
+}
+
+/// A tower of an export: filtration, weight and number.
+type Tower = (i32, i32, u32);
+
+/// The file of the export in `dir` whose name ends in `suffix`.
+fn export_file(dir: &Path, suffix: &str) -> anyhow::Result<PathBuf> {
+    std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(suffix))
+        .with_context(|| format!("no {suffix} in {}", dir.display()))
+}
+
+/// The maps of an export file of lines `map,source,targets`, the towers given as `a_u_i` and
+/// the targets separated by spaces: by map, each source tower to its targets.
+fn read_maps(path: &Path) -> anyhow::Result<FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>> {
+    use std::io::BufRead;
+    let id = |s: &str| -> anyhow::Result<Tower> {
+        let v: Vec<&str> = s.split('_').collect();
+        anyhow::ensure!(v.len() == 3, "not a tower id: {s:?}");
+        Ok((v[0].parse()?, v[1].parse()?, v[2].parse()?))
+    };
+    let mut out: FxHashMap<String, FxHashMap<Tower, Vec<Tower>>> = FxHashMap::default();
+    for line in std::io::BufReader::new(std::fs::File::open(path)?)
+        .lines()
+        .skip(1)
+    {
+        let line = line?;
+        let mut parts = line.splitn(3, ',');
+        let map = parts.next().context("map")?.to_string();
+        let source = id(parts.next().context("source")?)?;
+        let targets = parts.next().unwrap_or("");
+        let v = targets.split(' ').filter(|t| !t.is_empty()).map(id);
+        out.entry(map)
+            .or_default()
+            .insert(source, v.collect::<anyhow::Result<_>>()?);
+    }
+    Ok(out)
+}
+
+/// $\partial$ of a sum of elements of one bidegree, as `(class, power)` sorted, or `None` if it
+/// does not classify.
+fn boundary(complex: &PartialComplex, homology: &TauExt, xs: &[u32]) -> Option<Vec<(u32, u32)>> {
+    let Some(&x0) = xs.first() else {
+        return Some(Vec::new());
+    };
+    let mut ys: Vec<u32> = Vec::new();
+    for &x in xs {
+        for &(y, e) in &complex.columns[x as usize] {
+            debug_assert!(e >= 1);
+            ys.push(y);
+        }
+    }
+    ys.sort_unstable();
+    let mut odd = Vec::with_capacity(ys.len());
+    for run in ys.chunk_by(|a, b| a == b) {
+        if run.len() % 2 == 1 {
+            odd.push(run[0]);
+        }
+    }
+    let mut v = homology.classify(&odd, complex.weight[x0 as usize] + 1)?;
+    v.sort_unstable();
+    Some(v)
+}
+
+/// The rank of a list of vectors given by their sorted supports, by elimination on the largest
+/// entry.
+fn rank<T: Ord + Copy>(vectors: impl IntoIterator<Item = Vec<T>>) -> usize {
+    let mut pivots: Vec<BTreeSet<T>> = Vec::new();
+    for v in vectors {
+        let mut r: BTreeSet<T> = v.into_iter().collect();
+        for p in &pivots {
+            if r.contains(p.last().unwrap()) {
+                r = r.symmetric_difference(p).copied().collect();
+            }
+        }
+        if !r.is_empty() {
+            pivots.push(r);
+        }
+    }
+    pivots.len()
+}
+
+/// A generator of $\mathrm{Ext}$ over $A_\mathbb{C}$ as a factor of products, by its number in
+/// [`TauExt::classes`], and its reduction mod $\tau$ as elements of $E_1$: the cells of its
+/// cocycle of its own weight.
+struct Factor {
+    class: u32,
+    reduction: Vec<Element>,
+}
+
+/// The generators of positive filtration and of stem at most `max_n` as factors.
+fn factors(
+    elements: &Elements,
+    complex: &PartialComplex,
+    homology: &TauExt,
+    max_n: i32,
+) -> Vec<Factor> {
+    (homology.classes.iter().zip(0..))
+        .filter(|(c, _)| c.h >= 1 && (0..=max_n).contains(&c.n()))
+        .map(|(c, class)| Factor {
+            class,
+            reduction: (c.rep.iter())
+                .filter(|&&x| complex.weight[x as usize] == c.w)
+                .map(|&x| elements.get(x))
+                .collect(),
+        })
+        .collect()
+}
+
+/// The name an export writes the product by the generator of a tower under.
+fn tower_name((a, u, i): Tower) -> String {
+    format!("{a}_{u}_{i}")
+}
+
+/// The products by the generators of the towers of positive filtration in the reductions of
+/// `factors`, each by its cocycle on the bar resolution, pulled back from the classical
+/// resolution saved at `save`.
+fn bar_products(
+    q: &QAlgebra,
+    bb: &StreamedBackbone,
+    ext: &ScaledExt,
+    ops: &OpTable,
+    save: &Path,
+    factors: &[Factor],
+) -> anyhow::Result<Vec<BarProduct>> {
+    use sseq::coordinates::Bidegree;
+    let towers: BTreeSet<Tower> = (factors.iter())
+        .flat_map(|f| &f.reduction)
+        .filter(|e| e.0 >= 1)
+        .map(|&(a, u, i, _)| (a, u, i))
+        .collect();
+    let Some(max_n) = towers.iter().map(|&(a, u, _)| u - a).max() else {
+        return Ok(Vec::new());
+    };
+    let max_a = towers.iter().map(|t| t.0).max().unwrap();
+    let res = ext::utils::construct_from_save(save)?;
+    res.compute_through_stem(Bidegree::n_s(max_n, max_a));
+    let cmp = BarComparison::new(&res, ops);
+    let mut out = Vec::new();
+    for (a, u, i) in towers {
+        let red = ext.reduced(a, u).unwrap();
+        let space = ext.space(q, bb, a, u);
+        let mut g: FxHashMap<(i32, u32), QPoly> = FxHashMap::default();
+        for &pos in red.generator(i as usize) {
+            let (_, t, x, m, _) = space.decode(q, pos);
+            g.entry((t as i32, x)).or_default().push(m);
+        }
+        let birth = red.tower(i as usize).0 as i32;
+        out.push(BarProduct {
+            name: tower_name((a, u, i)),
+            gamma: cmp.cocycle_of(q, Tri::new(a, u, birth), &g),
+        });
+    }
+    Ok(out)
+}
+
+/// Eliminates pairs $(\partial u, \partial(\beta u))$ on $\partial u$: the dimension of the
+/// span of the $\partial u$, the products left on its pivots, which span the image of the
+/// product on it, and the pairs whose $\partial u$ reduces to zero while the product does not,
+/// which the module identity forbids.
+#[allow(clippy::type_complexity)]
+fn eliminate(
+    pairs: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>,
+) -> (usize, Vec<Vec<(u32, u32)>>, usize) {
+    let mut pivots: Vec<(BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>)> = Vec::new();
+    let mut bad = 0;
+    for (dx, dbx) in pairs {
+        let mut l: BTreeSet<(u32, u32)> = dx.into_iter().collect();
+        let mut r: BTreeSet<(u32, u32)> = dbx.into_iter().collect();
+        for (pl, pr) in &pivots {
+            if l.contains(pl.last().unwrap()) {
+                l = l.symmetric_difference(pl).copied().collect();
+                r = r.symmetric_difference(pr).copied().collect();
+            }
+        }
+        if l.is_empty() {
+            bad += usize::from(!r.is_empty());
+        } else {
+            pivots.push((l, r));
+        }
+    }
+    let kernel = pivots.len();
+    let image = pivots
+        .into_iter()
+        .map(|(_, r)| r.into_iter().collect())
+        .collect();
+    (kernel, image, bad)
+}
+
+/// The products by every generator of `factors` on the kernel of $\tau$, by
+/// $\partial(u) \cdot g = \partial(r(g) \cdot u)$, with $r(g) \cdot u$ the product in
+/// $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ that the export in `dir` wrote. A tower element at
+/// level $k$ is $q_0^{k - b}$ times the one at its birth $b$, so the product by it is that by
+/// the generator from level $k - b$ up; the tower of filtration zero is the unit.
+///
+/// Writes `bockstein_products.csv` as `nf,sf,wf,n,s,w,kernel,rank,inconsistent` by the
+/// tridegree of the factors and that of the kernel of $\tau$: its dimension, the rank of the
+/// products by all the factors there on it, and the inconsistent pairs as in [`eliminate`].
+#[allow(clippy::too_many_arguments)]
+fn bockstein_products(
+    options: &Options,
+    dir: &Path,
+    ext: &ScaledExt,
+    elements: &Elements,
+    complex: &PartialComplex,
+    homology: &TauExt,
+    transfer: &mut Transfer<'_, SavedBackbone>,
+    factors: &[Factor],
+) -> anyhow::Result<()> {
+    let maps = read_maps(&export_file(dir, "_products.csv")?)?;
+    let empty = FxHashMap::default();
+    type Tri3 = (i32, i32, i32);
+    // By factor tridegree and source tridegree: the images, and the inconsistent pairs.
+    let mut images: BTreeMap<(Tri3, Tri3), (usize, Vec<Vec<(u32, u32)>>, usize)> = BTreeMap::new();
+    let mut unread = 0usize;
+    let dxs: Vec<Option<Vec<(u32, u32)>>> = (0..elements.len() as u32)
+        .map(|x| boundary(complex, homology, &[x]))
+        .collect();
+    for f in factors {
+        let c = &homology.classes[f.class as usize];
+        let tf = (c.n(), c.h, c.w);
+        let mut pairs: BTreeMap<Tri3, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> = BTreeMap::new();
+        for x in 0..elements.len() as u32 {
+            let Some(dx) = &dxs[x as usize] else {
+                continue;
+            };
+            let (a, u, i, k) = elements.get(x);
+            let (t, s, w) = (
+                complex.deg[x as usize],
+                complex.hdeg[x as usize] + 1,
+                complex.weight[x as usize] + 1,
+            );
+            if t - s + tf.0 > options.max_n {
+                continue;
+            }
+            let mut targets: Vec<u32> = Vec::new();
+            for &(ae, ue, ie, ke) in &f.reduction {
+                if ae == 0 {
+                    assert_eq!(
+                        (ue, ie),
+                        (0, 0),
+                        "a tower of filtration zero besides the unit"
+                    );
+                    targets.extend(elements.index(&(a, u, i, k + ke)));
+                    continue;
+                }
+                let birth = ext.reduced(ae, ue).unwrap().tower(ie as usize).0 as i32;
+                let map = maps.get(&tower_name((ae, ue, ie))).unwrap_or(&empty);
+                targets.extend(transfer.product(elements, map, (a, u, i, k + ke - birth), birth));
+            }
+            targets.sort_unstable();
+            let mut odd = Vec::with_capacity(targets.len());
+            for run in targets.chunk_by(|p, q| p == q) {
+                if run.len() % 2 == 1 {
+                    odd.push(run[0]);
+                }
+            }
+            let Some(dfx) = boundary(complex, homology, &odd) else {
+                unread += 1;
+                continue;
+            };
+            pairs
+                .entry((t - s, s, w))
+                .or_default()
+                .push((dx.clone(), dfx));
+        }
+        for (ts, list) in pairs {
+            let (kernel, image, bad) = eliminate(list);
+            if kernel == 0 {
+                continue;
+            }
+            let slot = images.entry((tf, ts)).or_insert((kernel, Vec::new(), 0));
+            slot.1.extend(image);
+            slot.2 += bad;
+        }
+    }
+    let out = options.out.join("bockstein_products.csv");
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    writeln!(w, "nf,sf,wf,n,s,w,kernel,rank,inconsistent")?;
+    let (mut total_rank, mut total_bad) = (0usize, 0usize);
+    for (((nf, sf, wf), (n, s, wt)), (kernel, image, bad)) in images {
+        let r = rank(image);
+        writeln!(w, "{nf},{sf},{wf},{n},{s},{wt},{kernel},{r},{bad}")?;
+        total_rank += r;
+        total_bad += bad;
+    }
+    w.flush()?;
+    eprintln!(
+        "Bockstein products by {} factors: rank {total_rank} in all, {total_bad} inconsistent, \
+         {unread} unread",
+        factors.len()
     );
     Ok(())
 }
