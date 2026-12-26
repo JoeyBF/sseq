@@ -1767,16 +1767,16 @@ fn left_factors(r: PackedXi) -> Vec<PackedXi> {
 /// On underlying vector spaces the differential of $P_\bullet \otimes Q$ is $d \otimes 1$, so a
 /// section $\sigma$ of $d$ lifts it: $F_j(z) = (\sigma \otimes 1) F_{j-1}(dz)$ on generators $z$.
 /// A term $\theta y \otimes n$ has weight $|\theta y| - |n|$, and the action only raises the
-/// degree $|\theta y|$ in $P$: so the part of degree at most `max_p` there, the only part a
-/// product in range reads, is lifted alone. Each $F_j$ is lifted when first asked for.
+/// degree $|\theta y|$ in $P$: so $F_j$ is lifted only in the degrees there that a product
+/// reads in $F_j$ or in a component above it. Each $F_j$ is lifted when first asked for.
 pub struct TwistedChainMap {
     /// The filtration and weight of the cocycle.
     a: i32,
     u: i32,
     /// The generators of $P_s$ lifted on are those of degree at most `max_t[s]`.
     max_t: Vec<i32>,
-    /// The highest degree in $P_j$ kept.
-    max_p: i32,
+    /// The highest degree in $P_j$ kept in $F_j$, by `j`.
+    max_p: Vec<i32>,
     /// Each $F_j$, once lifted.
     levels: Vec<std::sync::OnceLock<Level>>,
     /// The terms of each $F_j$ by the generator $y$ they are on, then by operation: each
@@ -1795,16 +1795,15 @@ type ByGenerator = FxHashMap<(i32, u32), Vec<(PackedXi, Vec<((i32, u32), QMono)>
 
 impl TwistedChainMap {
     /// The lift of the cocycle with the values `g` on the generators of $P_a$, by degree and
-    /// index, of weight `u`, through $P_{a + j}$ for `j <= max_j`, on the generators of $P_s$
-    /// of degree at most `max_t[s]`, keeping degrees at most `max_p` in $P_j$: none of it
+    /// index, of weight `u`, for products that read $F_j$ in degrees up to `reads[j]` (none for
+    /// a negative entry), on the generators of $P_s$ of degree at most `max_t[s]`: none of it
     /// lifted yet beyond $F_0$.
     pub fn new<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
         sections: &Sections<CC>,
         (a, u): (i32, i32),
         g: &FxHashMap<(i32, u32), QPoly>,
-        max_j: i32,
         max_t: &[i32],
-        max_p: i32,
+        reads: &[i32],
     ) -> Self {
         let res = sections.res;
         let zero = res.module(0);
@@ -1818,7 +1817,15 @@ impl TwistedChainMap {
                 (key, terms)
             })
             .collect();
-        let count = (max_j + 1).min(max_t.len() as i32 - a).max(1) as usize;
+        // a component is lifted from those below it, so keeps what any above it reads
+        let count = (reads.iter().rposition(|&r| r >= 0).map_or(0, |j| j + 1))
+            .min((max_t.len() as i32 - a).max(0) as usize)
+            .max(1);
+        let mut max_p = reads[..count.min(reads.len())].to_vec();
+        max_p.resize(count, -1);
+        for j in (0..count.saturating_sub(1)).rev() {
+            max_p[j] = max_p[j].max(max_p[j + 1]);
+        }
         let levels: Vec<std::sync::OnceLock<Level>> =
             (0..count).map(|_| Default::default()).collect();
         levels[0].set(first).unwrap();
@@ -1865,7 +1872,8 @@ impl TwistedChainMap {
         q: &QAlgebra,
     ) -> Level {
         use maybe_rayon::prelude::*;
-        let (a, u, max_p, max_t) = (self.a, self.u, self.max_p, &self.max_t);
+        let (a, u, max_t) = (self.a, self.u, &self.max_t);
+        let max_p = self.max_p[j as usize];
         let res = sections.res;
         let s = a + j;
         let (source, below, module) = (res.module(s), res.module(s - 1), res.module(j - 1));

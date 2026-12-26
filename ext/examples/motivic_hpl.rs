@@ -892,20 +892,18 @@ fn lift(
     max_t: &[i32],
     t: Tower,
 ) -> TwistedChainMap {
-    // a product reads degrees up to the weight of the other factor
-    let max_p = (ext.keys().iter())
-        .filter(|k| k.0 >= t.0 && k.1 >= t.1)
-        .map(|k| k.1 - t.1)
-        .max()
-        .unwrap_or(0);
-    TwistedChainMap::new(
-        sections,
-        (t.0, t.1),
-        &cochain(q, bb, ext, t),
-        max_t.len() as i32 - 1 - t.0,
-        max_t,
-        max_p,
-    )
+    // a product with an element of filtration j and weight w reads F_j in degrees up to w
+    let occupied = |(a, u): (i32, i32)| ext.reduced(a, u).is_some_and(|r| !r.towers.is_empty());
+    let mut reads: Vec<i32> = Vec::new();
+    for &(j, w) in ext.keys().iter() {
+        if occupied((j, w)) && occupied((t.0 + j, t.1 + w)) {
+            if reads.len() <= j as usize {
+                reads.resize(j as usize + 1, -1);
+            }
+            reads[j as usize] = reads[j as usize].max(w);
+        }
+    }
+    TwistedChainMap::new(sections, (t.0, t.1), &cochain(q, bb, ext, t), max_t, &reads)
 }
 
 /// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, using that the ring
