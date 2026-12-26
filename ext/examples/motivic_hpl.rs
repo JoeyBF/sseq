@@ -486,15 +486,16 @@ fn report(
 }
 
 /// The elements whose $\partial$ needs more powers of $\tau$ than known, with the power: the
-/// largest order of a class in the bidegree $\partial$ lands in, or the power to which an
-/// undecided one there is known.
+/// largest order of a class in the bidegree $\partial$ lands in, or one more than the power to
+/// which an undecided one there is known.
 fn bockstein_powers(complex: &PartialComplex, homology: &TauExt) -> Vec<(usize, u32)> {
     let mut order: FxHashMap<(i32, i32), u32> = FxHashMap::default();
     for c in &homology.classes {
         let o = match (c.order, c.known) {
             (Some(o), _) => o,
             (None, u32::MAX) => continue,
-            (None, p) => p,
+            // of order above p: its coefficient at τ^p counts, which δ to τ^{p+1} gives
+            (None, p) => p + 1,
         };
         let slot = order.entry((c.h, c.t)).or_default();
         *slot = (*slot).max(o);
