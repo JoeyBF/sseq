@@ -370,10 +370,12 @@ fn main() -> anyhow::Result<()> {
                 )?;
                 let h = read_h(&options.out.join("ctau_export"))?;
                 let mut factors = factors(&elements, &complex, &homology, options.factor_n);
-                // HPL_LEVEL0=1: only the factors reducing mod tau to level 0, the classical classes,
-                // whose chain maps are classical ones; they generate a subring
-                if std::env::var("HPL_LEVEL0").is_ok_and(|v| v == "1") {
-                    factors.retain(|f| f.reduction.iter().all(|e| e.3 == 0));
+                // HPL_MAX_LEVEL=K: only the factors reducing mod tau to levels at most K, which
+                // generate a subring; at level 0 these are classical classes, whose chain maps are
+                // the classical ones, and the chain maps carry more of Q as K grows
+                if let Ok(k) = std::env::var("HPL_MAX_LEVEL") {
+                    let k: i32 = k.parse().context("HPL_MAX_LEVEL is a level")?;
+                    factors.retain(|f| f.reduction.iter().all(|e| e.3 <= k));
                 }
                 let res = ext::utils::construct_from_save(&options.save)?;
                 let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
