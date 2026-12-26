@@ -11,11 +11,11 @@ use std::{
 use algebra::MilnorAlgebra;
 use anyhow::Context;
 use ext::{
-    ctau::{BarComparison, OpTable, QAlgebra, QPoly, Tri},
+    ctau::{BarComparison, ChainMapTerms, OpTable, QAlgebra, QPoly, Tri},
     ctau_dual::{BarProduct, DualOptions, Maps},
     ctau_scale::{
-        BackboneSource, Complex, OpTables, ScaledExt, StreamedBackbone, needed_operations,
-        set_keep_combos,
+        BackboneSource, ChainBackbone, Complex, OpTables, ScaledExt, StreamedBackbone,
+        needed_operations, pullback_column, set_keep_combos,
     },
     koszul_lift::D1Source,
     motivic::{
@@ -345,20 +345,42 @@ fn main() -> anyhow::Result<()> {
                 bockstein_h(&options, &elements, &complex, &homology, &mut transfer)?;
                 let h = read_h(&options.out.join("ctau_export"))?;
                 let factors = factors(&elements, &complex, &homology, options.factor_n);
-                let mut mul = Multiplier::new(&elements, &ext, &mut transfer, &h);
-                mul.decompose(
-                    (factors.iter())
-                        .flat_map(|f| &f.reduction)
-                        .filter(|e| e.0 >= 1)
-                        .map(|&(a, u, i, _)| (a, u, i)),
+                let res = Arc::new(ext::utils::construct_from_save(&options.save)?);
+                let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
+                let classical = std::env::var("HPL_CHAINS")
+                    .map_or(true, |v| v != "0")
+                    .then(|| {
+                        let max_t: Vec<i32> = (0..=max_a).map(&max_t).collect();
+                        let max_n = (0..=max_a).map(|a| max_t[a as usize] - a).max().unwrap();
+                        res.compute_through_stem(sseq::coordinates::Bidegree::n_s(max_n, max_a));
+                        Classical {
+                            res: Arc::clone(&res),
+                            ops: &ops,
+                            max_t,
+                        }
+                    });
+                let mut mul = Multiplier::new(
+                    (&elements, &ext, &q, &bb, &options.cx),
+                    classical,
+                    &mut transfer,
+                    &h,
                 );
+                let reductions: BTreeSet<Tower> = (factors.iter())
+                    .flat_map(|f| &f.reduction)
+                    .filter(|e| e.0 >= 1)
+                    .map(|&(a, u, i, _)| (a, u, i))
+                    .collect();
+                for t in reductions {
+                    mul.decide(t);
+                }
                 let towers = mul.bar_towers();
-                let products = bar_products(&q, &bb, &ext, &ops, &options.save, &towers)?;
+                let products = bar_products(&q, &bb, &ext, &ops, &res, &towers)?;
                 eprintln!(
-                    "{} factors, {} towers, {} by bar cocycles: {:.1?}",
+                    "{} factors, {} towers, {} by bar cocycles, {} by chain maps: {:.1?}",
                     factors.len(),
                     mul.via.len(),
                     products.len(),
+                    mul.chains.len(),
                     begin.elapsed()
                 );
                 // The export of products by bar cocycles reduces level by level, which needs its
@@ -742,13 +764,13 @@ fn tower_name((a, u, i): Tower) -> String {
 }
 
 /// The products by the generators of `towers`, each by its cocycle on the bar resolution,
-/// pulled back from the classical resolution saved at `save`.
+/// pulled back from the classical resolution `res`.
 fn bar_products(
     q: &QAlgebra,
     bb: &StreamedBackbone,
     ext: &ScaledExt,
     ops: &OpTable,
-    save: &Path,
+    res: &ext::utils::QueryModuleResolution,
     towers: &BTreeSet<Tower>,
 ) -> anyhow::Result<Vec<BarProduct>> {
     use sseq::coordinates::Bidegree;
@@ -756,9 +778,8 @@ fn bar_products(
         return Ok(Vec::new());
     };
     let max_a = towers.iter().map(|t| t.0).max().unwrap();
-    let res = ext::utils::construct_from_save(save)?;
     res.compute_through_stem(Bidegree::n_s(max_n, max_a));
-    let cmp = BarComparison::new(&res, ops);
+    let cmp = BarComparison::new(res, ops);
     let mut out = Vec::new();
     for &(a, u, i) in towers {
         let red = ext.reduced(a, u).unwrap();
@@ -903,22 +924,106 @@ fn odd(mut v: Vec<u32>) -> Vec<u32> {
     out
 }
 
+/// What multiplies an element in a term of [`Via::Sum`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Part {
+    /// Nothing: the element is of an older tower of the same filtration, weight and level.
+    Older,
+    /// $h_j$.
+    H(u8),
+    /// The birth element of a tower of [`Via::Chain`].
+    Chain(Tower),
+}
+
 /// How the product by the birth element of a tower of positive filtration is computed.
 enum Via {
     /// By its cocycle on the bar resolution, in the export of [`Multiplier::bar`].
     Bar,
-    /// As $\sum_j h_j z_j + \sum w$, by the `(j, z)` with $j \geq 1$ and the `(0, w)`, with
-    /// the $w$ elements of older towers of the same filtration, weight and level.
-    Sum(Vec<(u8, u32)>),
+    /// Born at level zero, by pulling back along the classical chain map lifting its generator.
+    Chain,
+    /// As the sum of the elements times their parts.
+    Sum(Vec<(Part, u32)>),
 }
 
-/// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, by the $h_j$ of
-/// the tower export and by bar cocycles, using that the ring is commutative: the product by a
-/// birth element that is a sum of multiples of the $h_j$ and of older towers is the sum of the
-/// products by those, and $h_0$ raises the level.
+/// The classical resolution, for the chain maps of [`Via::Chain`], and the range they are
+/// lifted through: the generators of $P_a$ with `a <= max_a` in degrees up to `max_t[a]`.
+struct Classical<'a> {
+    res: Arc<ext::utils::QueryModuleResolution>,
+    ops: &'a OpTable,
+    max_t: Vec<i32>,
+}
+
+impl Classical<'_> {
+    /// The chain map lifting the classical cocycle that is the generator of `(a, u, i)`, born at
+    /// level zero.
+    fn chain_map(
+        &self,
+        q: &QAlgebra,
+        bb: &StreamedBackbone,
+        ext: &ScaledExt,
+        (a, u, i): Tower,
+    ) -> ChainBackbone {
+        use ext::{
+            chain_complex::{ChainComplex, FreeChainComplex},
+            resolution_homomorphism::ResolutionHomomorphism,
+        };
+        use sseq::coordinates::Bidegree;
+        let res = &self.res;
+        let max_a = self.max_t.len() as i32 - 1;
+        let max_n = (0..=max_a)
+            .map(|a| self.max_t[a as usize] - a)
+            .max()
+            .unwrap();
+        let red = ext.reduced(a, u).unwrap();
+        let space = ext.space(q, bb, a, u);
+        let mut class = vec![0u32; res.number_of_gens_in_bidegree(Bidegree::s_t(a, u))];
+        for &pos in red.generator(i as usize) {
+            let (_, t, x, m, _) = space.decode(q, pos);
+            assert!(
+                t as i32 == u && m.iter().all(|&e| e == 0),
+                "a generator born at level zero that is not a classical cocycle"
+            );
+            class[x as usize] ^= 1;
+        }
+        let hom = ResolutionHomomorphism::from_class(
+            String::new(),
+            Arc::clone(res),
+            Arc::clone(res),
+            Bidegree::s_t(a, u),
+            &class,
+        );
+        hom.extend_through_stem(Bidegree::n_s(max_n, max_a));
+        let mut values = FxHashMap::default();
+        for a2 in a..=max_a {
+            let map = hom.get_map(a2);
+            let target = res.module(a2 - a);
+            for t in u.max(a2)..=self.max_t[a2 as usize] {
+                let gens = res.number_of_gens_in_bidegree(Bidegree::s_t(a2, t));
+                let rows = (0..gens)
+                    .map(|l| self.ops.terms(&target, t - u, map.output(t, l).as_slice()))
+                    .collect();
+                values.insert((a2, t), rows);
+            }
+        }
+        ChainBackbone::new(&ChainMapTerms { s: a, t: u, values })
+    }
+}
+
+/// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, using that the ring
+/// is commutative: the birth element of a tower is written where it can be as a sum of $h_j$
+/// times elements, of older towers, and of birth elements of towers of lower weight born at
+/// level zero times elements, and $h_0$ raises the level. A tower born at level zero that is no
+/// such sum multiplies by its classical chain map, any other by its bar cocycle.
 struct Multiplier<'a, 'b> {
     elements: &'a Elements,
     ext: &'a ScaledExt,
+    q: &'a QAlgebra,
+    bb: &'a StreamedBackbone,
+    cx: &'a Complex,
+    /// With `HPL_CHAINS=0`, none: every tower that is no sum of $h_j$ multiples and older
+    /// towers goes by its bar cocycle.
+    classical: Option<Classical<'a>>,
+    chains: FxHashMap<Tower, Arc<ChainBackbone>>,
     /// The transfer that reads the export of the $h_j$, and those products.
     h_transfer: &'a mut Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
@@ -935,16 +1040,28 @@ struct Multiplier<'a, 'b> {
 }
 
 impl<'a, 'b> Multiplier<'a, 'b> {
-    /// A multiplier by the $h_j$ of the export `h_transfer` reads, with no bar products yet.
+    /// A multiplier by the $h_j$ of the export `h_transfer` reads and by the chain maps of
+    /// `classical`, with no bar products yet.
     fn new(
-        elements: &'a Elements,
-        ext: &'a ScaledExt,
+        (elements, ext, q, bb, cx): (
+            &'a Elements,
+            &'a ScaledExt,
+            &'a QAlgebra,
+            &'a StreamedBackbone,
+            &'a Complex,
+        ),
+        classical: Option<Classical<'a>>,
         h_transfer: &'a mut Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
     ) -> Self {
         Self {
             elements,
             ext,
+            q,
+            bb,
+            cx,
+            classical,
+            chains: FxHashMap::default(),
             h_transfer,
             h,
             bar: None,
@@ -976,76 +1093,111 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         self.h_transfer.product(elements, &h[j as usize], e, 0)
     }
 
-    /// Decides [`Via`] for each of `towers` and every tower their sums reach, writing each
-    /// birth element as a sum of $h_j$ times elements and of older towers where it is one.
-    fn decompose(&mut self, towers: impl IntoIterator<Item = Tower>) {
-        let mut todo: Vec<Tower> = towers.into_iter().collect();
-        while let Some(t) = todo.pop() {
-            if self.via.contains_key(&t) {
-                continue;
-            }
-            let (a, u, i) = t;
-            let b = self.birth(t);
-            let target = self.elements.index(&(a, u, i, b)).expect("a birth element");
-            // the span, as reduced vectors with their labels
-            let mut rows: Vec<(BTreeSet<u32>, Vec<(u8, u32)>)> = Vec::new();
-            let add = |rows: &mut Vec<(BTreeSet<u32>, Vec<(u8, u32)>)>, v: Vec<u32>, l| {
-                let mut v: BTreeSet<u32> = v.into_iter().collect();
-                let mut labels = vec![l];
-                for (r, rl) in rows.iter() {
-                    if v.contains(r.last().unwrap()) {
-                        v = v.symmetric_difference(r).copied().collect();
-                        labels.extend(rl.iter().copied());
+    /// The product of the element `x` by a part.
+    fn part_product(&mut self, x: u32, part: Part) -> Vec<u32> {
+        match part {
+            Part::Older => vec![x],
+            Part::H(j) => self.h_product(x, j),
+            Part::Chain(y) => self.by_birth(x, y).to_vec(),
+        }
+    }
+
+    /// Decides [`Via`] for `t` and for every tower its sum reaches.
+    fn decide(&mut self, t: Tower) {
+        if self.via.contains_key(&t) {
+            return;
+        }
+        let (a, u, i) = t;
+        let b = self.birth(t);
+        let target = self.elements.index(&(a, u, i, b)).expect("a birth element");
+        // the towers of lower weight born at level zero that go by chain maps
+        let mut chains = Vec::new();
+        if self.classical.is_some() {
+            let keys: Vec<(i32, i32)> = (self.ext.keys().iter())
+                .copied()
+                .filter(|&(ay, uy)| (1..a).contains(&ay) && uy < u)
+                .collect();
+            for (ay, uy) in keys {
+                for iy in 0..self.ext.reduced(ay, uy).unwrap().towers.len() as u32 {
+                    let y = (ay, uy, iy);
+                    if self.birth(y) == 0 {
+                        self.decide(y);
+                        if matches!(self.via[&y], Via::Chain) {
+                            chains.push(y);
+                        }
                     }
                 }
-                if !v.is_empty() {
-                    rows.push((v, labels));
-                }
-            };
-            for w in self.at(a, u, b) {
-                let (_, _, iw, _) = self.elements.get(w);
-                if self.birth((a, u, iw)) < b {
-                    add(&mut rows, vec![w], (0, w));
-                }
             }
-            for j in 1..self.h.len() as u8 {
-                let (a1, u1) = (a - 1, u - (1 << (j - 1)));
-                if a1 < 0 || u1 < 0 {
-                    continue;
-                }
-                for z in self.at(a1, u1, b) {
-                    let v = self.h_product(z, j);
-                    add(&mut rows, v, (j, z));
-                }
-            }
-            let mut v = BTreeSet::from([target]);
-            let mut labels = Vec::new();
-            for (r, rl) in &rows {
+        }
+        // the span, as reduced vectors with their labels
+        let mut rows: Vec<(BTreeSet<u32>, Vec<(Part, u32)>)> = Vec::new();
+        let add = |rows: &mut Vec<(BTreeSet<u32>, Vec<(Part, u32)>)>, v: Vec<u32>, l| {
+            let mut v: BTreeSet<u32> = v.into_iter().collect();
+            let mut labels = vec![l];
+            for (r, rl) in rows.iter() {
                 if v.contains(r.last().unwrap()) {
                     v = v.symmetric_difference(r).copied().collect();
                     labels.extend(rl.iter().copied());
                 }
             }
             if !v.is_empty() {
-                self.via.insert(t, Via::Bar);
+                rows.push((v, labels));
+            }
+        };
+        for w in self.at(a, u, b) {
+            let (_, _, iw, _) = self.elements.get(w);
+            if self.birth((a, u, iw)) < b {
+                add(&mut rows, vec![w], (Part::Older, w));
+            }
+        }
+        for j in 1..self.h.len() as u8 {
+            let (a1, u1) = (a - 1, u - (1 << (j - 1)));
+            if a1 < 0 || u1 < 0 {
                 continue;
             }
-            // labels that occur an even number of times cancel
-            labels.sort_unstable();
-            let mut sum = Vec::new();
-            for run in labels.chunk_by(|p, q| p == q) {
-                if run.len() % 2 == 1 {
-                    sum.push(run[0]);
-                }
+            for z in self.at(a1, u1, b) {
+                let v = self.h_product(z, j);
+                add(&mut rows, v, (Part::H(j), z));
             }
-            for &(_, z) in &sum {
-                let (az, uz, iz, _) = self.elements.get(z);
-                if az >= 1 {
-                    todo.push((az, uz, iz));
-                }
-            }
-            self.via.insert(t, Via::Sum(sum));
         }
+        for y in chains {
+            for z in self.at(a - y.0, u - y.1, b) {
+                let v = self.by_birth(z, y).to_vec();
+                add(&mut rows, v, (Part::Chain(y), z));
+            }
+        }
+        let mut v = BTreeSet::from([target]);
+        let mut labels = Vec::new();
+        for (r, rl) in &rows {
+            if v.contains(r.last().unwrap()) {
+                v = v.symmetric_difference(r).copied().collect();
+                labels.extend(rl.iter().copied());
+            }
+        }
+        if !v.is_empty() {
+            let via = if b == 0 && self.classical.is_some() {
+                Via::Chain
+            } else {
+                Via::Bar
+            };
+            self.via.insert(t, via);
+            return;
+        }
+        // labels that occur an even number of times cancel
+        labels.sort_unstable();
+        let mut sum = Vec::new();
+        for run in labels.chunk_by(|p, q| p == q) {
+            if run.len() % 2 == 1 {
+                sum.push(run[0]);
+            }
+        }
+        for &(_, z) in &sum {
+            let (az, uz, iz, _) = self.elements.get(z);
+            if az >= 1 {
+                self.decide((az, uz, iz));
+            }
+        }
+        self.via.insert(t, Via::Sum(sum));
     }
 
     /// The towers whose products need a bar cocycle.
@@ -1086,7 +1238,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         if let Some(hit) = self.memo.get(&(x, t)) {
             return Arc::clone(hit);
         }
-        let out = match self.via.get(&t).expect("a tower not decomposed") {
+        let out = match self.via.get(&t).expect("a tower not decided") {
             Via::Bar => {
                 let b = self.birth(t);
                 let Self {
@@ -1099,16 +1251,30 @@ impl<'a, 'b> Multiplier<'a, 'b> {
                 let map = maps.get(&tower_name(t)).unwrap_or(empty);
                 transfer.product(elements, map, elements.get(x), b)
             }
+            Via::Chain => {
+                let (q, bb, cx, ext) = (self.q, self.bb, self.cx, self.ext);
+                if !self.chains.contains_key(&t) {
+                    let classical = self.classical.as_ref().unwrap();
+                    let chain = classical.chain_map(q, bb, ext, t);
+                    self.chains.insert(t, Arc::new(chain));
+                }
+                let chain = Arc::clone(&self.chains[&t]);
+                let (a, u, i, k) = self.elements.get(x);
+                let src = ext.space(q, bb, a, u);
+                let tgt = ext.space(q, bb, a + t.0, u + t.1);
+                let mut cocycle = Vec::new();
+                for &pos in ext.reduced(a, u).unwrap().generator(i as usize) {
+                    pullback_column(q, &*chain, cx, &src, &tgt, pos, 0, &mut cocycle);
+                }
+                let elements = self.elements;
+                self.h_transfer
+                    .classify(elements, (a + t.0, u + t.1, k), &odd(cocycle))
+            }
             Via::Sum(sum) => {
                 let mut out = Vec::new();
-                for (j, z) in sum.clone() {
-                    let xz = self.mul(x, z);
-                    if j == 0 {
-                        out.extend(xz);
-                    } else {
-                        for y in xz {
-                            out.extend(self.h_product(y, j));
-                        }
+                for (part, z) in sum.clone() {
+                    for y in self.mul(x, z) {
+                        out.extend(self.part_product(y, part));
                     }
                 }
                 odd(out)

@@ -488,6 +488,29 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
         }))
     }
 
+    /// The elements whose sum is the class of the cocycle with the positions `cocycle` of the
+    /// space at filtration `a` and weight `u`, read at level `k`: the values of the functionals
+    /// alive there on it, taken to towers. Positions above level `k` are zero there.
+    pub fn classify(&mut self, elements: &Elements, (a, u, k): Key, cocycle: &[u32]) -> Vec<u32> {
+        if self.ext.reduced(a, u).is_none_or(|r| r.towers.is_empty()) {
+            return Vec::new();
+        }
+        let space = self.ext.space(self.q, self.bb, a, u);
+        let set: rustc_hash::FxHashSet<u32> = (cocycle.iter())
+            .copied()
+            .filter(|&p| space.level(p) as i32 <= k)
+            .collect();
+        let basis = self.pairing((a, u, k));
+        let funcs = self.dual.towers_at(a, u);
+        let vals: Vec<bool> = (basis.alive.iter())
+            .map(|&j| funcs[j].psi().iter().filter(|p| set.contains(p)).count() % 2 == 1)
+            .collect();
+        self.towers((a, u, k), &vals)
+            .into_iter()
+            .filter_map(|t| elements.index(&(a, u, t as u32, k)))
+            .collect()
+    }
+
     /// The product of the element `x` by a class of $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ born
     /// at level `shift`, as elements: `map` takes each tower of the export (by filtration,
     /// weight and number) to the towers whose functionals pulled back along the product contain
