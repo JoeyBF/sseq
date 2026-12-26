@@ -28,6 +28,9 @@ use ext::{
 };
 use rustc_hash::FxHashMap;
 
+/// A concurrent map hashed with Fx.
+type DashMap<K, V> = dashmap::DashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
+
 /// The resident memory of this process, in GB.
 fn rss_gb() -> f64 {
     let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
@@ -372,7 +375,7 @@ fn main() -> anyhow::Result<()> {
                         &sections,
                         max_t.into(),
                         scope,
-                        &mut transfer,
+                        &transfer,
                         &h,
                     );
                     for &t in &reductions {
@@ -384,9 +387,7 @@ fn main() -> anyhow::Result<()> {
                         mul.chains.len(),
                         begin.elapsed()
                     );
-                    bockstein_products(
-                        &options, &elements, &complex, &homology, &mut mul, &factors,
-                    )?;
+                    bockstein_products(&options, &elements, &complex, &homology, &mul, &factors)?;
                     eprintln!(
                         "{} factors, {} towers, {} by chain maps: {:.1?}",
                         factors.len(),
@@ -783,50 +784,67 @@ fn bockstein_products(
     elements: &Elements,
     complex: &PartialComplex,
     homology: &TauExt,
-    mul: &mut Multiplier,
+    mul: &Multiplier,
     factors: &[Factor],
 ) -> anyhow::Result<()> {
     type Tri3 = (i32, i32, i32);
     // By factor tridegree and source tridegree: the images, and the inconsistent pairs.
-    let mut images: BTreeMap<(Tri3, Tri3), (usize, Vec<Vec<(u32, u32)>>, usize)> = BTreeMap::new();
-    let mut unread = 0usize;
     let dxs: Vec<Option<Vec<(u32, u32)>>> = (0..elements.len() as u32)
         .map(|x| boundary(complex, homology, &[x]))
         .collect();
-    for f in factors {
-        let c = &homology.classes[f.class as usize];
-        let tf = (c.n(), c.h, c.w);
-        let mut pairs: BTreeMap<Tri3, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> = BTreeMap::new();
-        for x in 0..elements.len() as u32 {
-            let Some(dx) = &dxs[x as usize] else {
-                continue;
-            };
-            let (t, s, w) = (
-                complex.deg[x as usize],
-                complex.hdeg[x as usize] + 1,
-                complex.weight[x as usize] + 1,
-            );
-            if t - s + tf.0 > options.max_n {
-                continue;
+    use maybe_rayon::prelude::*;
+    // each factor on its own: its images by source tridegree, and the sources unread
+    #[allow(clippy::type_complexity)]
+    let by_factor: Vec<(Tri3, Vec<(Tri3, usize, Vec<Vec<(u32, u32)>>, usize)>, usize)> = factors
+        .iter()
+        .collect::<Vec<_>>()
+        .into_maybe_par_iter()
+        .map(|f| {
+            let c = &homology.classes[f.class as usize];
+            let tf = (c.n(), c.h, c.w);
+            let mut unread = 0;
+            let mut pairs: BTreeMap<Tri3, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> =
+                BTreeMap::new();
+            for x in 0..elements.len() as u32 {
+                let Some(dx) = &dxs[x as usize] else {
+                    continue;
+                };
+                let (t, s, w) = (
+                    complex.deg[x as usize],
+                    complex.hdeg[x as usize] + 1,
+                    complex.weight[x as usize] + 1,
+                );
+                if t - s + tf.0 > options.max_n {
+                    continue;
+                }
+                let mut targets: Vec<u32> = Vec::new();
+                for e in &f.reduction {
+                    targets.extend(mul.mul(x, elements.index(e).unwrap()));
+                }
+                let Some(dfx) = boundary(complex, homology, &odd(targets)) else {
+                    unread += 1;
+                    continue;
+                };
+                pairs
+                    .entry((t - s, s, w))
+                    .or_default()
+                    .push((dx.clone(), dfx));
             }
-            let mut targets: Vec<u32> = Vec::new();
-            for e in &f.reduction {
-                targets.extend(mul.mul(x, elements.index(e).unwrap()));
-            }
-            let Some(dfx) = boundary(complex, homology, &odd(targets)) else {
-                unread += 1;
-                continue;
-            };
-            pairs
-                .entry((t - s, s, w))
-                .or_default()
-                .push((dx.clone(), dfx));
-        }
-        for (ts, list) in pairs {
-            let (kernel, image, bad) = eliminate(list);
-            if kernel == 0 {
-                continue;
-            }
+            let images = (pairs.into_iter())
+                .map(|(ts, list)| {
+                    let (kernel, image, bad) = eliminate(list);
+                    (ts, kernel, image, bad)
+                })
+                .filter(|x| x.1 > 0)
+                .collect();
+            (tf, images, unread)
+        })
+        .collect();
+    let mut images: BTreeMap<(Tri3, Tri3), (usize, Vec<Vec<(u32, u32)>>, usize)> = BTreeMap::new();
+    let mut unread = 0usize;
+    for (tf, list, u) in by_factor {
+        unread += u;
+        for (ts, kernel, image, bad) in list {
             let slot = images.entry((tf, ts)).or_insert((kernel, Vec::new(), 0));
             slot.1.extend(image);
             slot.2 += bad;
@@ -923,12 +941,12 @@ struct Multiplier<'a, 'b, 's> {
     /// lifts the components it needs that are not yet.
     scope: &'s maybe_rayon::Scope<'a>,
     /// The transfer that reads the export of the $h_j$, and those products.
-    h_transfer: &'a mut Transfer<'b, SavedBackbone>,
+    h_transfer: &'a Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
     chains: FxHashMap<Tower, Arc<TwistedChainMap>>,
     via: FxHashMap<Tower, Via>,
     /// The products of elements by birth elements of towers.
-    memo: FxHashMap<(u32, Tower), Arc<Vec<u32>>>,
+    memo: DashMap<(u32, Tower), Arc<Vec<u32>>>,
 }
 
 impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
@@ -944,7 +962,7 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
         sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
         max_t: Arc<[i32]>,
         scope: &'s maybe_rayon::Scope<'a>,
-        h_transfer: &'a mut Transfer<'b, SavedBackbone>,
+        h_transfer: &'a Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
     ) -> Self {
         Self {
@@ -959,7 +977,7 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
             h,
             chains: FxHashMap::default(),
             via: FxHashMap::default(),
-            memo: FxHashMap::default(),
+            memo: DashMap::default(),
         }
     }
 
@@ -979,14 +997,14 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
     }
 
     /// The product of `x` by $h_j$.
-    fn h_product(&mut self, x: u32, j: u8) -> Vec<u32> {
+    fn h_product(&self, x: u32, j: u8) -> Vec<u32> {
         let (elements, h) = (self.elements, self.h);
         let e = elements.get(x);
         self.h_transfer.product(elements, &h[j as usize], e, 0)
     }
 
     /// The product of the element `x` by a part.
-    fn part_product(&mut self, x: u32, part: Part) -> Vec<u32> {
+    fn part_product(&self, x: u32, part: Part) -> Vec<u32> {
         match part {
             Part::Older => vec![x],
             Part::H(j) => self.h_product(x, j),
@@ -1082,7 +1100,7 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
     }
 
     /// The product of the elements `x` and `e`, as elements.
-    fn mul(&mut self, x: u32, e: u32) -> Vec<u32> {
+    fn mul(&self, x: u32, e: u32) -> Vec<u32> {
         let (a, u, i, k) = self.elements.get(x);
         let (ae, ue, ie, ke) = self.elements.get(e);
         if ae == 0 {
@@ -1107,9 +1125,9 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
     }
 
     /// The product of `x` by the birth element of `t`.
-    fn by_birth(&mut self, x: u32, t: Tower) -> Arc<Vec<u32>> {
+    fn by_birth(&self, x: u32, t: Tower) -> Arc<Vec<u32>> {
         if let Some(hit) = self.memo.get(&(x, t)) {
-            return Arc::clone(hit);
+            return Arc::clone(&hit);
         }
         let out = match self.via.get(&t).expect("a tower not decided") {
             Via::Chain => {

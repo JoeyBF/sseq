@@ -118,7 +118,7 @@ pub struct Transfer<'a, B> {
     swept: FxHashMap<(Key, u32), Swept>,
     /// At a key: the functionals alive there, the tower of each, their matrix on the tower
     /// generators and its inverse.
-    basis: FxHashMap<Key, Arc<Pairing>>,
+    basis: DashMap<Key, Arc<Pairing>>,
     /// Coordinates pushed, and coordinates $h^T$ produced.
     pushed: usize,
     transposed: usize,
@@ -434,7 +434,7 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     /// The towers of `key` whose coordinates sum to the functional values `vals`, given in the
     /// order of the functionals alive there: they are dual to the towers only up to a
     /// unitriangular change of basis, as in motivic_d3_ctau's DELTA_OUT.
-    fn towers(&mut self, key: Key, vals: &[bool]) -> Vec<usize> {
+    fn towers(&self, key: Key, vals: &[bool]) -> Vec<usize> {
         let basis = self.pairing(key);
         assert_eq!(basis.inverse.len(), vals.len());
         (basis.inverse.iter().enumerate())
@@ -444,10 +444,13 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     }
 
     /// The functionals alive at `key` and how they pair with the towers there.
-    fn pairing(&mut self, key: Key) -> Arc<Pairing> {
+    fn pairing(&self, key: Key) -> Arc<Pairing> {
         let (ta, tu, tk) = key;
         let (q, bb, ext, dual) = (self.q, self.bb, self.ext, self.dual);
-        Arc::clone(self.basis.entry(key).or_insert_with(|| {
+        if let Some(hit) = self.basis.get(&key) {
+            return Arc::clone(&hit);
+        }
+        Arc::clone(&self.basis.entry(key).or_insert_with(|| {
             let tspace = ext.space(q, bb, ta, tu);
             let funcs = dual.towers_at(ta, tu);
             let alive: Vec<usize> = (0..funcs.len())
@@ -491,7 +494,7 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     /// The elements whose sum is the class of the cocycle with the positions `cocycle` of the
     /// space at filtration `a` and weight `u`, read at level `k`: the values of the functionals
     /// alive there on it, taken to towers. Positions above level `k` are zero there.
-    pub fn classify(&mut self, elements: &Elements, (a, u, k): Key, cocycle: &[u32]) -> Vec<u32> {
+    pub fn classify(&self, elements: &Elements, (a, u, k): Key, cocycle: &[u32]) -> Vec<u32> {
         if self.ext.reduced(a, u).is_none_or(|r| r.towers.is_empty()) {
             return Vec::new();
         }
@@ -516,7 +519,7 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     /// weight and number) to the towers whose functionals pulled back along the product contain
     /// its own, as the export writes products. The product raises the level by `shift`.
     pub fn product(
-        &mut self,
+        &self,
         elements: &Elements,
         map: &FxHashMap<(i32, i32, u32), Vec<(i32, i32, u32)>>,
         x: Element,
