@@ -695,6 +695,8 @@ pub struct Term {
 pub struct OpTable {
     algebra: Arc<MilnorAlgebra>,
     packed: DashMap<(i32, usize), PackedXi>,
+    /// The inverse of `packed`, filled as asked.
+    indices: DashMap<PackedXi, (i32, usize)>,
 }
 
 impl OpTable {
@@ -703,6 +705,7 @@ impl OpTable {
         Self {
             algebra,
             packed: DashMap::default(),
+            indices: DashMap::default(),
         }
     }
 
@@ -724,6 +727,10 @@ impl OpTable {
 
     /// The index of $P(R)$ in its degree.
     pub fn index(&self, r: PackedXi) -> (i32, usize) {
+        // as for `pack`: computing the basis takes locks even when it is there
+        if let Some(hit) = self.indices.get(&r) {
+            return *hit;
+        }
         let degree = xi_degree(r);
         self.algebra.compute_basis(degree);
         let idx = self.algebra.basis_element_to_index(&MilnorBasisElement {
@@ -731,6 +738,7 @@ impl OpTable {
             p_part: PPart::from_slice(&unpack(r)),
             degree,
         });
+        self.indices.insert(r, (degree, idx));
         (degree, idx)
     }
 

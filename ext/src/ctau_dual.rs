@@ -75,6 +75,21 @@ impl Exported {
     pub fn towers_at(&self, a: i32, u: i32) -> &[Tower] {
         self.towers.get(&(a, u)).map_or(&[], |t| t.as_slice())
     }
+
+    /// Whether `other` has the same towers, with the same functionals: then the maps either
+    /// export writes are in the same numbering.
+    pub fn same_towers(&self, other: &Self) -> bool {
+        let nonempty = |e: &Self| e.towers.values().filter(|t| !t.is_empty()).count();
+        nonempty(self) == nonempty(other)
+            && self.towers.iter().all(|(&(a, u), mine)| {
+                let theirs = other.towers_at(a, u);
+                mine.len() == theirs.len()
+                    && mine
+                        .iter()
+                        .zip(theirs)
+                        .all(|(x, y)| x.psi == y.psi && x.death == y.death)
+            })
+    }
 }
 
 /// The maps an export computes.

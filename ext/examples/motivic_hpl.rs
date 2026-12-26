@@ -28,6 +28,12 @@ use ext::{
 };
 use rustc_hash::FxHashMap;
 
+/// The weight below which the factors' towers are decided in the first round of bar exports.
+const FIRST_ROUND_END: i32 = 4;
+
+/// Each round of bar exports reaches `1 / ROUND_GROWTH_DIVISOR` further in weight than the last.
+const ROUND_GROWTH_DIVISOR: i32 = 2;
+
 /// The resident memory of this process, in GB.
 fn rss_gb() -> f64 {
     let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
@@ -359,77 +365,102 @@ fn main() -> anyhow::Result<()> {
                             max_t,
                         }
                     });
+                let mut reductions: Vec<Tower> = (factors.iter())
+                    .flat_map(|f| &f.reduction)
+                    .filter(|e| e.0 >= 1)
+                    .map(|&(a, u, i, _)| (a, u, i))
+                    .collect::<BTreeSet<Tower>>()
+                    .into_iter()
+                    .collect();
+                reductions.sort_by_key(|t| (t.1, t.0, t.2));
+                let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
+                // An export of products by bar cocycles reduces level by level, which needs its
+                // own tables sorted by levels dropped and holding the letters of the cocycles.
+                let export = |round: usize, products: Vec<BarProduct>| {
+                    let mut shifts = shifts.clone();
+                    shifts.extend(
+                        products
+                            .iter()
+                            .flat_map(|p| p.gamma.values.keys().flatten()),
+                    );
+                    shifts.sort_unstable();
+                    shifts.dedup();
+                    let mut tables = OpTables::new(
+                        &q,
+                        Some(&needed_operations(
+                            bb.operations(ScaledExt::reach(n_e1)),
+                            &shifts,
+                        )),
+                        q_degree,
+                    );
+                    tables.reorder_by_drop(&q);
+                    let dir = options.out.join(format!("ctau_products_{round}"));
+                    std::fs::create_dir_all(&dir)?;
+                    let (dual, _) = ext::ctau_dual::export(
+                        &q,
+                        &bsource,
+                        &tables,
+                        &options.cx,
+                        n_e1,
+                        &Maps::Products,
+                        &|_| true,
+                        &dir,
+                        &DualOptions {
+                            in_flight: 8,
+                            products,
+                            max_h: h_count,
+                        },
+                    )?;
+                    anyhow::Ok((dual, dir))
+                };
+                let (base, _) = export(0, Vec::new())?;
+                let mut bar_transfer =
+                    Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &base);
                 let mut mul = Multiplier::new(
                     (&elements, &ext, &q, &bb, &options.cx),
                     classical,
                     &mut transfer,
                     &h,
+                    &mut bar_transfer,
                 );
-                let reductions: BTreeSet<Tower> = (factors.iter())
-                    .flat_map(|f| &f.reduction)
-                    .filter(|e| e.0 >= 1)
-                    .map(|&(a, u, i, _)| (a, u, i))
-                    .collect();
-                for t in reductions {
-                    mul.decide(t);
+                // Rounds by weight: a product by a bar cocycle is known from the round after its
+                // export, so the towers of a round can be written with those of earlier rounds.
+                // Wider rounds take fewer exports and leave more towers to bar cocycles.
+                let (mut end, mut round, mut next) = (FIRST_ROUND_END, 1, 0);
+                while next < reductions.len() {
+                    while next < reductions.len() && reductions[next].1 < end {
+                        mul.decide(reductions[next]);
+                        next += 1;
+                    }
+                    let towers = mul.pending_bar();
+                    if !towers.is_empty() {
+                        let products = bar_products(&q, &bb, &ext, &ops, &res, &towers)?;
+                        let (dual, dir) = export(round, products)?;
+                        anyhow::ensure!(
+                            dual.same_towers(&base),
+                            "an export of bar products found other towers"
+                        );
+                        mul.add_bar(&towers, read_maps(&export_file(&dir, "_products.csv")?)?);
+                        eprintln!(
+                            "round {round}: weights below {end}, bar cocycles of {:?} \
+                             (filtration, weight, birth): {:.1?}",
+                            (towers.iter())
+                                .map(|&t| (t.0, t.1, mul.birth(t)))
+                                .collect::<Vec<_>>(),
+                            begin.elapsed()
+                        );
+                        round += 1;
+                    }
+                    end += (end + ROUND_GROWTH_DIVISOR - 1) / ROUND_GROWTH_DIVISOR;
                 }
-                let towers = mul.bar_towers();
-                let products = bar_products(&q, &bb, &ext, &ops, &res, &towers)?;
                 eprintln!(
                     "{} factors, {} towers, {} by bar cocycles, {} by chain maps: {:.1?}",
                     factors.len(),
                     mul.via.len(),
-                    products.len(),
+                    mul.exported.len(),
                     mul.chains.len(),
                     begin.elapsed()
                 );
-                // The export of products by bar cocycles reduces level by level, which needs its
-                // own tables sorted by levels dropped and holding the letters of the cocycles.
-                let mut shifts = shifts.clone();
-                shifts.extend(
-                    products
-                        .iter()
-                        .flat_map(|p| p.gamma.values.keys().flatten()),
-                );
-                shifts.sort_unstable();
-                shifts.dedup();
-                let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
-                let mut tables = OpTables::new(
-                    &q,
-                    Some(&needed_operations(
-                        bb.operations(ScaledExt::reach(n_e1)),
-                        &shifts,
-                    )),
-                    q_degree,
-                );
-                tables.reorder_by_drop(&q);
-                let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
-                let dir = options.out.join("ctau_products");
-                std::fs::create_dir_all(&dir)?;
-                let (dual, _) = ext::ctau_dual::export(
-                    &q,
-                    &bsource,
-                    &tables,
-                    &options.cx,
-                    n_e1,
-                    &Maps::Products,
-                    &|_| true,
-                    &dir,
-                    &DualOptions {
-                        in_flight: 8,
-                        products,
-                        max_h: h_count,
-                    },
-                )?;
-                eprintln!("product export: {:.1?}", begin.elapsed());
-                let mut bar_transfer =
-                    Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &dual);
-                let maps = if towers.is_empty() {
-                    FxHashMap::default()
-                } else {
-                    read_maps(&export_file(&dir, "_products.csv")?)?
-                };
-                mul.bar = Some((&mut bar_transfer, maps));
                 bockstein_products(&options, &elements, &complex, &homology, &mut mul, &factors)?;
                 eprintln!("products: {:.1?}", begin.elapsed());
             }
@@ -931,8 +962,9 @@ enum Part {
     Older,
     /// $h_j$.
     H(u8),
-    /// The birth element of a tower of [`Via::Chain`].
-    Chain(Tower),
+    /// The birth element of a tower whose products are known: of [`Via::Chain`], or of
+    /// [`Via::Bar`] and exported.
+    Tower(Tower),
 }
 
 /// How the product by the birth element of a tower of positive filtration is computed.
@@ -1011,9 +1043,9 @@ impl Classical<'_> {
 
 /// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, using that the ring
 /// is commutative: the birth element of a tower is written where it can be as a sum of $h_j$
-/// times elements, of older towers, and of birth elements of towers of lower weight born at
-/// level zero times elements, and $h_0$ raises the level. A tower born at level zero that is no
-/// such sum multiplies by its classical chain map, any other by its bar cocycle.
+/// times elements, of older towers, and of birth elements of towers of lower weight whose
+/// products are known times elements, and $h_0$ raises the level. A tower born at level zero
+/// that is no such sum multiplies by its classical chain map, any other by its bar cocycle.
 struct Multiplier<'a, 'b> {
     elements: &'a Elements,
     ext: &'a ScaledExt,
@@ -1027,11 +1059,12 @@ struct Multiplier<'a, 'b> {
     /// The transfer that reads the export of the $h_j$, and those products.
     h_transfer: &'a mut Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
-    /// The transfer that reads the export of the bar products, and those products by name.
-    bar: Option<(
-        &'a mut Transfer<'b, SavedBackbone>,
-        FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>,
-    )>,
+    /// The transfer that reads the exports of the bar products, which all have the towers of
+    /// one, and those products by name.
+    bar_transfer: &'a mut Transfer<'b, SavedBackbone>,
+    bar: FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>,
+    /// The towers of [`Via::Bar`] whose products have been exported.
+    exported: rustc_hash::FxHashSet<Tower>,
     /// The products of a tower the export of bar products has no line for.
     empty: FxHashMap<Tower, Vec<Tower>>,
     via: FxHashMap<Tower, Via>,
@@ -1041,7 +1074,7 @@ struct Multiplier<'a, 'b> {
 
 impl<'a, 'b> Multiplier<'a, 'b> {
     /// A multiplier by the $h_j$ of the export `h_transfer` reads and by the chain maps of
-    /// `classical`, with no bar products yet.
+    /// `classical`, with no bar products yet: those are read with `bar_transfer`.
     fn new(
         (elements, ext, q, bb, cx): (
             &'a Elements,
@@ -1053,6 +1086,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         classical: Option<Classical<'a>>,
         h_transfer: &'a mut Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
+        bar_transfer: &'a mut Transfer<'b, SavedBackbone>,
     ) -> Self {
         Self {
             elements,
@@ -1064,7 +1098,9 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             chains: FxHashMap::default(),
             h_transfer,
             h,
-            bar: None,
+            bar_transfer,
+            bar: FxHashMap::default(),
+            exported: Default::default(),
             empty: FxHashMap::default(),
             via: FxHashMap::default(),
             memo: FxHashMap::default(),
@@ -1098,7 +1134,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         match part {
             Part::Older => vec![x],
             Part::H(j) => self.h_product(x, j),
-            Part::Chain(y) => self.by_birth(x, y).to_vec(),
+            Part::Tower(y) => self.by_birth(x, y).to_vec(),
         }
     }
 
@@ -1110,8 +1146,12 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         let (a, u, i) = t;
         let b = self.birth(t);
         let target = self.elements.index(&(a, u, i, b)).expect("a birth element");
-        // the towers of lower weight born at level zero that go by chain maps
-        let mut chains = Vec::new();
+        // the towers of lower weight whose products are known: born at level zero and going by
+        // chain maps, or exported
+        let mut known: Vec<Tower> = (self.exported.iter())
+            .copied()
+            .filter(|&(ay, uy, _)| (1..a).contains(&ay) && uy < u)
+            .collect();
         if self.classical.is_some() {
             let keys: Vec<(i32, i32)> = (self.ext.keys().iter())
                 .copied()
@@ -1123,7 +1163,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
                     if self.birth(y) == 0 {
                         self.decide(y);
                         if matches!(self.via[&y], Via::Chain) {
-                            chains.push(y);
+                            known.push(y);
                         }
                     }
                 }
@@ -1160,10 +1200,15 @@ impl<'a, 'b> Multiplier<'a, 'b> {
                 add(&mut rows, v, (Part::H(j), z));
             }
         }
-        for y in chains {
-            for z in self.at(a - y.0, u - y.1, b) {
+        known.sort_unstable();
+        for y in known {
+            let by = self.birth(y);
+            if by > b {
+                continue;
+            }
+            for z in self.at(a - y.0, u - y.1, b - by) {
                 let v = self.by_birth(z, y).to_vec();
-                add(&mut rows, v, (Part::Chain(y), z));
+                add(&mut rows, v, (Part::Tower(y), z));
             }
         }
         let mut v = BTreeSet::from([target]);
@@ -1200,12 +1245,22 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         self.via.insert(t, Via::Sum(sum));
     }
 
-    /// The towers whose products need a bar cocycle.
-    fn bar_towers(&self) -> BTreeSet<Tower> {
+    /// The towers whose products need a bar cocycle and have not been exported.
+    fn pending_bar(&self) -> BTreeSet<Tower> {
         (self.via.iter())
-            .filter(|(_, v)| matches!(v, Via::Bar))
+            .filter(|(t, v)| matches!(v, Via::Bar) && !self.exported.contains(t))
             .map(|(&t, _)| t)
             .collect()
+    }
+
+    /// Takes in the products by the bar cocycles of `towers` that an export wrote, by name.
+    fn add_bar(
+        &mut self,
+        towers: &BTreeSet<Tower>,
+        maps: FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>,
+    ) {
+        self.bar.extend(maps);
+        self.exported.extend(towers.iter().copied());
     }
 
     /// The product of the elements `x` and `e`, as elements.
@@ -1241,15 +1296,16 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         let out = match self.via.get(&t).expect("a tower not decided") {
             Via::Bar => {
                 let b = self.birth(t);
+                assert!(self.exported.contains(&t), "a bar product not exported");
                 let Self {
                     elements,
+                    bar_transfer,
                     bar,
                     empty,
                     ..
                 } = self;
-                let (transfer, maps) = bar.as_mut().expect("no bar products");
-                let map = maps.get(&tower_name(t)).unwrap_or(empty);
-                transfer.product(elements, map, elements.get(x), b)
+                let map = bar.get(&tower_name(t)).unwrap_or(empty);
+                bar_transfer.product(elements, map, elements.get(x), b)
             }
             Via::Chain => {
                 let (q, bb, cx, ext) = (self.q, self.bb, self.cx, self.ext);
