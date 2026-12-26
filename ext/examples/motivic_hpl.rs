@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 
@@ -365,24 +365,37 @@ fn main() -> anyhow::Result<()> {
                     .collect();
                 // by weight, so that a tower can be written with the chain maps of lighter ones
                 reductions.sort_by_key(|t| (t.1, t.0, t.2));
-                let mut mul = Multiplier::new(
-                    (&elements, &ext, &q, &bb),
-                    &sections,
-                    max_t,
-                    &mut transfer,
-                    &h,
-                );
-                for &t in &reductions {
-                    mul.decide(t);
-                }
-                bockstein_products(&options, &elements, &complex, &homology, &mut mul, &factors)?;
-                eprintln!(
-                    "{} factors, {} towers, {} by chain maps: {:.1?}",
-                    factors.len(),
-                    mul.via.len(),
-                    mul.chains.len(),
-                    begin.elapsed()
-                );
+                // the chain maps are lifted while the towers are decided and multiplied
+                maybe_rayon::in_place_scope(|scope| {
+                    let mut mul = Multiplier::new(
+                        (&elements, &ext, &q, &bb),
+                        &sections,
+                        max_t.into(),
+                        scope,
+                        &mut transfer,
+                        &h,
+                    );
+                    for &t in &reductions {
+                        mul.decide(t);
+                    }
+                    eprintln!(
+                        "decided {} towers, {} by chain maps: {:.1?}",
+                        mul.via.len(),
+                        mul.chains.len(),
+                        begin.elapsed()
+                    );
+                    bockstein_products(
+                        &options, &elements, &complex, &homology, &mut mul, &factors,
+                    )?;
+                    eprintln!(
+                        "{} factors, {} towers, {} by chain maps: {:.1?}",
+                        factors.len(),
+                        mul.via.len(),
+                        mul.chains.len(),
+                        begin.elapsed()
+                    );
+                    anyhow::Ok(())
+                })?;
             }
             break;
         }
@@ -869,31 +882,60 @@ enum Via {
     Sum(Vec<(Part, u32)>),
 }
 
+/// The chain map lifting the generator of `t`, through the products in range: on the
+/// generators of $P_a$ of degree up to `max_t[a]`.
+fn lift(
+    sections: &Sections<ext::utils::QueryModuleResolution>,
+    q: &QAlgebra,
+    bb: &StreamedBackbone,
+    ext: &ScaledExt,
+    max_t: &[i32],
+    t: Tower,
+) -> TwistedChainMap {
+    // a product reads degrees up to the weight of the other factor
+    let max_p = (ext.keys().iter())
+        .filter(|k| k.0 >= t.0 && k.1 >= t.1)
+        .map(|k| k.1 - t.1)
+        .max()
+        .unwrap_or(0);
+    TwistedChainMap::new(
+        sections,
+        q,
+        (t.0, t.1),
+        &cochain(q, bb, ext, t),
+        max_t.len() as i32 - 1 - t.0,
+        max_t,
+        max_p,
+    )
+}
+
 /// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, using that the ring
 /// is commutative: the birth element of a tower is written where it can be as a sum of $h_j$
 /// times elements, of older towers, and of birth elements of lighter towers that have chain
 /// maps times elements, and $h_0$ raises the level. Any other tower multiplies by the chain map
 /// into $P_\bullet \otimes Q$ lifting its generator.
-struct Multiplier<'a, 'b> {
+struct Multiplier<'a, 'b, 's> {
     elements: &'a Elements,
     ext: &'a ScaledExt,
     q: &'a QAlgebra,
     bb: &'a StreamedBackbone,
     sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
     /// The chain maps are lifted on the generators of $P_a$ of degree up to `max_t[a]`.
-    max_t: Vec<i32>,
+    max_t: Arc<[i32]>,
+    /// The scope the chain maps are lifted in, each as soon as its tower is decided.
+    scope: &'s maybe_rayon::Scope<'a>,
     /// The transfer that reads the export of the $h_j$, and those products.
     h_transfer: &'a mut Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
-    chains: FxHashMap<Tower, Arc<TwistedChainMap>>,
+    chains: FxHashMap<Tower, Arc<OnceLock<TwistedChainMap>>>,
     via: FxHashMap<Tower, Via>,
     /// The products of elements by birth elements of towers.
     memo: FxHashMap<(u32, Tower), Arc<Vec<u32>>>,
 }
 
-impl<'a, 'b> Multiplier<'a, 'b> {
+impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
     /// A multiplier by the $h_j$ of the export `h_transfer` reads and by chain maps lifted with
-    /// `sections` on the generators of $P_a$ of degree up to `max_t[a]`.
+    /// `sections` on the generators of $P_a$ of degree up to `max_t[a]`, in `scope`.
     fn new(
         (elements, ext, q, bb): (
             &'a Elements,
@@ -902,7 +944,8 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             &'a StreamedBackbone,
         ),
         sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
-        max_t: Vec<i32>,
+        max_t: Arc<[i32]>,
+        scope: &'s maybe_rayon::Scope<'a>,
         h_transfer: &'a mut Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
     ) -> Self {
@@ -913,6 +956,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             bb,
             sections,
             max_t,
+            scope,
             h_transfer,
             h,
             chains: FxHashMap::default(),
@@ -1016,6 +1060,13 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         }
         if !v.is_empty() {
             self.via.insert(t, Via::Chain);
+            let cell = Arc::new(OnceLock::new());
+            self.chains.insert(t, Arc::clone(&cell));
+            let (sections, q, bb, ext) = (self.sections, self.q, self.bb, self.ext);
+            let max_t = Arc::clone(&self.max_t);
+            self.scope.spawn(move |_| {
+                cell.get_or_init(|| lift(sections, q, bb, ext, &max_t, t));
+            });
             return;
         }
         // labels that occur an even number of times cancel
@@ -1060,29 +1111,12 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         self.by_birth(x, t).to_vec()
     }
 
-    /// The chain map lifting the generator of `t`, through the products in range.
-    fn chain(&mut self, t: Tower) -> Arc<TwistedChainMap> {
-        if let Some(hit) = self.chains.get(&t) {
-            return Arc::clone(hit);
-        }
-        let (q, bb, ext) = (self.q, self.bb, self.ext);
-        // a product reads degrees up to the weight of the other factor
-        let max_p = (ext.keys().iter())
-            .filter(|k| k.0 >= t.0 && k.1 >= t.1)
-            .map(|k| k.1 - t.1)
-            .max()
-            .unwrap_or(0);
-        let map = Arc::new(TwistedChainMap::new(
-            self.sections,
-            q,
-            (t.0, t.1),
-            &cochain(q, bb, ext, t),
-            self.max_t.len() as i32 - 1 - t.0,
-            &self.max_t,
-            max_p,
-        ));
-        self.chains.insert(t, Arc::clone(&map));
-        map
+    /// The chain map lifting the generator of `t`, a tower of [`Via::Chain`]: waits for its
+    /// lift, or does it.
+    fn chain(&self, t: Tower) -> Arc<OnceLock<TwistedChainMap>> {
+        let cell = Arc::clone(&self.chains[&t]);
+        cell.get_or_init(|| lift(self.sections, self.q, self.bb, self.ext, &self.max_t, t));
+        cell
     }
 
     /// The product of `x` by the birth element of `t`.
@@ -1092,7 +1126,8 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         }
         let out = match self.via.get(&t).expect("a tower not decided") {
             Via::Chain => {
-                let map = self.chain(t);
+                let cell = self.chain(t);
+                let map = cell.get().unwrap();
                 let (q, bb, ext) = (self.q, self.bb, self.ext);
                 let (a, u, i, k) = self.elements.get(x);
                 let tgt = ext.space(q, bb, a + t.0, u + t.1);
