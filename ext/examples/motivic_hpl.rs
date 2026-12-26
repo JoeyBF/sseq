@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Instant,
 };
 
@@ -883,7 +883,7 @@ enum Via {
 }
 
 /// The chain map lifting the generator of `t`, through the products in range: on the
-/// generators of $P_a$ of degree up to `max_t[a]`.
+/// generators of $P_a$ of degree up to `max_t[a]`, lifted as it is asked for.
 fn lift(
     sections: &Sections<ext::utils::QueryModuleResolution>,
     q: &QAlgebra,
@@ -900,7 +900,6 @@ fn lift(
         .unwrap_or(0);
     TwistedChainMap::new(
         sections,
-        q,
         (t.0, t.1),
         &cochain(q, bb, ext, t),
         max_t.len() as i32 - 1 - t.0,
@@ -922,12 +921,13 @@ struct Multiplier<'a, 'b, 's> {
     sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
     /// The chain maps are lifted on the generators of $P_a$ of degree up to `max_t[a]`.
     max_t: Arc<[i32]>,
-    /// The scope the chain maps are lifted in, each as soon as its tower is decided.
+    /// The scope the chain maps are lifted in, each from when its tower is decided; a product
+    /// lifts the components it needs that are not yet.
     scope: &'s maybe_rayon::Scope<'a>,
     /// The transfer that reads the export of the $h_j$, and those products.
     h_transfer: &'a mut Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
-    chains: FxHashMap<Tower, Arc<OnceLock<TwistedChainMap>>>,
+    chains: FxHashMap<Tower, Arc<TwistedChainMap>>,
     via: FxHashMap<Tower, Via>,
     /// The products of elements by birth elements of towers.
     memo: FxHashMap<(u32, Tower), Arc<Vec<u32>>>,
@@ -1060,13 +1060,10 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
         }
         if !v.is_empty() {
             self.via.insert(t, Via::Chain);
-            let cell = Arc::new(OnceLock::new());
-            self.chains.insert(t, Arc::clone(&cell));
-            let (sections, q, bb, ext) = (self.sections, self.q, self.bb, self.ext);
-            let max_t = Arc::clone(&self.max_t);
-            self.scope.spawn(move |_| {
-                cell.get_or_init(|| lift(sections, q, bb, ext, &max_t, t));
-            });
+            let (sections, q) = (self.sections, self.q);
+            let map = Arc::new(lift(sections, q, self.bb, self.ext, &self.max_t, t));
+            self.chains.insert(t, Arc::clone(&map));
+            self.scope.spawn(move |_| map.lift_all(sections, q));
             return;
         }
         // labels that occur an even number of times cancel
@@ -1111,14 +1108,6 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
         self.by_birth(x, t).to_vec()
     }
 
-    /// The chain map lifting the generator of `t`, a tower of [`Via::Chain`]: waits for its
-    /// lift, or does it.
-    fn chain(&self, t: Tower) -> Arc<OnceLock<TwistedChainMap>> {
-        let cell = Arc::clone(&self.chains[&t]);
-        cell.get_or_init(|| lift(self.sections, self.q, self.bb, self.ext, &self.max_t, t));
-        cell
-    }
-
     /// The product of `x` by the birth element of `t`.
     fn by_birth(&mut self, x: u32, t: Tower) -> Arc<Vec<u32>> {
         if let Some(hit) = self.memo.get(&(x, t)) {
@@ -1126,8 +1115,7 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
         }
         let out = match self.via.get(&t).expect("a tower not decided") {
             Via::Chain => {
-                let cell = self.chain(t);
-                let map = cell.get().unwrap();
+                let map = Arc::clone(&self.chains[&t]);
                 let (q, bb, ext) = (self.q, self.bb, self.ext);
                 let (a, u, i, k) = self.elements.get(x);
                 let tgt = ext.space(q, bb, a + t.0, u + t.1);
