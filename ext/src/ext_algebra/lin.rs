@@ -128,6 +128,11 @@ pub struct Monomial<const N: usize> {
 }
 
 impl<const N: usize> Monomial<N> {
+    /// The index of its chain map among those added, once one has been needed.
+    pub fn map(&self) -> Option<usize> {
+        self.map
+    }
+
     /// `lo(m)`; `usize::MAX` when `m` has no indecomposable factor.
     fn lo(&self) -> usize {
         self.factors.first().map_or(usize::MAX, |&i| i as usize)

@@ -945,7 +945,8 @@ fn indecomposables<'f>(
 }
 
 /// Writes `factors.csv` as `n,s,w,chosen,classes` by tridegree: how many of the factors there
-/// are multiplied by, of how many.
+/// are multiplied by, of how many; and `indecomposables.csv`, each factor chosen with the levels
+/// of the elements of $E_1$ in its reduction mod $\tau$.
 fn write_factors(
     options: &Options,
     homology: &TauExt,
@@ -967,6 +968,17 @@ fn write_factors(
     writeln!(w, "n,s,w,chosen,classes")?;
     for ((n, s, wt), (c, all)) in counts {
         writeln!(w, "{n},{s},{wt},{c},{all}")?;
+    }
+    w.flush()?;
+    // each factor chosen, with the levels of the elements of E_1 in its reduction mod tau
+    let out = options.out.join("indecomposables.csv");
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    writeln!(w, "n,s,w,class,levels")?;
+    for f in chosen {
+        let (n, s, wt) = tri(f);
+        let levels: BTreeSet<i32> = f.reduction.iter().map(|e| e.3).collect();
+        let levels: Vec<String> = levels.iter().map(|k| k.to_string()).collect();
+        writeln!(w, "{n},{s},{wt},{},{}", f.class, levels.join(" "))?;
     }
     w.flush()?;
     Ok(())
@@ -1180,6 +1192,46 @@ fn bind_store(
     Ok(())
 }
 
+/// Writes `maps.csv`: for each chain map of the ring, the degree `[n, s, w]` of its class, its
+/// filtration `a`, weight `u` and level `k` (the degree in the $q_i$, $s = a + k$), the components
+/// lifted, the highest degree kept in each, the bytes of its coefficients, and the degrees of the
+/// indecomposable factors of its basis monomial.
+fn write_maps(options: &Options, ring: &Lin<3, CtauProducts>) -> anyhow::Result<()> {
+    let products = ring.products();
+    let mut factors: Vec<String> = vec![String::new(); products.maps.len()];
+    for mono in &ring.basis {
+        if let Some(i) = mono.map() {
+            let degrees: Vec<String> = (mono.factors.iter())
+                .map(|&j| {
+                    let [n, s, w] = ring.gens[j as usize].degree().coords();
+                    format!("{n}:{s}:{w}")
+                })
+                .collect();
+            factors[i] = degrees.join(" ");
+        }
+    }
+    let mut w = std::io::BufWriter::new(std::fs::File::create(options.out.join("maps.csv"))?);
+    writeln!(w, "n,s,w,a,u,k,components,max_p,bytes,factors")?;
+    for (m, factors) in products.maps.iter().zip(&factors) {
+        let Some(map) = &m.map else { continue };
+        let max_p: Vec<String> = map.max_p().iter().map(|p| p.to_string()).collect();
+        let (n, s) = (2 * m.u - m.a, m.a + m.k);
+        writeln!(
+            w,
+            "{n},{s},{},{},{},{},{},{},{},{factors}",
+            m.u,
+            m.a,
+            m.u,
+            m.k,
+            max_p.len(),
+            max_p.join(" "),
+            map.footprint().0
+        )?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
 /// The ring $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ by Lin's method through the stem past those
 /// of `options`, checked against [`Multiplier`] on the products by the generators that are not read
 /// off, for the elements of up to `HPL_LIN_CHECK` degrees each.
@@ -1228,6 +1280,7 @@ fn lin_ring<'a, 'b>(
             .with_store(store.subgroup("lin")?)?
     };
     ring.extend(range, None)?;
+    write_maps(options, &ring)?;
     let gens = &ring.gens;
     eprintln!(
         "Lin: {} generators ({} not read off), {} basis monomials, {} maps ({} extended, {} read), {} \
