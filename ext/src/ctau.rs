@@ -2000,6 +2000,22 @@ impl TwistedChainMap {
         level
     }
 
+    /// The bytes of the coefficients of the components lifted, and the number of terms in the
+    /// indices by generator built.
+    pub fn footprint(&self) -> (usize, usize) {
+        let bytes = (self.levels.iter())
+            .filter_map(|l| l.get())
+            .flat_map(|l| l.values().flatten())
+            .map(|(_, v)| v.len().div_ceil(8) + std::mem::size_of::<(QMono, FpVector)>())
+            .sum();
+        let terms = (self.by_generator.iter())
+            .filter_map(|g| g.get())
+            .flat_map(|g| g.values().flatten())
+            .map(|(_, zs)| zs.len())
+            .sum();
+        (bytes, terms)
+    }
+
     /// The filtration and weight of the cocycle lifted.
     pub fn degree(&self) -> (i32, i32) {
         (self.a, self.u)

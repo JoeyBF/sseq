@@ -353,11 +353,12 @@ fn main() -> anyhow::Result<()> {
                 let max_t: Vec<i32> = (0..=max_a).map(&max_t).collect();
                 let max_n = (0..=max_a).map(|a| max_t[a as usize] - a).max().unwrap();
                 res.compute_through_stem(sseq::coordinates::Bidegree::n_s(max_n, max_a));
-                // HPL_SECTIONS=native: the resolution's own quasi-inverses, else row reduction
-                let sections = if std::env::var("HPL_SECTIONS").is_ok_and(|v| v == "native") {
-                    Sections::native(&res, &ops)
-                } else {
+                eprintln!("classical resolution: rss {:.1} GB", rss_gb());
+                // the resolution's own quasi-inverses, batched; HPL_SECTIONS=rref row reduces
+                let sections = if std::env::var("HPL_SECTIONS").is_ok_and(|v| v == "rref") {
                     Sections::new(&res, &ops)
+                } else {
+                    Sections::native(&res, &ops)
                 };
                 let mut reductions: Vec<Tower> = (factors.iter())
                     .flat_map(|f| &f.reduction)
@@ -382,12 +383,23 @@ fn main() -> anyhow::Result<()> {
                         mul.decide(t);
                     }
                     eprintln!(
-                        "decided {} towers, {} by chain maps: {:.1?}",
+                        "decided {} towers, {} by chain maps: {:.1?}, rss {:.1} GB",
                         mul.via.len(),
                         mul.chains.len(),
-                        begin.elapsed()
+                        begin.elapsed(),
+                        rss_gb()
                     );
                     bockstein_products(&options, &elements, &complex, &homology, &mul, &factors)?;
+                    let (bytes, terms) = (mul.chains.values())
+                        .map(|m| m.footprint())
+                        .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
+                    eprintln!(
+                        "chain maps: {:.1} GB of coefficients, {terms} indexed terms; {} products \
+                         memoized; rss {:.1} GB",
+                        bytes as f64 / 1e9,
+                        mul.memo.len(),
+                        rss_gb()
+                    );
                     eprintln!(
                         "{} factors, {} towers, {} by chain maps: {:.1?}",
                         factors.len(),
@@ -947,7 +959,9 @@ struct Multiplier<'a, 'b, 's> {
     chains: FxHashMap<Tower, Arc<TwistedChainMap>>,
     via: FxHashMap<Tower, Via>,
     /// The products of elements by birth elements of towers.
-    memo: DashMap<(u32, Tower), Arc<Vec<u32>>>,
+    memo: DashMap<(u32, Tower), Arc<[u32]>>,
+    /// The empty product, shared by every vanishing entry of `memo`.
+    zero: Arc<[u32]>,
 }
 
 impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
@@ -979,6 +993,7 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
             chains: FxHashMap::default(),
             via: FxHashMap::default(),
             memo: DashMap::default(),
+            zero: Arc::from([]),
         }
     }
 
@@ -1137,7 +1152,7 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
     }
 
     /// The product of `x` by the birth element of `t`.
-    fn by_birth(&self, x: u32, t: Tower) -> Arc<Vec<u32>> {
+    fn by_birth(&self, x: u32, t: Tower) -> Arc<[u32]> {
         if let Some(hit) = self.memo.get(&(x, t)) {
             return Arc::clone(&hit);
         }
@@ -1167,7 +1182,11 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
                 odd(out)
             }
         };
-        let out = Arc::new(out);
+        let out: Arc<[u32]> = if out.is_empty() {
+            Arc::clone(&self.zero)
+        } else {
+            out.into()
+        };
         self.memo.insert((x, t), Arc::clone(&out));
         out
     }
