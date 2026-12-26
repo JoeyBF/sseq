@@ -2020,6 +2020,11 @@ impl TwistedChainMap {
         self.covered = self.max_t.clone();
     }
 
+    /// The highest degree in $P_j$ kept in $F_j$, by `j`.
+    pub fn max_p(&self) -> &[i32] {
+        &self.max_p
+    }
+
     /// The degree through which the components lifted are complete on the generators of $P_s$.
     fn covered(&self, s: i32) -> i32 {
         self.covered.get(s as usize).copied().unwrap_or(-1)

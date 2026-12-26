@@ -1019,13 +1019,14 @@ fn lin_ring<'a, 'b>(
     let path = std::env::var("HPL_STORE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| options.out.join("products.zarr"));
+    let store = ZarrSaveStore::create(&path)?;
     let mut products = CtauProducts::new(
         (elements, ext, q, bb),
         sections,
         Arc::clone(&max_t),
         transfer,
         h,
-        Some(ZarrSaveStore::create(&path)?.subgroup("ctau_lin")?),
+        Some(store.subgroup("ctau_lin")?),
     );
     products.open()?;
     let max_s = products.basis.keys().map(|c| c[1]).max().unwrap_or(0);
@@ -1039,7 +1040,9 @@ fn lin_ring<'a, 'b>(
     let mut ring = if std::env::var("HPL_LIN_T").is_ok_and(|v| v == "1") {
         Lin::ring(products)
     } else {
-        Lin::ring(products).by_stem()
+        Lin::ring(products)
+            .by_stem()
+            .with_store(store.subgroup("lin")?)?
     };
     ring.extend(range, None)?;
     let gens = &ring.gens;
@@ -1340,6 +1343,10 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
         let todo: Vec<&mut CtauMap> = (self.maps.iter_mut().enumerate())
             .filter_map(|(i, m)| {
                 let mut grew = false;
+                // a map added but not lifted is lifted, as far as it was saved
+                if m.map.is_none() && !maps.contains_key(&i) {
+                    return Some(m);
+                }
                 for d in maps.get(&i)? {
                     // a product with an element of filtration j and weight w reads F_j to w
                     let [n, _, w] = d.coords();
@@ -1375,6 +1382,14 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
                     &mut &data[..],
                 )?);
                 loaded = true;
+                // it reads at least what it was lifted for
+                let kept = m.map.as_ref().unwrap().max_p();
+                if m.reads.len() < kept.len() {
+                    m.reads.resize(kept.len(), -1);
+                }
+                for (r, &p) in m.reads.iter_mut().zip(kept) {
+                    *r = (*r).max(p);
+                }
             }
             let before = m.map.as_ref().map(|map| map.footprint().1);
             match &mut m.map {

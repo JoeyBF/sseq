@@ -1439,6 +1439,8 @@ pub enum SaveKind {
     ChainHomotopy,
     NassauDifferential,
     NassauQi,
+    /// A window of stems decided by [`crate::ext_algebra::lin::Lin`], at `(window, 0)`.
+    LinWindow,
 }
 
 impl SaveKind {
@@ -1455,6 +1457,7 @@ impl SaveKind {
             Self::ChainHomotopy => "chain_homotopy",
             Self::NassauDifferential => "nassau_differential",
             Self::NassauQi => "nassau_qi",
+            Self::LinWindow => "lin_window",
         }
     }
 

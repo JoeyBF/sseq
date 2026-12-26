@@ -32,6 +32,9 @@ use std::{
 };
 
 use anyhow::ensure;
+use sseq::coordinates::Bidegree;
+
+use crate::save::{SaveKind, ZarrSaveStore};
 use fp::{
     matrix::Matrix,
     prime::{Prime, ValidPrime},
@@ -170,6 +173,48 @@ pub struct Lin<const N: usize, P> {
     pub relations: usize,
     /// Whether the degrees are decided in windows of stems rather than of `t`.
     by_stem: bool,
+    /// Where each window decided is written, and what was decided since the last one written.
+    store: Option<ZarrSaveStore>,
+    journal: Journal<N>,
+}
+
+/// What a [`Lin`] has decided since its last window written: from the sizes of its lists then,
+/// the monomials given chain maps, in order, and the degrees decided.
+struct Journal<const N: usize> {
+    windows: i32,
+    basis: usize,
+    gens: usize,
+    module_gens: usize,
+    relations: usize,
+    maps: Vec<usize>,
+    cells: Vec<MultiDegree<N>>,
+}
+
+impl<const N: usize> Default for Journal<N> {
+    fn default() -> Self {
+        Self {
+            windows: 0,
+            basis: 0,
+            gens: 0,
+            module_gens: 0,
+            relations: 0,
+            maps: Vec::new(),
+            cells: Vec::new(),
+        }
+    }
+}
+
+/// Little-endian words in and out of the bytes of a [`Journal`] entry.
+fn put(buf: &mut Vec<u8>, x: i64) {
+    buf.extend(x.to_le_bytes());
+}
+
+/// The next word of `data`.
+fn take(data: &mut &[u8]) -> anyhow::Result<i64> {
+    ensure!(data.len() >= 8, "a window entry ends early");
+    let (w, rest) = data.split_at(8);
+    *data = rest;
+    Ok(i64::from_le_bytes(w.try_into()?))
 }
 
 impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
@@ -199,7 +244,183 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
             range: None,
             relations: 0,
             by_stem: false,
+            store: None,
+            journal: Journal::default(),
         }
+    }
+
+    /// Writes each window decided to `store`, after reading back those it has: its chain maps are
+    /// added again, in order, and then lifted with nothing asked of them, so that the products
+    /// can read back their own. Only windows of stems are written, so this is for [`Lin::by_stem`].
+    pub fn with_store(mut self, store: ZarrSaveStore) -> anyhow::Result<Self> {
+        ensure!(self.by_stem, "only windows of stems are written");
+        let prime = self.products.prime();
+        let degree = |data: &mut &[u8]| -> anyhow::Result<MultiDegree<N>> {
+            let mut c = [0; N];
+            for x in &mut c {
+                *x = take(data)? as i32;
+            }
+            Ok(MultiDegree::new(c))
+        };
+        let vector = |data: &mut &[u8]| -> anyhow::Result<FpVector> {
+            let len = take(data)? as usize;
+            Ok(FpVector::from_bytes(prime, len, data)?)
+        };
+        let mut windows = 0;
+        while let Some(bytes) = store.read(SaveKind::LinWindow, Bidegree::n_s(windows, 0))? {
+            let r = &mut &bytes[..];
+            let range = LinRange {
+                min_n: take(r)? as i32,
+                max_n: take(r)? as i32,
+                max_s: take(r)? as i32,
+            };
+            self.range = Some(range);
+            self.relations += take(r)? as usize;
+            for _ in 0..take(r)? {
+                let m = take(r)? as usize;
+                let mono = &mut self.basis[m];
+                self.products.add_map(mono.degree, &mono.vec);
+                mono.map = Some(self.maps);
+                self.maps += 1;
+            }
+            for _ in 0..take(r)? {
+                let d = degree(r)?;
+                let factors = (0..take(r)?)
+                    .map(|_| Ok(take(r)? as u32))
+                    .collect::<anyhow::Result<_>>()?;
+                let (tag, x, y) = (take(r)?, take(r)? as usize, take(r)? as usize);
+                let repr = match tag {
+                    0 => Repr::Unit,
+                    1 => Repr::Gen(x),
+                    2 => Repr::ModuleGen(x),
+                    _ => Repr::Mul(x, y),
+                };
+                let vec = vector(r)?;
+                self.basis.push(Monomial {
+                    degree: d,
+                    factors,
+                    repr,
+                    vec,
+                    map: None,
+                });
+            }
+            for _ in 0..take(r)? {
+                let g = MultiDegreeGenerator::new(degree(r)?, take(r)? as usize);
+                if self.is_ring {
+                    self.gens.push(g);
+                    self.gen_monomial.push(take(r)? as usize);
+                } else {
+                    self.module_gens.push(g);
+                }
+            }
+            for _ in 0..take(r)? {
+                let d = degree(r)?;
+                let ids = (0..take(r)?)
+                    .map(|_| Ok(take(r)? as usize))
+                    .collect::<anyhow::Result<_>>()?;
+                let inv = (0..take(r)?)
+                    .map(|_| vector(r))
+                    .collect::<anyhow::Result<_>>()?;
+                self.cells.insert(d, Cell { ids, inv });
+            }
+            windows += 1;
+        }
+        self.journal = Journal {
+            windows,
+            basis: self.basis.len(),
+            gens: self.gens.len(),
+            module_gens: self.module_gens.len(),
+            relations: self.relations,
+            ..Default::default()
+        };
+        self.store = Some(store);
+        if windows > 0 {
+            self.products.lift(&BTreeMap::new())?;
+        }
+        Ok(self)
+    }
+
+    /// Writes what was decided since the last window written, through the stem `max_n`.
+    fn write_window(&mut self, max_n: i32) -> anyhow::Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let j = &mut self.journal;
+        let range = self.range.unwrap();
+        let mut buf = Vec::new();
+        for x in [range.min_n, max_n, range.max_s] {
+            put(&mut buf, x.into());
+        }
+        put(&mut buf, (self.relations - j.relations) as i64);
+        put(&mut buf, j.maps.len() as i64);
+        for &m in &j.maps {
+            put(&mut buf, m as i64);
+        }
+        let degree = |buf: &mut Vec<u8>, d: MultiDegree<N>| {
+            for x in d.coords() {
+                put(buf, x.into());
+            }
+        };
+        let vector = |buf: &mut Vec<u8>, v: &FpVector| -> anyhow::Result<()> {
+            put(buf, v.len() as i64);
+            v.to_bytes(buf)?;
+            Ok(())
+        };
+        put(&mut buf, (self.basis.len() - j.basis) as i64);
+        for mono in &self.basis[j.basis..] {
+            degree(&mut buf, mono.degree);
+            put(&mut buf, mono.factors.len() as i64);
+            for &f in &mono.factors {
+                put(&mut buf, f.into());
+            }
+            let (tag, x, y) = match mono.repr {
+                Repr::Unit => (0, 0, 0),
+                Repr::Gen(x) => (1, x, 0),
+                Repr::ModuleGen(x) => (2, x, 0),
+                Repr::Mul(x, y) => (3, x, y),
+            };
+            for w in [tag, x as i64, y as i64] {
+                put(&mut buf, w);
+            }
+            vector(&mut buf, &mono.vec)?;
+        }
+        if self.is_ring {
+            put(&mut buf, (self.gens.len() - j.gens) as i64);
+            for (g, &m) in self.gens[j.gens..].iter().zip(&self.gen_monomial[j.gens..]) {
+                degree(&mut buf, g.degree());
+                put(&mut buf, g.idx() as i64);
+                put(&mut buf, m as i64);
+            }
+        } else {
+            put(&mut buf, (self.module_gens.len() - j.module_gens) as i64);
+            for g in &self.module_gens[j.module_gens..] {
+                degree(&mut buf, g.degree());
+                put(&mut buf, g.idx() as i64);
+            }
+        }
+        put(&mut buf, j.cells.len() as i64);
+        for &d in &j.cells {
+            let cell = &self.cells[&d];
+            degree(&mut buf, d);
+            put(&mut buf, cell.ids.len() as i64);
+            for &m in &cell.ids {
+                put(&mut buf, m as i64);
+            }
+            put(&mut buf, cell.inv.len() as i64);
+            for v in &cell.inv {
+                vector(&mut buf, v)?;
+            }
+        }
+        store.write(SaveKind::LinWindow, Bidegree::n_s(j.windows, 0), &buf)?;
+        *j = Journal {
+            windows: j.windows + 1,
+            basis: self.basis.len(),
+            gens: self.gens.len(),
+            module_gens: self.module_gens.len(),
+            relations: self.relations,
+            ..Default::default()
+        };
+        Ok(())
     }
 
     /// Decides the degrees in windows of stems, as wide as the least stem of an indecomposable
@@ -381,6 +602,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
         let mono = &mut self.basis[m];
         *mono.map.get_or_insert_with(|| {
             self.products.add_map(mono.degree, &mono.vec);
+            self.journal.maps.push(m);
             self.maps += 1;
             self.maps - 1
         })
@@ -425,6 +647,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
                     inv: vec![one],
                 },
             );
+            self.journal.cells.push(MultiDegree::zero());
         }
         let is_ring = self.is_ring;
         let decided = |d: MultiDegree<N>| {
@@ -465,6 +688,9 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
             self.lift_window(&window)?;
             for &b in &window {
                 self.decide(b, width)?;
+            }
+            if self.by_stem && !window.is_empty() {
+                self.write_window(t1)?;
             }
             t0 = t1 + 1;
         }
@@ -557,6 +783,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
         );
         let inv = invert(p, &rows);
         self.cells.insert(b, Cell { ids, inv });
+        self.journal.cells.push(b);
         Ok(())
     }
 
