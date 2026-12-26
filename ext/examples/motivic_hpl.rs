@@ -1052,28 +1052,39 @@ impl<'a, 'b, 's> Multiplier<'a, 'b, 's> {
                 add(&mut rows, v, (Part::H(j), z));
             }
         }
-        let mut lighter: Vec<Tower> = (self.via.iter())
-            .filter(|&(&(ay, uy, _), v)| (1..a).contains(&ay) && uy < u && matches!(v, Via::Chain))
-            .map(|(&y, _)| y)
-            .collect();
-        lighter.sort_unstable();
-        for y in lighter {
-            let by = self.birth(y);
-            if by > b {
-                continue;
+        // the target reduced by the span, with the labels of the rows used
+        let reduce = |rows: &[(BTreeSet<u32>, Vec<(Part, u32)>)]| {
+            let mut v = BTreeSet::from([target]);
+            let mut labels = Vec::new();
+            for (r, rl) in rows {
+                if v.contains(r.last().unwrap()) {
+                    v = v.symmetric_difference(r).copied().collect();
+                    labels.extend(rl.iter().copied());
+                }
             }
-            for z in self.at(a - y.0, u - y.1, b - by) {
-                let v = self.by_birth(z, y).to_vec();
-                add(&mut rows, v, (Part::Tower(y), z));
+            (v, labels)
+        };
+        // the lighter towers' products are dearer: only if the rest does not span the target
+        let (mut v, mut labels) = reduce(&rows);
+        if !v.is_empty() {
+            let mut lighter: Vec<Tower> = (self.via.iter())
+                .filter(|&(&(ay, uy, _), v)| {
+                    (1..a).contains(&ay) && uy < u && matches!(v, Via::Chain)
+                })
+                .map(|(&y, _)| y)
+                .collect();
+            lighter.sort_unstable();
+            for y in lighter {
+                let by = self.birth(y);
+                if by > b {
+                    continue;
+                }
+                for z in self.at(a - y.0, u - y.1, b - by) {
+                    let v = self.by_birth(z, y).to_vec();
+                    add(&mut rows, v, (Part::Tower(y), z));
+                }
             }
-        }
-        let mut v = BTreeSet::from([target]);
-        let mut labels = Vec::new();
-        for (r, rl) in &rows {
-            if v.contains(r.last().unwrap()) {
-                v = v.symmetric_difference(r).copied().collect();
-                labels.extend(rl.iter().copied());
-            }
+            (v, labels) = reduce(&rows);
         }
         if !v.is_empty() {
             self.via.insert(t, Via::Chain);
