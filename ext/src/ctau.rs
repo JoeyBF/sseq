@@ -1798,6 +1798,25 @@ pub struct TwistedChainMap {
     by_generator: Vec<std::sync::OnceLock<ByGenerator>>,
 }
 
+/// Each thread's copies of what [`TwistedChainMap::lift`] reads from maps shared between threads,
+/// whose locks the threads would otherwise contend for on every term: the products
+/// $P(S) F_{j-1}(y)[n]$ of the lift `epoch`, and the operations by index and back, which hold
+/// for every lift.
+#[derive(Default)]
+struct LiftCache {
+    epoch: u64,
+    acted: FxHashMap<((i32, u32), QMono, PackedXi), FpVector>,
+    packed: FxHashMap<(i32, usize), PackedXi>,
+    indices: FxHashMap<PackedXi, (i32, usize)>,
+}
+
+thread_local! {
+    static LIFT_CACHE: std::cell::RefCell<LiftCache> = Default::default();
+}
+
+/// The number of lifts begun, which names each lift's products in a [`LiftCache`].
+static LIFT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A component $F_j$ of a [`TwistedChainMap`]: for each generator $z$ of $P_{a+j}$, by degree
 /// and index, each monomial $n$ of $F_j(z)$ with its coefficient in $P_j$, of degree
 /// $|z| - u + |n|$.
@@ -2059,8 +2078,15 @@ impl TwistedChainMap {
         let (source, below, module) = (res.module(s), res.module(s - 1), res.module(j - 1));
         let d = res.differential(s);
         // P(S) F_{j-1}(y)[n], which the differentials of many z ask for
-        let acted: DashMap<((i32, u32), QMono, PackedXi), Arc<FpVector>, FxBuild> =
-            DashMap::default();
+        let acted: DashMap<((i32, u32), QMono, PackedXi), FpVector, FxBuild> = DashMap::default();
+        // the coaction on each monomial of F_{j-1}, read without touching the shared memo
+        let monomials: FxHashSet<QMono> = prev
+            .values()
+            .flat_map(|terms| terms.iter().map(|t| t.0))
+            .collect();
+        let psis: FxHashMap<QMono, Arc<Coaction>> = (monomials.into_iter())
+            .map(|n| (n, q.coaction(&n)))
+            .collect();
         let gens: Vec<(i32, u32)> = (s..=max_t[s as usize].min(u + max_p))
             .flat_map(|t| {
                 let n = res.number_of_gens_in_bidegree(Bidegree::s_t(s, t)) as u32;
@@ -2068,9 +2094,16 @@ impl TwistedChainMap {
             })
             .collect();
         // F_{j-1}(dz) for each generator z, by monomial
+        let epoch = LIFT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let cycles: Vec<((i32, u32), Vec<(QMono, FpVector)>)> = gens
             .into_maybe_par_iter()
             .filter_map(|(t, l)| {
+                // taken out, so that a task stolen by a nested join finds none rather than a borrow
+                let mut cache = LIFT_CACHE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+                if cache.epoch != epoch {
+                    cache.epoch = epoch;
+                    cache.acted.clear();
+                }
                 source.compute_basis(t);
                 below.compute_basis(t);
                 let dz = d.output(t, l as usize);
@@ -2084,54 +2117,72 @@ impl TwistedChainMap {
                     };
                     // whether the terms through y were lifted before, up to the degree kept
                     let old = t <= covered(s) && y.0 <= covered(s - 1);
-                    let theta = sections.ops.pack(og.operation_degree, og.operation_index);
-                    let lefts: Vec<(PackedXi, i32, usize)> = left_factors(theta)
+                    let theta = *(cache.packed)
+                        .entry((og.operation_degree, og.operation_index))
+                        .or_insert_with(|| {
+                            sections.ops.pack(og.operation_degree, og.operation_index)
+                        });
+                    // by degree, so that each term visits only those in its window
+                    let mut lefts: Vec<(i32, PackedXi, usize)> = left_factors(theta)
                         .into_iter()
                         .map(|left| {
-                            let (ld, li) = sections.ops.index(left);
-                            (left, ld, li)
+                            let (ld, li) = *(cache.indices)
+                                .entry(left)
+                                .or_insert_with(|| sections.ops.index(left));
+                            (ld, left, li)
                         })
                         .collect();
+                    lefts.sort_unstable_by_key(|l| l.0);
                     for (n, v) in terms {
                         let p = og.generator_degree - u + mono_degree(n);
-                        let psi = q.coaction(n);
-                        for &(left, ld, li) in &lefts {
-                            if p + ld > max_p || (p + ld <= kept && old) {
-                                continue;
-                            }
+                        let psi = &*psis[n];
+                        // p + ld at most max_p, and above kept unless new
+                        let lo = if old { kept - p } else { i32::MIN };
+                        let from = lefts.partition_point(|l| l.0 <= lo);
+                        let to = lefts.partition_point(|l| l.0 <= max_p - p);
+                        for &(ld, left, li) in lefts.get(from..to).unwrap_or(&[]) {
                             let right = theta - left;
                             let images = if right == 0 {
                                 vec![*n]
                             } else {
-                                q.act_by(&psi, right, n)
+                                q.act_by(psi, right, n)
                             };
                             if images.is_empty() {
                                 continue;
                             }
-                            let w = if left == 0 {
-                                Arc::new(v.clone())
-                            } else if let Some(hit) = acted.get(&(y, *n, left)) {
-                                Arc::clone(&hit)
-                            } else {
-                                module.compute_basis(p + ld);
-                                let mut w = FpVector::new(TWO, module.dimension(p + ld));
-                                module.act(w.as_slice_mut(), 1, ld, li, p, v.as_slice());
-                                let w = Arc::new(w);
-                                acted.insert((y, *n, left), Arc::clone(&w));
-                                w
+                            let mut add = |w: &FpVector| {
+                                if w.is_zero() {
+                                    return;
+                                }
+                                for &n2 in &images {
+                                    sum.entry(n2)
+                                        .or_insert_with(|| FpVector::new(TWO, w.len()))
+                                        .add(w, 1);
+                                }
                             };
-                            if w.is_zero() {
-                                continue;
-                            }
-                            for n2 in images {
-                                let dim = w.len();
-                                sum.entry(n2)
-                                    .or_insert_with(|| FpVector::new(TWO, dim))
-                                    .add(&*w, 1);
+                            let key = (y, *n, left);
+                            if left == 0 {
+                                add(v);
+                            } else if let Some(hit) = cache.acted.get(&key) {
+                                add(hit);
+                            } else {
+                                let w = match acted.get(&key) {
+                                    Some(hit) => hit.clone(),
+                                    None => {
+                                        module.compute_basis(p + ld);
+                                        let mut w = FpVector::new(TWO, module.dimension(p + ld));
+                                        module.act(w.as_slice_mut(), 1, ld, li, p, v.as_slice());
+                                        acted.insert(key, w.clone());
+                                        w
+                                    }
+                                };
+                                add(&w);
+                                cache.acted.insert(key, w);
                             }
                         }
                     }
                 }
+                LIFT_CACHE.with(|c| *c.borrow_mut() = cache);
                 let sums: Vec<(QMono, FpVector)> =
                     sum.into_iter().filter(|(_, w)| !w.is_zero()).collect();
                 (!sums.is_empty()).then_some(((t, l), sums))
