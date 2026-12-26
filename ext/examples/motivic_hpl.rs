@@ -25,11 +25,11 @@ use ext::{
         transfer::{Element, Elements, Transfer},
     },
     motivic_sphere::{SavedBackbone, TauExt},
-    save::ZarrSaveStore,
+    save::{SaveKind, ZarrSaveStore},
 };
 use fp::{matrix::Matrix, prime::ValidPrime, vector::FpVector};
 use rustc_hash::FxHashMap;
-use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
+use sseq::coordinates::{Bidegree, MultiDegree, MultiDegreeGenerator};
 
 /// A concurrent map hashed with Fx.
 type DashMap<K, V> = dashmap::DashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
@@ -1015,13 +1015,19 @@ fn lin_ring<'a, 'b>(
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
 ) -> anyhow::Result<Lin<3, CtauProducts<'a, 'b>>> {
     let begin = Instant::now();
-    let products = CtauProducts::new(
+    // the maps are kept in HPL_STORE, by default products.zarr in the output directory
+    let path = std::env::var("HPL_STORE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| options.out.join("products.zarr"));
+    let mut products = CtauProducts::new(
         (elements, ext, q, bb),
         sections,
         Arc::clone(&max_t),
         transfer,
         h,
+        Some(ZarrSaveStore::create(&path)?.subgroup("ctau_lin")?),
     );
+    products.open()?;
     let max_s = products.basis.keys().map(|c| c[1]).max().unwrap_or(0);
     // through the stem past those of options, where the boundaries of products land
     let range = LinRange {
@@ -1038,13 +1044,14 @@ fn lin_ring<'a, 'b>(
     ring.extend(range, None)?;
     let gens = &ring.gens;
     eprintln!(
-        "Lin: {} generators ({} not read off), {} basis monomials, {} maps ({} extended), {} \
+        "Lin: {} generators ({} not read off), {} basis monomials, {} maps ({} extended, {} read), {} \
          relations: {:.1?}, rss {:.1} GB",
         gens.len(),
         gens.iter().filter(|g| g.s() != 1).count(),
         ring.basis.len(),
         ring.maps(),
         ring.products().extended,
+        ring.products().loaded,
         ring.relations,
         begin.elapsed(),
         rss_gb()
@@ -1142,11 +1149,21 @@ struct CtauProducts<'a, 'b> {
     maps: Vec<CtauMap>,
     /// The number of times a map was lifted over a larger corner.
     extended: usize,
+    /// Where the maps are saved: [`SaveKind::ChainMap`] at the bidegree `(round, 0)` holds the maps
+    /// lifted further in that round of [`YonedaProducts::lift`], each written whole, so that the
+    /// last round holding a map has all of it. A store is written by one run at a time.
+    store: Option<ZarrSaveStore>,
+    /// The rounds written, the maps found in them by name, and the number of maps read.
+    rounds: i32,
+    saved: FxHashMap<String, Vec<u8>>,
+    loaded: usize,
 }
 
-/// The chain map of a class of [`CtauProducts`]: its filtration, weight and level, its cochain on
-/// $P_a$, the weights it is read to on each component, and the map lifted that far.
+/// The chain map of a class of [`CtauProducts`]: its name in the store, its filtration, weight and
+/// level, its cochain on $P_a$, the weights it is read to on each component, and the map lifted
+/// that far.
 struct CtauMap {
+    name: String,
     a: i32,
     u: i32,
     k: i32,
@@ -1161,6 +1178,30 @@ fn element_degree((a, u, _, k): Element) -> [i32; 3] {
 }
 
 impl<'a, 'b> CtauProducts<'a, 'b> {
+    /// Reads the maps of every round in the store.
+    fn open(&mut self) -> anyhow::Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        while let Some(data) = store.read(SaveKind::ChainMap, Bidegree::n_s(self.rounds, 0))? {
+            let mut r = &data[..];
+            while !r.is_empty() {
+                let mut chunk = || -> anyhow::Result<Vec<u8>> {
+                    let (len, rest) = r.split_at(4);
+                    let len = u32::from_le_bytes(len.try_into()?) as usize;
+                    let (chunk, rest) = rest.split_at(len);
+                    r = rest;
+                    Ok(chunk.to_vec())
+                };
+                let name = String::from_utf8(chunk()?)?;
+                let map = chunk()?;
+                self.saved.insert(name, map);
+            }
+            self.rounds += 1;
+        }
+        Ok(())
+    }
+
     /// The algebra of the elements `elements`, with the products by the $h_j$ of `h`.
     fn new(
         (elements, ext, q, bb): (
@@ -1173,6 +1214,7 @@ impl<'a, 'b> CtauProducts<'a, 'b> {
         max_t: Arc<[i32]>,
         h_transfer: &'a Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
+        store: Option<ZarrSaveStore>,
     ) -> Self {
         let mut basis: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
         for x in 0..elements.len() as u32 {
@@ -1197,6 +1239,10 @@ impl<'a, 'b> CtauProducts<'a, 'b> {
             position,
             maps: Vec::new(),
             extended: 0,
+            store,
+            rounds: 0,
+            saved: FxHashMap::default(),
+            loaded: 0,
         }
     }
 
@@ -1274,7 +1320,10 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
             .filter(|(_, v)| !v.is_empty())
             .map(|(key, v)| (key, v.into_iter().collect()))
             .collect();
+        let [n, s, w] = d.coords();
+        let bits: Vec<String> = class.iter_nonzero().map(|(i, _)| i.to_string()).collect();
         self.maps.push(CtauMap {
+            name: format!("{n}_{s}_{w}_{}", bits.join("-")),
             a,
             u,
             k,
@@ -1308,14 +1357,62 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
             })
             .collect();
         self.extended += extended;
-        todo.into_maybe_par_iter().for_each(|m| match &mut m.map {
-            Some(map) => map.extend(sections, q, &m.reads),
-            None => {
-                let map = TwistedChainMap::new(sections, (m.a, m.u), &m.cochain, max_t, &m.reads);
-                map.lift_all(sections, q);
-                m.map = Some(map);
+        let saved = &self.saved;
+        let keep = self.store.is_some();
+        // each map with whether it was read, and its bytes if it grew
+        let done: anyhow::Result<Vec<(bool, Option<(&str, Vec<u8>)>)>> = (todo
+            .into_maybe_par_iter())
+        .map(|m| {
+            let mut loaded = false;
+            if m.map.is_none()
+                && let Some(data) = saved.get(&m.name)
+            {
+                m.map = Some(TwistedChainMap::from_bytes(
+                    sections,
+                    (m.a, m.u),
+                    &m.cochain,
+                    max_t,
+                    &mut &data[..],
+                )?);
+                loaded = true;
             }
-        });
+            let before = m.map.as_ref().map(|map| map.footprint().1);
+            match &mut m.map {
+                Some(map) => map.extend(sections, q, &m.reads),
+                None => {
+                    let map =
+                        TwistedChainMap::new(sections, (m.a, m.u), &m.cochain, max_t, &m.reads);
+                    map.lift_all(sections, q);
+                    m.map = Some(map);
+                }
+            }
+            let map = m.map.as_ref().unwrap();
+            let grew = !loaded || before != Some(map.footprint().1);
+            let bytes = if keep && grew {
+                let mut buf = Vec::new();
+                map.to_bytes(&mut buf)?;
+                Some((m.name.as_str(), buf))
+            } else {
+                None
+            };
+            Ok((loaded, bytes))
+        })
+        .collect();
+        let done = done?;
+        self.loaded += done.iter().filter(|d| d.0).count();
+        let mut round = Vec::new();
+        for (name, bytes) in done.into_iter().filter_map(|d| d.1) {
+            for chunk in [name.as_bytes(), &bytes] {
+                round.extend((chunk.len() as u32).to_le_bytes());
+                round.extend(chunk);
+            }
+        }
+        if let Some(store) = &self.store
+            && !round.is_empty()
+        {
+            store.write(SaveKind::ChainMap, Bidegree::n_s(self.rounds, 0), &round)?;
+            self.rounds += 1;
+        }
         Ok(())
     }
 

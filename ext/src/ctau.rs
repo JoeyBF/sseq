@@ -1773,8 +1773,11 @@ pub struct TwistedChainMap {
     /// The filtration and weight of the cocycle.
     a: i32,
     u: i32,
-    /// The generators of $P_s$ lifted on are those of degree at most `max_t[s]`.
+    /// The generators of $P_s$ lifted on are those of degree at most `max_t[s]`; the components
+    /// lifted so far are complete on those of degree at most `covered[s]`, which is `max_t[s]`
+    /// unless the map was read from bytes written over fewer generators.
     max_t: Vec<i32>,
+    covered: Vec<i32>,
     /// The highest degree in $P_j$ kept in $F_j$, by `j`.
     max_p: Vec<i32>,
     /// Each $F_j$, once lifted.
@@ -1841,6 +1844,7 @@ impl TwistedChainMap {
             a,
             u,
             max_t: max_t.to_vec(),
+            covered: max_t.to_vec(),
             max_p,
             levels,
             by_generator,
@@ -1864,6 +1868,89 @@ impl TwistedChainMap {
         let prev = self.level(j - 1, sections, q);
         let _ = self.levels[j].set(self.lift(j as i32, prev, sections, q, -1));
         self.levels[j].get().unwrap()
+    }
+
+    /// Writes the components lifted to `buf`: the number lifted, the degrees kept `max_p`, then
+    /// for each $F_j$ with $j \geq 1$ its terms by generator of $P_{a+j}$. $F_0$ is the cocycle,
+    /// which a reader has.
+    pub fn to_bytes(&self, buf: &mut Vec<u8>) -> std::io::Result<()> {
+        let lifted = self.levels.iter().take_while(|l| l.get().is_some()).count();
+        buf.extend((lifted as u32).to_le_bytes());
+        for list in [&self.max_p, &self.covered] {
+            buf.extend((list.len() as u32).to_le_bytes());
+            for &p in list {
+                buf.extend(p.to_le_bytes());
+            }
+        }
+        for level in self.levels.iter().take(lifted).skip(1) {
+            let mut gens: Vec<(&(i32, u32), &Vec<(QMono, FpVector)>)> =
+                level.get().unwrap().iter().collect();
+            gens.sort_unstable_by_key(|g| *g.0);
+            buf.extend((gens.len() as u32).to_le_bytes());
+            for (&(t, l), terms) in gens {
+                buf.extend(t.to_le_bytes());
+                buf.extend(l.to_le_bytes());
+                buf.extend((terms.len() as u32).to_le_bytes());
+                for (n, v) in terms {
+                    for e in n {
+                        buf.extend(e.to_le_bytes());
+                    }
+                    buf.extend((v.len() as u32).to_le_bytes());
+                    v.to_bytes(buf)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The map [`Self::to_bytes`] wrote to `data`, of the cocycle with the values `g` on the
+    /// generators of $P_a$ and of weight `u`, lifted on the generators of $P_s$ of degree at most
+    /// `max_t[s]`; [`Self::extend`] completes it on the generators it was not written over.
+    pub fn from_bytes<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
+        sections: &Sections<CC>,
+        (a, u): (i32, i32),
+        g: &FxHashMap<(i32, u32), QPoly>,
+        max_t: &[i32],
+        data: &mut &[u8],
+    ) -> std::io::Result<Self> {
+        fn word(data: &mut &[u8]) -> std::io::Result<u32> {
+            let mut w = [0; 4];
+            std::io::Read::read_exact(data, &mut w)?;
+            Ok(u32::from_le_bytes(w))
+        }
+        let lifted = word(data)? as usize;
+        let len = word(data)? as usize;
+        let max_p: Vec<i32> = (0..len)
+            .map(|_| Ok(word(data)? as i32))
+            .collect::<std::io::Result<_>>()?;
+        let len = word(data)? as usize;
+        let covered: Vec<i32> = (0..len)
+            .map(|_| Ok(word(data)? as i32))
+            .collect::<std::io::Result<_>>()?;
+        let mut map = Self::new(sections, (a, u), g, max_t, &max_p);
+        map.covered = covered;
+        for j in 1..lifted {
+            let mut level: Level = FxHashMap::default();
+            for _ in 0..word(data)? {
+                let t = word(data)? as i32;
+                let l = word(data)?;
+                let count = word(data)? as usize;
+                let mut terms = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut n: QMono = [0; Q_VARS];
+                    for e in &mut n {
+                        let mut b = [0; 2];
+                        std::io::Read::read_exact(data, &mut b)?;
+                        *e = u16::from_le_bytes(b);
+                    }
+                    let len = word(data)? as usize;
+                    terms.push((n, FpVector::from_bytes(TWO, len, data)?));
+                }
+                level.insert((t, l), terms);
+            }
+            map.levels[j].set(level).unwrap();
+        }
+        Ok(map)
     }
 
     /// Lifts every component.
@@ -1900,7 +1987,7 @@ impl TwistedChainMap {
         for j in (0..count.saturating_sub(1)).rev() {
             wanted[j] = wanted[j].max(wanted[j + 1]);
         }
-        if wanted == old {
+        if wanted == old && self.covered == self.max_t {
             return;
         }
         self.max_p = wanted;
@@ -1908,7 +1995,9 @@ impl TwistedChainMap {
         self.by_generator = (0..count).map(|_| Default::default()).collect();
         for j in 1..count {
             let kept = old.get(j).copied().unwrap_or(-1);
-            if self.max_p[j] == kept {
+            let s = (self.a + j as i32) as usize;
+            let complete = |s: usize| self.covered(s as i32) == self.max_t[s];
+            if self.max_p[j] == kept && complete(s) && complete(s - 1) {
                 continue;
             }
             let prev = self.levels[j - 1]
@@ -1916,14 +2005,28 @@ impl TwistedChainMap {
                 .expect("the component below lifted");
             let gained = self.lift(j as i32, prev, sections, q, kept);
             let mut level = self.levels[j].take().unwrap_or_default();
-            for (z, terms) in gained {
-                level.entry(z).or_default().extend(terms);
+            for (z, gains) in gained {
+                let terms = level.entry(z).or_default();
+                for (n, v) in gains {
+                    match terms.iter_mut().find(|t| t.0 == n) {
+                        Some(t) => t.1.add(&v, 1),
+                        None => terms.push((n, v)),
+                    }
+                }
+                terms.retain(|t| !t.1.is_zero());
             }
             self.levels[j].set(level).unwrap();
         }
+        self.covered = self.max_t.clone();
     }
 
-    /// $F_j$ from `prev`, $F_{j-1}$, its terms of degree in $P_j$ above `kept`.
+    /// The degree through which the components lifted are complete on the generators of $P_s$.
+    fn covered(&self, s: i32) -> i32 {
+        self.covered.get(s as usize).copied().unwrap_or(-1)
+    }
+
+    /// $F_j$ from `prev`, $F_{j-1}$, its terms of degree in $P_j$ above `kept`, and all those
+    /// through generators beyond [`Self::covered`].
     fn lift<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
         &self,
         j: i32,
@@ -1934,6 +2037,7 @@ impl TwistedChainMap {
     ) -> Level {
         use maybe_rayon::prelude::*;
         let (a, u, max_t) = (self.a, self.u, &self.max_t);
+        let covered = |s: i32| self.covered(s);
         let max_p = self.max_p[j as usize];
         let res = sections.res;
         let s = a + j;
@@ -1963,6 +2067,8 @@ impl TwistedChainMap {
                     let Some(terms) = prev.get(&y) else {
                         continue;
                     };
+                    // whether the terms through y were lifted before, up to the degree kept
+                    let old = t <= covered(s) && y.0 <= covered(s - 1);
                     let theta = sections.ops.pack(og.operation_degree, og.operation_index);
                     let lefts: Vec<(PackedXi, i32, usize)> = left_factors(theta)
                         .into_iter()
@@ -1975,7 +2081,7 @@ impl TwistedChainMap {
                         let p = og.generator_degree - u + mono_degree(n);
                         let psi = q.coaction(n);
                         for &(left, ld, li) in &lefts {
-                            if p + ld > max_p || p + ld <= kept {
+                            if p + ld > max_p || (p + ld <= kept && old) {
                                 continue;
                             }
                             let right = theta - left;
