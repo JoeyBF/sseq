@@ -65,6 +65,11 @@ impl Elements {
         self.list.is_empty()
     }
 
+    /// The element of index `i`.
+    pub fn get(&self, i: u32) -> Element {
+        self.list[i as usize]
+    }
+
     /// The index of an element.
     pub fn index(&self, x: &Element) -> Option<u32> {
         self.index.get(x).copied()
@@ -111,10 +116,9 @@ pub struct Transfer<'a, B> {
     lifted: DashMap<Classical, (Arc<Prepared>, u32)>,
     /// By source and power $e$.
     swept: FxHashMap<(Key, u32), Swept>,
-    /// For a target: the tower of each functional alive there and the inverse of their
-    /// matrix on the tower generators.
-    #[allow(clippy::type_complexity)]
-    basis: FxHashMap<Key, Arc<(Vec<usize>, Vec<Vec<bool>>)>>,
+    /// At a key: the functionals alive there, the tower of each, their matrix on the tower
+    /// generators and its inverse.
+    basis: FxHashMap<Key, Arc<Pairing>>,
     /// Coordinates pushed, and coordinates $h^T$ produced.
     pushed: usize,
     transposed: usize,
@@ -431,19 +435,29 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     /// order of the functionals alive there: they are dual to the towers only up to a
     /// unitriangular change of basis, as in motivic_d3_ctau's DELTA_OUT.
     fn towers(&mut self, key: Key, vals: &[bool]) -> Vec<usize> {
+        let basis = self.pairing(key);
+        assert_eq!(basis.inverse.len(), vals.len());
+        (basis.inverse.iter().enumerate())
+            .filter(|(_, row)| row.iter().zip(vals).filter(|&(&r, &v)| r && v).count() % 2 == 1)
+            .map(|(c, _)| basis.tower[c])
+            .collect()
+    }
+
+    /// The functionals alive at `key` and how they pair with the towers there.
+    fn pairing(&mut self, key: Key) -> Arc<Pairing> {
         let (ta, tu, tk) = key;
-        let space = |a, u| self.ext.space(self.q, self.bb, a, u);
-        let basis = Arc::clone(self.basis.entry(key).or_insert_with(|| {
-            let tspace = space(ta, tu);
-            let funcs = self.dual.towers_at(ta, tu);
-            let js: Vec<usize> = (0..funcs.len())
+        let (q, bb, ext, dual) = (self.q, self.bb, self.ext, self.dual);
+        Arc::clone(self.basis.entry(key).or_insert_with(|| {
+            let tspace = ext.space(q, bb, ta, tu);
+            let funcs = dual.towers_at(ta, tu);
+            let alive: Vec<usize> = (0..funcs.len())
                 .filter(|&j| {
                     let birth = tspace.level(funcs[j].psi()[0]) as i32;
                     birth <= tk && tk < funcs[j].death() as i32
                 })
                 .collect();
-            let tred = self.ext.reduced(ta, tu).unwrap();
-            let tower: Vec<usize> = js
+            let tred = ext.reduced(ta, tu).unwrap();
+            let tower: Vec<usize> = alive
                 .iter()
                 .map(|&j| {
                     let c = tred.echelon.pivot_column(funcs[j].psi()[0] as usize)?;
@@ -451,7 +465,7 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
                 })
                 .collect::<Option<_>>()
                 .expect("a functional without a tower");
-            let m: Vec<Vec<bool>> = js
+            let matrix: Vec<Vec<bool>> = alive
                 .iter()
                 .map(|&j| {
                     tower
@@ -464,19 +478,71 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
                         .collect()
                 })
                 .collect();
-            Arc::new((
+            let inverse = invert(&matrix).expect("functionals not dual to the towers");
+            Arc::new(Pairing {
+                alive,
                 tower,
-                invert(&m).expect("functionals not dual to the towers"),
-            ))
-        }));
-        let (tower, inv) = &*basis;
-        assert_eq!(inv.len(), vals.len());
-        inv.iter()
-            .enumerate()
-            .filter(|(_, row)| row.iter().zip(vals).filter(|&(&r, &v)| r && v).count() % 2 == 1)
-            .map(|(c, _)| tower[c])
+                matrix,
+                inverse,
+            })
+        }))
+    }
+
+    /// The product of the element `x` by a class of $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of
+    /// polynomial degree zero, as elements: `map` takes each tower of the export (by filtration,
+    /// weight and number) to the towers whose functionals pulled back along the product contain
+    /// its own, as the export writes products.
+    pub fn product(
+        &mut self,
+        elements: &Elements,
+        map: &FxHashMap<(i32, i32, u32), Vec<(i32, i32, u32)>>,
+        x: Element,
+    ) -> Vec<u32> {
+        let (a, u, t, k) = x;
+        let source = self.pairing((a, u, k));
+        let Some(col) = source.tower.iter().position(|&s| s == t as usize) else {
+            return Vec::new();
+        };
+        // The values on the product of the functionals at the target, by their number there.
+        let mut target: Option<(i32, i32)> = None;
+        let mut values: FxHashMap<u32, bool> = FxHashMap::default();
+        for (row, &j) in source.alive.iter().enumerate() {
+            if !source.matrix[row][col] {
+                continue;
+            }
+            for &(a2, u2, i2) in map.get(&(a, u, j as u32)).map_or(&[][..], Vec::as_slice) {
+                assert!(
+                    target.is_none_or(|t| t == (a2, u2)),
+                    "a product into two spaces"
+                );
+                target = Some((a2, u2));
+                *values.entry(i2).or_default() ^= true;
+            }
+        }
+        let Some((a2, u2)) = target else {
+            return Vec::new();
+        };
+        let tgt = self.pairing((a2, u2, k));
+        let vals: Vec<bool> = (tgt.alive.iter())
+            .map(|&j| values.get(&(j as u32)).copied().unwrap_or(false))
+            .collect();
+        self.towers((a2, u2, k), &vals)
+            .into_iter()
+            .filter_map(|t2| elements.index(&(a2, u2, t2 as u32, k)))
             .collect()
     }
+}
+
+/// How the functionals alive at a key pair with the towers there.
+struct Pairing {
+    /// The functionals alive, by their number in the export.
+    alive: Vec<usize>,
+    /// The tower each of them pivots on.
+    tower: Vec<usize>,
+    /// Their values on the generators of those towers, by functional then tower.
+    matrix: Vec<Vec<bool>>,
+    /// The inverse of `matrix`.
+    inverse: Vec<Vec<bool>>,
 }
 
 /// Where $\delta_e$ takes a space at a level.

@@ -1,7 +1,7 @@
 //! The C-motivic Adams $E_2$ page as an $\mathbb{F}_2[\tau]$-module, by perturbation from $E_1$.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -78,6 +78,9 @@ struct Options {
     resume: Option<PathBuf>,
     /// `HPL_D3=<file>`: $\delta_1$ from the `DELTA_OUT` of `motivic_d3_ctau`.
     d3: Option<PathBuf>,
+    /// `HPL_PRODUCTS=1`: keeps the tower export in `<out dir>/ctau_export` and writes the
+    /// products by $h_1, \dots, h_4$ on the $\tau$-torsion ([`bockstein_h`]).
+    products: bool,
 }
 
 impl Options {
@@ -114,6 +117,7 @@ impl Options {
             complex: path("HPL_COMPLEX"),
             resume: path("HPL_RESUME"),
             d3: path("HPL_D3"),
+            products: std::env::var("HPL_PRODUCTS").is_ok(),
         })
     }
 
@@ -236,8 +240,11 @@ fn main() -> anyhow::Result<()> {
     let dual = {
         let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
         let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
-        let scratch =
-            std::env::temp_dir().join(format!("motivic_hpl_chain_{}", std::process::id()));
+        let scratch = if options.products {
+            options.out.join("ctau_export")
+        } else {
+            std::env::temp_dir().join(format!("motivic_hpl_chain_{}", std::process::id()))
+        };
         std::fs::create_dir_all(&scratch)?;
         let (dual, _) = ext::ctau_dual::export(
             &q,
@@ -253,7 +260,9 @@ fn main() -> anyhow::Result<()> {
                 products: Vec::new(),
             },
         )?;
-        std::fs::remove_dir_all(&scratch)?;
+        if !options.products {
+            std::fs::remove_dir_all(&scratch)?;
+        }
         dual
     };
     eprintln!("functionals: {:.1?}", begin.elapsed());
@@ -300,6 +309,22 @@ fn main() -> anyhow::Result<()> {
         complex.save(&options.out)?;
         let (homology, excess) = report(&options, &complex)?;
         if excess.is_empty() {
+            if options.products {
+                // ∂x = [τ^{-1} δ^E x] needs the terms τ^e y with e - 1 below the orders of the
+                // classes it can land on, which the rounds need not have reached.
+                let mut by_known: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                for (x, need) in bockstein_powers(&complex, &homology) {
+                    by_known.entry(complex.known[x]).or_default().push(x);
+                    complex.known[x] = need;
+                }
+                let raised: usize = by_known.values().map(Vec::len).sum();
+                for (known, xs) in by_known {
+                    compute(&mut complex, &xs, known + 1);
+                }
+                eprintln!("raised {raised} elements for the Bockstein");
+                let homology = complex.homology(options.max_n + 2);
+                bockstein_h(&options, &elements, &complex, &homology, &mut transfer)?;
+            }
             break;
         }
         let raised = complex.refine(&homology, &excess);
@@ -385,4 +410,165 @@ fn report(
     }
     f.flush()?;
     Ok((homology, excess))
+}
+
+/// The elements whose $\partial$ needs more powers of $\tau$ than known, with the power: the
+/// largest order of a class in the bidegree $\partial$ lands in, or the power to which an
+/// undecided one there is known.
+fn bockstein_powers(complex: &PartialComplex, homology: &TauExt) -> Vec<(usize, u32)> {
+    let mut order: FxHashMap<(i32, i32), u32> = FxHashMap::default();
+    for c in &homology.classes {
+        let o = match (c.order, c.known) {
+            (Some(o), _) => o,
+            (None, u32::MAX) => continue,
+            (None, p) => p,
+        };
+        let slot = order.entry((c.h, c.t)).or_default();
+        *slot = (*slot).max(o);
+    }
+    (0..complex.known.len())
+        .filter_map(|x| {
+            let need = *order.get(&(complex.hdeg[x] + 1, complex.deg[x]))?;
+            (complex.known[x] < need).then_some((x, need))
+        })
+        .collect()
+}
+
+/// The products by $h_1, \dots, h_4$ on the kernel of $\tau$, which is the image of the Bockstein
+/// $\partial[u] = [\tau^{-1} \delta^E u]$ of $u \in E_1$. As $\partial$ is a map of modules,
+/// $h_j \partial(u) = \partial(h_j u)$ with $h_j u$ the product in $\mathrm{Ext}$ over
+/// $A_\mathbb{C}/\tau$ that the tower export wrote, so no correction in $\tau$ enters.
+///
+/// Writes `bockstein_h.csv` as `n,s,w,j,kernel,rank,inconsistent` by the tridegree of the source
+/// in the kernel of $\tau$: its dimension, the rank of $h_j$ on it, and the combinations whose
+/// $\partial$ vanishes while that of their product does not, which the module identity forbids.
+fn bockstein_h(
+    options: &Options,
+    elements: &Elements,
+    complex: &PartialComplex,
+    homology: &TauExt,
+    transfer: &mut Transfer<'_, SavedBackbone>,
+) -> anyhow::Result<()> {
+    use std::io::BufRead;
+    let dir = options.out.join("ctau_export");
+    let path = std::fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with("_h.csv"))
+        .context("no h.csv in the tower export")?;
+    let id = |s: &str| -> anyhow::Result<(i32, i32, u32)> {
+        let v: Vec<&str> = s.split('_').collect();
+        Ok((v[0].parse()?, v[1].parse()?, v[2].parse()?))
+    };
+    type Tower = (i32, i32, u32);
+    let mut h: [FxHashMap<Tower, Vec<Tower>>; 5] = Default::default();
+    for line in std::io::BufReader::new(std::fs::File::open(&path)?)
+        .lines()
+        .skip(1)
+    {
+        let line = line?;
+        let mut parts = line.splitn(3, ',');
+        let j: u8 = parts.next().context("j")?.parse()?;
+        let source = id(parts.next().context("source")?)?;
+        let targets = parts.next().unwrap_or("");
+        let v = targets.split(' ').filter(|t| !t.is_empty()).map(id);
+        h[j as usize].insert(source, v.collect::<anyhow::Result<_>>()?);
+    }
+    // ∂ of a sum of elements, as (class, power) sorted, or None if it does not classify.
+    let boundary = |xs: &[u32]| -> Option<Vec<(u32, u32)>> {
+        let Some(&x0) = xs.first() else {
+            return Some(Vec::new());
+        };
+        let mut ys: Vec<u32> = Vec::new();
+        for &x in xs {
+            for &(y, e) in &complex.columns[x as usize] {
+                debug_assert!(e >= 1);
+                ys.push(y);
+            }
+        }
+        ys.sort_unstable();
+        let mut odd = Vec::with_capacity(ys.len());
+        for run in ys.chunk_by(|a, b| a == b) {
+            if run.len() % 2 == 1 {
+                odd.push(run[0]);
+            }
+        }
+        let mut v = homology.classify(&odd, complex.weight[x0 as usize] + 1)?;
+        v.sort_unstable();
+        Some(v)
+    };
+    type Key = (i32, i32, i32, u8);
+    // By source tridegree and j: the pairs (∂u, ∂(h_j u)).
+    let mut pairs: BTreeMap<Key, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> = BTreeMap::new();
+    let mut unread = 0usize;
+    for x in 0..elements.len() as u32 {
+        let (a, u, i, k) = elements.get(x);
+        let Some(dx) = boundary(&[x]) else {
+            unread += 1;
+            continue;
+        };
+        let (t, s, w) = (
+            complex.deg[x as usize],
+            complex.hdeg[x as usize] + 1,
+            complex.weight[x as usize] + 1,
+        );
+        for j in 1..=4u8 {
+            let targets = transfer.product(elements, &h[j as usize], (a, u, i, k));
+            let Some(dhx) = boundary(&targets) else {
+                unread += 1;
+                continue;
+            };
+            pairs
+                .entry((t - s, s, w, j))
+                .or_default()
+                .push((dx.clone(), dhx));
+        }
+    }
+    let out = options.out.join("bockstein_h.csv");
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
+    writeln!(f, "n,s,w,j,kernel,rank,inconsistent")?;
+    let (mut total_rank, mut total_bad) = (0usize, 0usize);
+    for ((n, s, w, j), list) in pairs {
+        // Eliminate on ∂u carrying ∂(h_j u) along; a zero ∂u left with a nonzero product is an
+        // inconsistency, and the products left on pivots span the image.
+        let mut pivots: Vec<(BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>)> = Vec::new();
+        let mut bad = 0;
+        for (dx, dhx) in list {
+            let mut l: BTreeSet<(u32, u32)> = dx.into_iter().collect();
+            let mut r: BTreeSet<(u32, u32)> = dhx.into_iter().collect();
+            for (pl, pr) in &pivots {
+                if l.contains(pl.last().unwrap()) {
+                    l = l.symmetric_difference(pl).copied().collect();
+                    r = r.symmetric_difference(pr).copied().collect();
+                }
+            }
+            if l.is_empty() {
+                bad += usize::from(!r.is_empty());
+            } else {
+                pivots.push((l, r));
+            }
+        }
+        let kernel = pivots.len();
+        let mut image: Vec<BTreeSet<(u32, u32)>> = Vec::new();
+        for (_, mut r) in pivots {
+            for p in &image {
+                if r.contains(p.last().unwrap()) {
+                    r = r.symmetric_difference(p).copied().collect();
+                }
+            }
+            if !r.is_empty() {
+                image.push(r);
+            }
+        }
+        if kernel > 0 && n <= options.max_n {
+            writeln!(f, "{n},{s},{w},{j},{kernel},{},{bad}", image.len())?;
+        }
+        total_rank += image.len();
+        total_bad += bad;
+    }
+    f.flush()?;
+    eprintln!(
+        "Bockstein h_j products: rank {total_rank} in all, {total_bad} inconsistent, {unread} unread"
+    );
+    Ok(())
 }
