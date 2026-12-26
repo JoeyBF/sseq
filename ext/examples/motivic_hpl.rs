@@ -333,19 +333,38 @@ fn main() -> anyhow::Result<()> {
         if excess.is_empty() {
             if options.products {
                 // ∂x = [τ^{-1} δ^E x] needs the terms τ^e y with e - 1 below the orders of the
-                // classes it can land on, which the rounds need not have reached.
-                let mut by_known: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-                for (x, need) in bockstein_powers(&complex, &homology) {
-                    by_known.entry(complex.known[x]).or_default().push(x);
-                    complex.known[x] = need;
+                // classes it can land on, which the rounds need not have reached; raising
+                // decides orders further, which may ask for more, up to RAISE_PASSES times
+                let mut homology = homology;
+                let mut need = homology.powers_needed();
+                for pass in 0..RAISE_PASSES {
+                    let mut by_known: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+                    for (x, need) in bockstein_powers(&complex, &need) {
+                        by_known.entry(complex.known[x]).or_default().push(x);
+                        complex.known[x] = need;
+                    }
+                    if by_known.is_empty() {
+                        break;
+                    }
+                    let raised: usize = by_known.values().map(Vec::len).sum();
+                    for (known, xs) in by_known {
+                        compute(&mut complex, &xs, known + 1);
+                    }
+                    eprintln!("pass {pass}: raised {raised} elements for the Bockstein");
+                    homology = complex.homology(options.max_n + 2);
+                    need = homology.powers_needed();
                 }
-                let raised: usize = by_known.values().map(Vec::len).sum();
-                for (known, xs) in by_known {
-                    compute(&mut complex, &xs, known + 1);
-                }
-                eprintln!("raised {raised} elements for the Bockstein");
-                let homology = complex.homology(options.max_n + 2);
-                bockstein_h(&options, &elements, &complex, &homology, &mut transfer)?;
+                let short = bockstein_powers(&complex, &need).len();
+                eprintln!("{short} elements short of the powers their ∂ needs, left unread");
+                let (homology, need) = (homology, need);
+                bockstein_h(
+                    &options,
+                    &elements,
+                    &complex,
+                    &homology,
+                    &need,
+                    &mut transfer,
+                )?;
                 let h = read_h(&options.out.join("ctau_export"))?;
                 let factors = factors(&elements, &complex, &homology, options.factor_n);
                 let res = ext::utils::construct_from_save(&options.save)?;
@@ -397,7 +416,9 @@ fn main() -> anyhow::Result<()> {
                         rss_gb()
                     );
                     write_factors(&options, &homology, &factors, &chosen)?;
-                    bockstein_products(&options, &elements, &complex, &homology, &mul, &chosen)?;
+                    bockstein_products(
+                        &options, &elements, &complex, &homology, &need, &mul, &chosen,
+                    )?;
                     let (bytes, terms) = (mul.chains.values())
                         .map(|m| m.footprint())
                         .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
@@ -505,24 +526,19 @@ fn report(
     Ok((homology, excess))
 }
 
-/// The elements whose $\partial$ needs more powers of $\tau$ than known, with the power: the
-/// largest order of a class in the bidegree $\partial$ lands in, or one more than the power to
-/// which an undecided one there is known.
-fn bockstein_powers(complex: &PartialComplex, homology: &TauExt) -> Vec<(usize, u32)> {
-    let mut order: FxHashMap<(i32, i32), u32> = FxHashMap::default();
-    for c in &homology.classes {
-        let o = match (c.order, c.known) {
-            (Some(o), _) => o,
-            (None, u32::MAX) => continue,
-            // of order above p: its coefficient at τ^p counts, which δ to τ^{p+1} gives
-            (None, p) => p + 1,
-        };
-        let slot = order.entry((c.h, c.t)).or_default();
-        *slot = (*slot).max(o);
-    }
+/// The most times the elements are raised for the Bockstein, each pass deciding orders further,
+/// which may ask for more: the rest is left unread.
+const RAISE_PASSES: usize = 6;
+
+/// The elements whose $\partial$ needs more powers of $\tau$ than known, with the power, by
+/// [`TauExt::powers_needed`].
+fn bockstein_powers(
+    complex: &PartialComplex,
+    need: &FxHashMap<(i32, i32), u32>,
+) -> Vec<(usize, u32)> {
     (0..complex.known.len())
         .filter_map(|x| {
-            let need = *order.get(&(complex.hdeg[x] + 1, complex.deg[x]))?;
+            let need = *need.get(&(complex.hdeg[x] + 1, complex.deg[x]))?;
             (complex.known[x] < need).then_some((x, need))
         })
         .collect()
@@ -541,10 +557,11 @@ fn bockstein_h(
     elements: &Elements,
     complex: &PartialComplex,
     homology: &TauExt,
+    need: &FxHashMap<(i32, i32), u32>,
     transfer: &mut Transfer<'_, SavedBackbone>,
 ) -> anyhow::Result<()> {
     let h = read_h(&options.out.join("ctau_export"))?;
-    let boundary = |xs: &[u32]| boundary(complex, homology, xs);
+    let boundary = |xs: &[u32]| boundary(complex, homology, need, xs);
     type Key = (i32, i32, i32, u8);
     // By source tridegree and j: the pairs (∂u, ∂(h_j u)).
     let mut pairs: BTreeMap<Key, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> = BTreeMap::new();
@@ -675,11 +692,22 @@ fn read_h(dir: &Path) -> anyhow::Result<Vec<FxHashMap<Tower, Vec<Tower>>>> {
 }
 
 /// $\partial$ of a sum of elements of one bidegree, as `(class, power)` sorted, or `None` if it
-/// does not classify.
-fn boundary(complex: &PartialComplex, homology: &TauExt, xs: &[u32]) -> Option<Vec<(u32, u32)>> {
+/// does not classify or an element's $\delta$ is not known through the power `need` asks.
+fn boundary(
+    complex: &PartialComplex,
+    homology: &TauExt,
+    need: &FxHashMap<(i32, i32), u32>,
+    xs: &[u32],
+) -> Option<Vec<(u32, u32)>> {
     let Some(&x0) = xs.first() else {
         return Some(Vec::new());
     };
+    let n = *need
+        .get(&(complex.hdeg[x0 as usize] + 1, complex.deg[x0 as usize]))
+        .unwrap_or(&0);
+    if xs.iter().any(|&x| complex.known[x as usize] < n) {
+        return None;
+    }
     let mut ys: Vec<u32> = Vec::new();
     for &x in xs {
         for &(y, e) in &complex.columns[x as usize] {
@@ -924,13 +952,14 @@ fn bockstein_products(
     elements: &Elements,
     complex: &PartialComplex,
     homology: &TauExt,
+    need: &FxHashMap<(i32, i32), u32>,
     mul: &Multiplier,
     factors: &[&Factor],
 ) -> anyhow::Result<()> {
     type Tri3 = (i32, i32, i32);
     // By factor tridegree and source tridegree: the images, and the inconsistent pairs.
     let dxs: Vec<Option<Vec<(u32, u32)>>> = (0..elements.len() as u32)
-        .map(|x| boundary(complex, homology, &[x]))
+        .map(|x| boundary(complex, homology, need, &[x]))
         .collect();
     use maybe_rayon::prelude::*;
     // each factor on its own: its images by source tridegree, and the sources unread
@@ -961,7 +990,7 @@ fn bockstein_products(
                 for e in &f.reduction {
                     targets.extend(mul.mul(x, elements.index(e).unwrap()));
                 }
-                let Some(dfx) = boundary(complex, homology, &odd(targets)) else {
+                let Some(dfx) = boundary(complex, homology, need, &odd(targets)) else {
                     unread += 1;
                     continue;
                 };

@@ -480,6 +480,24 @@ impl TauExt {
         }
     }
 
+    /// By bidegree $(h, t)$, the power of $\tau$ through which $\delta$ into it must be known for
+    /// $\partial = \tau^{-1} \delta$ to classify: the largest order of a class there, or one more
+    /// than the power through which an undecided one is known, its coefficient at that power
+    /// counting.
+    pub fn powers_needed(&self) -> FxHashMap<(i32, i32), u32> {
+        let mut need: FxHashMap<(i32, i32), u32> = FxHashMap::default();
+        for c in &self.classes {
+            let o = match (c.order, c.known) {
+                (Some(o), _) => o,
+                (None, u32::MAX) => continue,
+                (None, p) => p + 1,
+            };
+            let slot = need.entry((c.h, c.t)).or_default();
+            *slot = (*slot).max(o);
+        }
+        need
+    }
+
     /// The class of a cocycle of $C^h$ at weight `w`, given by its cells (each with
     /// $\tau^{w(c) - w}$), as `(class, τ-power)` over the generators; `None` if it is not a
     /// cocycle as far as the reduction can tell.
