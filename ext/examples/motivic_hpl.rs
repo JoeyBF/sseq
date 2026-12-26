@@ -744,19 +744,22 @@ fn factors(
         .collect()
 }
 
-/// The factors whose reduction is no sum of products of the reductions of an earlier one of them
-/// and of any factor, in order of stem and filtration, with the towers of their reductions
-/// decided as they are found.
+/// Factors whose reductions mod $\tau$ span those of all factors modulo the products
+/// $r(g) r(C)$, $g$ a factor chosen in a lower tridegree and $C$ any factor, chosen tridegree by
+/// tridegree in order of stem and filtration, with the towers of their reductions decided as they
+/// are found.
 ///
 /// On the kernel of $\tau$ a factor acts as any class with its reduction, since $\tau$-multiples
 /// act as zero there: so if $r(B) = \sum r(g_i) r(C_i)$, then $B$ acts as $\sum g_i C_i$, and the
-/// products by the factors chosen determine those by the rest.
+/// products by the factors chosen determine those by the rest. Factors have positive filtration,
+/// so the products landing in a tridegree come from lower ones.
 fn indecomposables<'f>(
     mul: &mut Multiplier,
     elements: &Elements,
     homology: &TauExt,
     factors: &'f [Factor],
 ) -> Vec<&'f Factor> {
+    use maybe_rayon::prelude::*;
     type Tri3 = (i32, i32, i32);
     let tri = |f: &Factor| {
         let c = &homology.classes[f.class as usize];
@@ -767,60 +770,67 @@ fn indecomposables<'f>(
             .map(|e| elements.index(e).unwrap())
             .collect())
     };
-    let mut by_tri: FxHashMap<Tri3, Vec<&Factor>> = FxHashMap::default();
+    let mut by_tri: BTreeMap<Tri3, Vec<&Factor>> = BTreeMap::new();
     for f in factors {
         by_tri.entry(tri(f)).or_default().push(f);
     }
-    let mut order: Vec<&Factor> = factors.iter().collect();
-    order.sort_by_key(|&f| (tri(f), f.class));
+    for fs in by_tri.values_mut() {
+        fs.sort_by_key(|f| f.class);
+    }
     let mut chosen: Vec<&Factor> = Vec::new();
-    for b in order {
-        let t = tri(b);
-        // the span of the products r(g) r(C), echelon on the largest entry
-        let mut rows: Vec<BTreeSet<u32>> = Vec::new();
-        for &g in &chosen {
-            let tg = tri(g);
-            let rest = (t.0 - tg.0, t.1 - tg.1, t.2 - tg.2);
-            let Some(others) = by_tri.get(&rest) else {
-                continue;
-            };
-            let rg = indices(g);
-            for &c in others {
-                let mut v: Vec<u32> = Vec::new();
+    for (&t, fs) in &by_tri {
+        let pairs: Vec<(&Factor, &Factor)> = (chosen.iter())
+            .filter_map(|&g| {
+                let tg = tri(g);
+                Some((g, by_tri.get(&(t.0 - tg.0, t.1 - tg.1, t.2 - tg.2))?))
+            })
+            .flat_map(|(g, cs)| cs.iter().map(move |&c| (g, c)))
+            .collect();
+        let m = &*mul;
+        let products: Vec<Vec<u32>> = (pairs.into_maybe_par_iter())
+            .map(|(g, c)| {
+                let rg = indices(g);
+                let mut v = Vec::new();
                 for x in indices(c) {
                     for &e in &rg {
-                        v.extend(mul.mul(x, e));
+                        v.extend(m.mul(x, e));
                     }
                 }
-                let mut r: BTreeSet<u32> = odd(v).into_iter().collect();
-                for p in &rows {
-                    if r.contains(p.last().unwrap()) {
-                        r = r.symmetric_difference(p).copied().collect();
-                    }
-                }
-                if !r.is_empty() {
-                    rows.push(r);
-                }
-            }
-        }
-        let mut r: BTreeSet<u32> = indices(b).into_iter().collect();
-        for p in &rows {
-            if r.contains(p.last().unwrap()) {
-                r = r.symmetric_difference(p).copied().collect();
-            }
-        }
-        if r.is_empty() {
-            continue;
-        }
-        let mut towers: Vec<Tower> = (b.reduction.iter())
-            .filter(|e| e.0 >= 1)
-            .map(|&(a, u, i, _)| (a, u, i))
+                odd(v)
+            })
             .collect();
-        towers.sort_by_key(|t| (t.1, t.0, t.2));
-        for t in towers {
-            mul.decide(t);
+        // echelon on the largest entry
+        let mut rows: Vec<BTreeSet<u32>> = Vec::new();
+        let reduce = |v: Vec<u32>, rows: &mut Vec<BTreeSet<u32>>| {
+            let mut r: BTreeSet<u32> = v.into_iter().collect();
+            for p in rows.iter() {
+                if r.contains(p.last().unwrap()) {
+                    r = r.symmetric_difference(p).copied().collect();
+                }
+            }
+            let new = !r.is_empty();
+            if new {
+                rows.push(r);
+            }
+            new
+        };
+        for v in products {
+            reduce(v, &mut rows);
         }
-        chosen.push(b);
+        for &b in fs {
+            if !reduce(indices(b), &mut rows) {
+                continue;
+            }
+            let mut towers: Vec<Tower> = (b.reduction.iter())
+                .filter(|e| e.0 >= 1)
+                .map(|&(a, u, i, _)| (a, u, i))
+                .collect();
+            towers.sort_by_key(|t| (t.1, t.0, t.2));
+            for t in towers {
+                mul.decide(t);
+            }
+            chosen.push(b);
+        }
     }
     chosen
 }

@@ -1841,6 +1841,10 @@ impl TwistedChainMap {
     }
 
     /// $F_j$, lifted along with the components below it if they are not yet.
+    ///
+    /// The lift runs outside the cell, which a racing caller may fill first: the lift joins rayon
+    /// tasks, and a thread waiting in such a join can steal a task that asks for this component,
+    /// which would block on itself if the cell were held.
     fn level<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
         &self,
         j: usize,
@@ -1851,7 +1855,8 @@ impl TwistedChainMap {
             return hit;
         }
         let prev = self.level(j - 1, sections, q);
-        self.levels[j].get_or_init(|| self.lift(j as i32, prev, sections, q))
+        let _ = self.levels[j].set(self.lift(j as i32, prev, sections, q));
+        self.levels[j].get().unwrap()
     }
 
     /// Lifts every component.
