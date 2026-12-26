@@ -382,7 +382,8 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     Sections::native(&res, &ops)
                 };
-                if std::env::var("HPL_LIN").is_ok_and(|v| v == "1") {
+                // the products by Lin's ring, unless HPL_LIN=0 asks for Multiplier
+                if std::env::var("HPL_LIN").map_or(true, |v| v != "0") {
                     let ring = lin_ring(
                         &options,
                         (&elements, &ext, &q, &bb),
