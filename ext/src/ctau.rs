@@ -33,6 +33,9 @@ pub type QMono = [u16; Q_VARS];
 /// A polynomial in the $q_i$ over $\mathbb{F}_2$: the monomials with coefficient 1.
 pub type QPoly = Vec<QMono>;
 
+/// The hasher of the maps here, whose keys are small and not adversarial.
+type FxBuild = std::hash::BuildHasherDefault<rustc_hash::FxHasher>;
+
 /// A monomial $\xi^R$, equivalently the Milnor basis element $P(R)$, as [`XI_BITS`]-bit exponents
 /// of $\xi_1, \xi_2, \dots$, so that multiplying monomials is adding.
 pub type PackedXi = u128;
@@ -275,9 +278,9 @@ pub struct QAlgebra {
     /// `shorter[d][l]` is the number of monomials of degree `d` shorter than `l`.
     shorter: Vec<Vec<u32>>,
     /// The coaction on each power of a generator asked for; see [`Self::power_coaction`].
-    powers: DashMap<(usize, u16), Arc<Vec<(PackedXi, QMono)>>>,
+    powers: DashMap<(usize, u16), Arc<Vec<(PackedXi, QMono)>>, FxBuild>,
     /// The memo of [`Self::coaction`].
-    memo: DashMap<QMono, Arc<Coaction>>,
+    memo: DashMap<QMono, Arc<Coaction>, FxBuild>,
     /// The number of terms at which the memo is emptied; see [`Self::set_memo_limit`].
     memo_limit: usize,
     /// The terms put into the memo since it was last emptied.
@@ -655,7 +658,11 @@ impl QAlgebra {
 
     /// $P(R) \cdot m$.
     pub fn act(&self, r: PackedXi, m: &QMono) -> QPoly {
-        let psi = self.coaction(m);
+        self.act_by(&self.coaction(m), r, m)
+    }
+
+    /// $P(R) \cdot m$, with `psi` the [`Self::coaction`] of `m`.
+    pub fn act_by(&self, psi: &Coaction, r: PackedXi, m: &QMono) -> QPoly {
         let terms = psi.get(r);
         if terms.is_empty() {
             return Vec::new();
@@ -694,9 +701,9 @@ pub struct Term {
 /// Translates between Milnor basis elements and [`PackedXi`].
 pub struct OpTable {
     algebra: Arc<MilnorAlgebra>,
-    packed: DashMap<(i32, usize), PackedXi>,
+    packed: DashMap<(i32, usize), PackedXi, FxBuild>,
     /// The inverse of `packed`, filled as asked.
-    indices: DashMap<PackedXi, (i32, usize)>,
+    indices: DashMap<PackedXi, (i32, usize), FxBuild>,
 }
 
 impl OpTable {
@@ -1493,6 +1500,10 @@ pub struct BarCocycle {
 pub struct Sections<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> {
     res: &'a CC,
     ops: &'a OpTable,
+    /// Whether [`Self::apply`] uses the resolution's own quasi-inverses rather than row
+    /// reducing: for a Nassau resolution these are recomputed by its algorithm, which is far
+    /// cheaper in high degrees, but cost a pass per call, so callers batch.
+    native: bool,
     sections: DashMap<(i32, i32), Arc<QuasiInverse>>,
 }
 
@@ -1502,8 +1513,38 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> Sections<'a, CC> {
         Self {
             res,
             ops,
+            native: false,
             sections: DashMap::default(),
         }
+    }
+
+    /// Sections of the differentials of `res` by its own quasi-inverses.
+    pub fn native(res: &'a CC, ops: &'a OpTable) -> Self {
+        Self {
+            native: true,
+            ..Self::new(res, ops)
+        }
+    }
+
+    /// A preimage under $d\colon P_j \to P_{j-1}$ of each of `inputs`, elements of degree `t`
+    /// in its image.
+    pub fn apply(&self, j: i32, t: i32, inputs: &[FpVector]) -> Vec<FpVector> {
+        let module = self.res.module(j);
+        module.compute_basis(t);
+        let mut out = vec![FpVector::new(TWO, module.dimension(t)); inputs.len()];
+        if self.native {
+            assert!(
+                self.res
+                    .apply_quasi_inverse(&mut out, Bidegree::s_t(j, t), inputs),
+                "no quasi-inverse at ({j}, {t})"
+            );
+        } else {
+            let qi = self.section(j, t);
+            for (o, i) in out.iter_mut().zip(inputs) {
+                qi.apply(o.as_slice_mut(), 1, i.as_slice());
+            }
+        }
+        out
     }
 
     /// A section of $d\colon P_j \to P_{j-1}$ in degree `t`, by row reduction.
@@ -1735,7 +1776,14 @@ pub struct TwistedChainMap {
     /// $F_j(z)$ for the generators $z$ of $P_{a+j}$, by `j` and the degree and index of `z`:
     /// each monomial $n$ with its coefficient in $P_j$, of degree $|z| - u + |n|$.
     values: Vec<FxHashMap<(i32, u32), Vec<(QMono, FpVector)>>>,
+    /// The terms of each $F_j$ by the generator $y$ they are on, then by operation: each
+    /// $\theta$ with the $(z, n)$ of the terms $\theta y \otimes n$ of $F_j(z)$, filled as
+    /// products ask.
+    by_generator: Vec<std::sync::OnceLock<ByGenerator>>,
 }
+
+/// The terms of a component of a [`TwistedChainMap`] by generator and operation.
+type ByGenerator = FxHashMap<(i32, u32), Vec<(PackedXi, Vec<((i32, u32), QMono)>)>>;
 
 impl TwistedChainMap {
     /// The lift of the cocycle with the values `g` on the generators of $P_a$, by degree and
@@ -1773,13 +1821,17 @@ impl TwistedChainMap {
             let (source, below, module) = (res.module(s), res.module(s - 1), res.module(j - 1));
             let d = res.differential(s);
             let prev = &values[j as usize - 1];
+            // P(S) F_{j-1}(y)[n], which the differentials of many z ask for
+            let acted: DashMap<((i32, u32), QMono, PackedXi), Arc<FpVector>, FxBuild> =
+                DashMap::default();
             let gens: Vec<(i32, u32)> = (s..=max_t[s as usize].min(u + max_p))
                 .flat_map(|t| {
                     let n = res.number_of_gens_in_bidegree(Bidegree::s_t(s, t)) as u32;
                     (0..n).map(move |l| (t, l))
                 })
                 .collect();
-            let level: FxHashMap<(i32, u32), Vec<(QMono, FpVector)>> = gens
+            // F_{j-1}(dz) for each generator z, by monomial
+            let cycles: Vec<((i32, u32), Vec<(QMono, FpVector)>)> = gens
                 .into_maybe_par_iter()
                 .filter_map(|(t, l)| {
                     source.compute_basis(t);
@@ -1789,31 +1841,46 @@ impl TwistedChainMap {
                     let mut sum: FxHashMap<QMono, FpVector> = FxHashMap::default();
                     for (idx, _) in dz.iter_nonzero() {
                         let og = below.index_to_op_gen(t, idx);
-                        let Some(terms) =
-                            prev.get(&(og.generator_degree, og.generator_index as u32))
-                        else {
+                        let y = (og.generator_degree, og.generator_index as u32);
+                        let Some(terms) = prev.get(&y) else {
                             continue;
                         };
                         let theta = sections.ops.pack(og.operation_degree, og.operation_index);
-                        for left in left_factors(theta) {
-                            let (ld, li) = sections.ops.index(left);
-                            let right = theta - left;
-                            for (n, v) in terms {
-                                let p = og.generator_degree - u + mono_degree(n);
+                        let lefts: Vec<(PackedXi, i32, usize)> = left_factors(theta)
+                            .into_iter()
+                            .map(|left| {
+                                let (ld, li) = sections.ops.index(left);
+                                (left, ld, li)
+                            })
+                            .collect();
+                        for (n, v) in terms {
+                            let p = og.generator_degree - u + mono_degree(n);
+                            let psi = q.coaction(n);
+                            for &(left, ld, li) in &lefts {
                                 if p + ld > max_p {
                                     continue;
                                 }
+                                let right = theta - left;
                                 let images = if right == 0 {
                                     vec![*n]
                                 } else {
-                                    q.act(right, n)
+                                    q.act_by(&psi, right, n)
                                 };
                                 if images.is_empty() {
                                     continue;
                                 }
-                                module.compute_basis(p + ld);
-                                let mut w = FpVector::new(TWO, module.dimension(p + ld));
-                                module.act(w.as_slice_mut(), 1, ld, li, p, v.as_slice());
+                                let w = if left == 0 {
+                                    Arc::new(v.clone())
+                                } else if let Some(hit) = acted.get(&(y, *n, left)) {
+                                    Arc::clone(&hit)
+                                } else {
+                                    module.compute_basis(p + ld);
+                                    let mut w = FpVector::new(TWO, module.dimension(p + ld));
+                                    module.act(w.as_slice_mut(), 1, ld, li, p, v.as_slice());
+                                    let w = Arc::new(w);
+                                    acted.insert((y, *n, left), Arc::clone(&w));
+                                    w
+                                };
                                 if w.is_zero() {
                                     continue;
                                 }
@@ -1821,31 +1888,67 @@ impl TwistedChainMap {
                                     let dim = w.len();
                                     sum.entry(n2)
                                         .or_insert_with(|| FpVector::new(TWO, dim))
-                                        .add(&w, 1);
+                                        .add(&*w, 1);
                                 }
                             }
                         }
                     }
-                    let terms: Vec<(QMono, FpVector)> = sum
-                        .into_iter()
-                        .filter(|(_, w)| !w.is_zero())
-                        .map(|(n, w)| {
-                            let p = t - u + mono_degree(&n);
-                            let top = res.module(j);
-                            top.compute_basis(p);
-                            let mut out = FpVector::new(TWO, top.dimension(p));
-                            sections
-                                .section(j, p)
-                                .apply(out.as_slice_mut(), 1, w.as_slice());
-                            (n, out)
-                        })
+                    let sums: Vec<(QMono, FpVector)> =
+                        sum.into_iter().filter(|(_, w)| !w.is_zero()).collect();
+                    (!sums.is_empty()).then_some(((t, l), sums))
+                })
+                .collect();
+            // the preimages, a batch per degree in P_j
+            let mut by_degree: FxHashMap<i32, Vec<(usize, usize)>> = FxHashMap::default();
+            for (g, ((t, _), sums)) in cycles.iter().enumerate() {
+                for (k, (n, _)) in sums.iter().enumerate() {
+                    by_degree
+                        .entry(t - u + mono_degree(n))
+                        .or_default()
+                        .push((g, k));
+                }
+            }
+            let mut lifted: Vec<Vec<Option<FpVector>>> = cycles
+                .iter()
+                .map(|(_, sums)| vec![None; sums.len()])
+                .collect();
+            let batches: Vec<(Vec<(usize, usize)>, Vec<FpVector>)> = by_degree
+                .into_iter()
+                .collect::<Vec<_>>()
+                .into_maybe_par_iter()
+                .map(|(p, slots)| {
+                    let inputs: Vec<FpVector> = slots
+                        .iter()
+                        .map(|&(g, k)| cycles[g].1[k].1.clone())
                         .collect();
-                    (!terms.is_empty()).then_some(((t, l), terms))
+                    let out = sections.apply(j, p, &inputs);
+                    (slots, out)
+                })
+                .collect();
+            for (slots, out) in batches {
+                for ((g, k), v) in slots.into_iter().zip(out) {
+                    lifted[g][k] = Some(v);
+                }
+            }
+            let level: FxHashMap<(i32, u32), Vec<(QMono, FpVector)>> = cycles
+                .into_iter()
+                .zip(lifted)
+                .map(|((z, sums), lifts)| {
+                    let terms = (sums.into_iter().zip(lifts))
+                        .map(|((n, _), v)| (n, v.unwrap()))
+                        .collect();
+                    (z, terms)
                 })
                 .collect();
             values.push(level);
         }
-        Self { a, u, values }
+        let by_generator = values.iter().map(|_| Default::default()).collect();
+        Self {
+            a,
+            u,
+            values,
+            by_generator,
+        }
     }
 
     /// The filtration and weight of the cocycle lifted.
@@ -1864,31 +1967,49 @@ impl TwistedChainMap {
         a2: i32,
         c: &FxHashMap<(i32, u32), QPoly>,
     ) -> FxHashMap<(i32, u32), QPoly> {
-        let mut out = FxHashMap::default();
         let Some(level) = self.values.get(a2 as usize) else {
-            return out;
+            return FxHashMap::default();
         };
-        let module = sections.res.module(a2);
-        for (&z, terms) in level {
-            let mut value = FxHashSet::default();
-            for (n, v) in terms {
-                let p = z.0 - self.u + mono_degree(n);
-                for (idx, _) in v.iter_nonzero() {
-                    let og = module.index_to_op_gen(p, idx);
-                    if let Some(f) = c.get(&(og.generator_degree, og.generator_index as u32)) {
+        let by_generator = self.by_generator[a2 as usize].get_or_init(|| {
+            let module = sections.res.module(a2);
+            let mut grouped: FxHashMap<((i32, u32), PackedXi), Vec<((i32, u32), QMono)>> =
+                FxHashMap::default();
+            for (&z, terms) in level {
+                for (n, v) in terms {
+                    let p = z.0 - self.u + mono_degree(n);
+                    for (idx, _) in v.iter_nonzero() {
+                        let og = module.index_to_op_gen(p, idx);
+                        let y = (og.generator_degree, og.generator_index as u32);
                         let theta = sections.ops.pack(og.operation_degree, og.operation_index);
-                        poly_add(
-                            &mut value,
-                            q.act_poly(theta, f).iter().map(|m| mono_mul(m, n)),
-                        );
+                        grouped.entry((y, theta)).or_default().push((z, *n));
                     }
                 }
             }
-            if !value.is_empty() {
-                out.insert(z, value.into_iter().collect());
+            let mut out: ByGenerator = FxHashMap::default();
+            for ((y, theta), zs) in grouped {
+                out.entry(y).or_default().push((theta, zs));
+            }
+            out
+        });
+        let mut out: FxHashMap<(i32, u32), FxHashSet<QMono>> = FxHashMap::default();
+        for (y, f) in c {
+            for (theta, zs) in by_generator.get(y).into_iter().flatten() {
+                let image = q.act_poly(*theta, f);
+                if image.is_empty() {
+                    continue;
+                }
+                for (z, n) in zs {
+                    poly_add(
+                        out.entry(*z).or_default(),
+                        image.iter().map(|m| mono_mul(m, n)),
+                    );
+                }
             }
         }
-        out
+        out.into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(z, v)| (z, v.into_iter().collect()))
+            .collect()
     }
 }
 

@@ -350,7 +350,12 @@ fn main() -> anyhow::Result<()> {
                 let max_t: Vec<i32> = (0..=max_a).map(&max_t).collect();
                 let max_n = (0..=max_a).map(|a| max_t[a as usize] - a).max().unwrap();
                 res.compute_through_stem(sseq::coordinates::Bidegree::n_s(max_n, max_a));
-                let sections = Sections::new(&res, &ops);
+                // HPL_SECTIONS=native: the resolution's own quasi-inverses, else row reduction
+                let sections = if std::env::var("HPL_SECTIONS").is_ok_and(|v| v == "native") {
+                    Sections::native(&res, &ops)
+                } else {
+                    Sections::new(&res, &ops)
+                };
                 let mut reductions: Vec<Tower> = (factors.iter())
                     .flat_map(|f| &f.reduction)
                     .filter(|e| e.0 >= 1)
