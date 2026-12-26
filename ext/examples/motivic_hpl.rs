@@ -528,7 +528,7 @@ fn report(
 
 /// The most times the elements are raised for the Bockstein, each pass deciding orders further,
 /// which may ask for more: the rest is left unread.
-const RAISE_PASSES: usize = 6;
+const RAISE_PASSES: usize = 32;
 
 /// The elements whose $\partial$ needs more powers of $\tau$ than known, with the power, by
 /// [`TauExt::powers_needed`].
