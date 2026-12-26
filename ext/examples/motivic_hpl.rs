@@ -379,9 +379,16 @@ fn main() -> anyhow::Result<()> {
                         &transfer,
                         &h,
                     );
-                    for &t in &reductions {
-                        mul.decide(t);
-                    }
+                    // HPL_ALL_FACTORS=1: every factor, else the indecomposable ones
+                    let chosen: Vec<&Factor> =
+                        if std::env::var("HPL_ALL_FACTORS").is_ok_and(|v| v == "1") {
+                            for &t in &reductions {
+                                mul.decide(t);
+                            }
+                            factors.iter().collect()
+                        } else {
+                            indecomposables(&mut mul, &elements, &homology, &factors)
+                        };
                     eprintln!(
                         "decided {} towers, {} by chain maps: {:.1?}, rss {:.1} GB",
                         mul.via.len(),
@@ -389,7 +396,8 @@ fn main() -> anyhow::Result<()> {
                         begin.elapsed(),
                         rss_gb()
                     );
-                    bockstein_products(&options, &elements, &complex, &homology, &mul, &factors)?;
+                    write_factors(&options, &homology, &factors, &chosen)?;
+                    bockstein_products(&options, &elements, &complex, &homology, &mul, &chosen)?;
                     let (bytes, terms) = (mul.chains.values())
                         .map(|m| m.footprint())
                         .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
@@ -736,6 +744,115 @@ fn factors(
         .collect()
 }
 
+/// The factors whose reduction is no sum of products of the reductions of an earlier one of them
+/// and of any factor, in order of stem and filtration, with the towers of their reductions
+/// decided as they are found.
+///
+/// On the kernel of $\tau$ a factor acts as any class with its reduction, since $\tau$-multiples
+/// act as zero there: so if $r(B) = \sum r(g_i) r(C_i)$, then $B$ acts as $\sum g_i C_i$, and the
+/// products by the factors chosen determine those by the rest.
+fn indecomposables<'f>(
+    mul: &mut Multiplier,
+    elements: &Elements,
+    homology: &TauExt,
+    factors: &'f [Factor],
+) -> Vec<&'f Factor> {
+    type Tri3 = (i32, i32, i32);
+    let tri = |f: &Factor| {
+        let c = &homology.classes[f.class as usize];
+        (c.n(), c.h, c.w)
+    };
+    let indices = |f: &Factor| -> Vec<u32> {
+        odd((f.reduction.iter())
+            .map(|e| elements.index(e).unwrap())
+            .collect())
+    };
+    let mut by_tri: FxHashMap<Tri3, Vec<&Factor>> = FxHashMap::default();
+    for f in factors {
+        by_tri.entry(tri(f)).or_default().push(f);
+    }
+    let mut order: Vec<&Factor> = factors.iter().collect();
+    order.sort_by_key(|&f| (tri(f), f.class));
+    let mut chosen: Vec<&Factor> = Vec::new();
+    for b in order {
+        let t = tri(b);
+        // the span of the products r(g) r(C), echelon on the largest entry
+        let mut rows: Vec<BTreeSet<u32>> = Vec::new();
+        for &g in &chosen {
+            let tg = tri(g);
+            let rest = (t.0 - tg.0, t.1 - tg.1, t.2 - tg.2);
+            let Some(others) = by_tri.get(&rest) else {
+                continue;
+            };
+            let rg = indices(g);
+            for &c in others {
+                let mut v: Vec<u32> = Vec::new();
+                for x in indices(c) {
+                    for &e in &rg {
+                        v.extend(mul.mul(x, e));
+                    }
+                }
+                let mut r: BTreeSet<u32> = odd(v).into_iter().collect();
+                for p in &rows {
+                    if r.contains(p.last().unwrap()) {
+                        r = r.symmetric_difference(p).copied().collect();
+                    }
+                }
+                if !r.is_empty() {
+                    rows.push(r);
+                }
+            }
+        }
+        let mut r: BTreeSet<u32> = indices(b).into_iter().collect();
+        for p in &rows {
+            if r.contains(p.last().unwrap()) {
+                r = r.symmetric_difference(p).copied().collect();
+            }
+        }
+        if r.is_empty() {
+            continue;
+        }
+        let mut towers: Vec<Tower> = (b.reduction.iter())
+            .filter(|e| e.0 >= 1)
+            .map(|&(a, u, i, _)| (a, u, i))
+            .collect();
+        towers.sort_by_key(|t| (t.1, t.0, t.2));
+        for t in towers {
+            mul.decide(t);
+        }
+        chosen.push(b);
+    }
+    chosen
+}
+
+/// Writes `factors.csv` as `n,s,w,chosen,classes` by tridegree: how many of the factors there
+/// are multiplied by, of how many.
+fn write_factors(
+    options: &Options,
+    homology: &TauExt,
+    factors: &[Factor],
+    chosen: &[&Factor],
+) -> anyhow::Result<()> {
+    let mut counts: BTreeMap<(i32, i32, i32), (usize, usize)> = BTreeMap::new();
+    let tri = |f: &Factor| {
+        let c = &homology.classes[f.class as usize];
+        (c.n(), c.h, c.w)
+    };
+    for f in factors {
+        counts.entry(tri(f)).or_default().1 += 1;
+    }
+    for f in chosen {
+        counts.entry(tri(f)).or_default().0 += 1;
+    }
+    let mut w = std::io::BufWriter::new(std::fs::File::create(options.out.join("factors.csv"))?);
+    writeln!(w, "n,s,w,chosen,classes")?;
+    for ((n, s, wt), (c, all)) in counts {
+        writeln!(w, "{n},{s},{wt},{c},{all}")?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
 /// The generator of a tower as a cochain on $P_a$: its values on generators by degree and index.
 fn cochain(
     q: &QAlgebra,
@@ -798,7 +915,7 @@ fn bockstein_products(
     complex: &PartialComplex,
     homology: &TauExt,
     mul: &Multiplier,
-    factors: &[Factor],
+    factors: &[&Factor],
 ) -> anyhow::Result<()> {
     type Tri3 = (i32, i32, i32);
     // By factor tridegree and source tridegree: the images, and the inconsistent pairs.
