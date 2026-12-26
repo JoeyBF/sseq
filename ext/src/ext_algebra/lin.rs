@@ -32,6 +32,7 @@ use std::{
 };
 
 use anyhow::ensure;
+use dashmap::DashMap;
 use sseq::coordinates::Bidegree;
 
 use crate::save::{SaveKind, ZarrSaveStore};
@@ -165,9 +166,10 @@ pub struct Lin<const N: usize, P> {
     cells: HashMap<MultiDegree<N>, Cell>,
     /// The number of chain maps lifted.
     maps: usize,
-    /// [`YonedaProducts::read_off`] by the indecomposable and the degree.
-    rows: HashMap<(usize, MultiDegree<N>), Matrix>,
-    memo: HashMap<(usize, usize), FpVector>,
+    /// [`YonedaProducts::read_off`] by the indecomposable and the degree, and the products
+    /// `m · a_j` by `(j, m)`, filled as they are asked for, from any thread.
+    rows: DashMap<(usize, MultiDegree<N>), Matrix>,
+    memo: DashMap<(usize, usize), FpVector>,
     range: Option<LinRange>,
     /// Candidates that were dependent: the leading terms of relations (not minimised).
     pub relations: usize,
@@ -239,8 +241,8 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
             gen_monomial: vec![],
             cells: HashMap::new(),
             maps: 0,
-            rows: HashMap::new(),
-            memo: HashMap::new(),
+            rows: DashMap::new(),
+            memo: DashMap::new(),
             range: None,
             relations: 0,
             by_stem: false,
@@ -495,7 +497,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
 
     /// `m · a_j` read directly, off the map of `m` if it has to be (which requires
     /// `a_j <= a_lo(m)`).
-    fn direct(&mut self, j: usize, m: usize) -> FpVector {
+    fn direct(&self, j: usize, m: usize) -> FpVector {
         let g = self.gens[j];
         let degree = self.basis[m].degree;
         let d = self.dim(g.degree() + degree);
@@ -508,9 +510,12 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
             return v;
         }
         if self.products.reads_off(g) {
-            let products = &self.products;
-            let rows =
-                (self.rows.entry((j, degree))).or_insert_with(|| products.read_off(g, degree));
+            // read off outside the map's lock, which the products may want from other threads
+            if !self.rows.contains_key(&(j, degree)) {
+                let rows = self.products.read_off(g, degree);
+                self.rows.entry((j, degree)).or_insert(rows);
+            }
+            let rows = self.rows.get(&(j, degree)).unwrap();
             for (y, c) in self.basis[m].vec.iter_nonzero() {
                 v.as_slice_mut().add(rows.row(y), c);
             }
@@ -528,7 +533,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
     }
 
     /// `m · a_j` for an indecomposable `a_j` and a basis monomial `m`, the product in range.
-    fn mul(&mut self, j: usize, m: usize) -> FpVector {
+    fn mul(&self, j: usize, m: usize) -> FpVector {
         if let Some(v) = self.memo.get(&(j, m)) {
             return v.clone();
         }
@@ -558,7 +563,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
     }
 
     /// `w · a_k` for `w ∈ Ext(b)`, the product in range.
-    pub fn mul_vec(&mut self, k: usize, b: MultiDegree<N>, w: &FpVector) -> FpVector {
+    pub fn mul_vec(&self, k: usize, b: MultiDegree<N>, w: &FpVector) -> FpVector {
         let mut out = FpVector::new(self.products.prime(), self.dim(b + self.gens[k].degree()));
         for (e, c) in self.coords(b, w) {
             let p = self.mul(k, e);
@@ -828,7 +833,7 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
     /// whose basis is `cell` (from the ring's [`Lin::ring_cell`]): row `y` over the generators of
     /// `Ext(M)` at `b + c`. `None` if a bidegree is out of range.
     pub fn right_products(
-        &mut self,
+        &self,
         b: MultiDegree<N>,
         x: &FpVector,
         c: MultiDegree<N>,
