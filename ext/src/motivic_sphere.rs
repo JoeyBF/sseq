@@ -498,10 +498,43 @@ impl TauExt {
         need
     }
 
+    /// Why [`Self::classify_below`] gives `None` on `cells`: their bidegree has no homology
+    /// computed, or they are not in the span of its cocycles, by the first cell outside it.
+    pub fn unclassified(&self, cells: &[u32], w: i32, below: u32) -> Option<String> {
+        let &c0 = cells.first()?;
+        let (h, t) = (self.hdeg[c0 as usize], self.deg[c0 as usize]);
+        let Some(b) = self.bidegrees.get(&(h, t)) else {
+            return Some(format!("no homology at (h, t) = ({h}, {t})"));
+        };
+        let mut col: Vec<u32> = cells.iter().map(|c| b.pos[c]).collect();
+        col.sort_unstable();
+        while let Some(&low) = col.last() {
+            let c = b.cells[low as usize];
+            if (self.weight[c as usize] - w) as i64 >= below as i64 {
+                break;
+            }
+            let Some(cocycle) = b.pivot_cocycle.get(&low) else {
+                return Some(format!(
+                    "at (h, t) = ({h}, {t}), cell {c} of power {} (below {below}) on no cocycle",
+                    self.weight[c as usize] - w
+                ));
+            };
+            col = xor_sorted(&col, cocycle);
+        }
+        None
+    }
+
     /// The class of a cocycle of $C^h$ at weight `w`, given by its cells (each with
     /// $\tau^{w(c) - w}$), as `(class, τ-power)` over the generators; `None` if it is not a
     /// cocycle as far as the reduction can tell.
     pub fn classify(&self, cells: &[u32], w: i32) -> Option<Vec<(u32, u32)>> {
+        self.classify_below(cells, w, u32::MAX)
+    }
+
+    /// [`Self::classify`] modulo $\tau^{\mathrm{below}}$: the cells of power `below` or more are
+    /// not read, so a cochain known only modulo that power, whose higher terms need not be part of
+    /// a cocycle, is classified by its terms known.
+    pub fn classify_below(&self, cells: &[u32], w: i32, below: u32) -> Option<Vec<(u32, u32)>> {
         let Some(&c0) = cells.first() else {
             return Some(Vec::new());
         };
@@ -512,8 +545,12 @@ impl TauExt {
         col.sort_unstable();
         let mut out = Vec::new();
         while let Some(&low) = col.last() {
-            let cocycle = b.pivot_cocycle.get(&low)?;
             let c = b.cells[low as usize];
+            // the cells go by decreasing weight, so the rest are of higher power
+            if (self.weight[c as usize] - w) as i64 >= below as i64 {
+                break;
+            }
+            let cocycle = b.pivot_cocycle.get(&low)?;
             if let Some(Fate::Class(k)) = b.fate[low as usize] {
                 let power = (self.weight[c as usize] - w) as u32;
                 let cls = &self.classes[k as usize];

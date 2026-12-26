@@ -592,11 +592,15 @@ fn bockstein_h(
     type Key = (i32, i32, i32, u8);
     // By source tridegree and j: the pairs (∂u, ∂(h_j u)).
     let mut pairs: BTreeMap<Key, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> = BTreeMap::new();
-    let mut unread = 0usize;
+    let mut unread: Vec<(u32, String, String)> = Vec::new();
     for x in 0..elements.len() as u32 {
         let (a, u, i, k) = elements.get(x);
         let Some(dx) = boundary(&[x]) else {
-            unread += 1;
+            unread.push((
+                x,
+                String::new(),
+                unread_reason(complex, homology, need, &[x]),
+            ));
             continue;
         };
         let (t, s, w) = (
@@ -607,7 +611,8 @@ fn bockstein_h(
         for j in 1..h.len() as u8 {
             let targets = transfer.product(elements, &h[j as usize], (a, u, i, k), 0);
             let Some(dhx) = boundary(&targets) else {
-                unread += 1;
+                let reason = unread_reason(complex, homology, need, &targets);
+                unread.push((x, format!("h{j}"), reason));
                 continue;
             };
             pairs
@@ -659,8 +664,10 @@ fn bockstein_h(
         total_bad += bad;
     }
     f.flush()?;
+    write_unread(options, complex, "unread_h.csv", &unread)?;
     eprintln!(
-        "Bockstein h_j products: rank {total_rank} in all, {total_bad} inconsistent, {unread} unread"
+        "Bockstein h_j products: rank {total_rank} in all, {total_bad} inconsistent, {} unread",
+        unread.len()
     );
     Ok(())
 }
@@ -720,6 +727,57 @@ fn read_h(dir: &Path) -> anyhow::Result<Vec<FxHashMap<Tower, Vec<Tower>>>> {
 
 /// $\partial$ of a sum of elements of one bidegree, as `(class, power)` sorted, or `None` if it
 /// does not classify or an element's $\delta$ is not known through the power `need` asks.
+/// Why [`boundary`] gives `None` on `xs`: an element known to too few powers of $\tau$, or a
+/// coboundary that is not classified.
+fn unread_reason(
+    complex: &PartialComplex,
+    homology: &TauExt,
+    need: &FxHashMap<(i32, i32), u32>,
+    xs: &[u32],
+) -> String {
+    let Some(&x0) = xs.first() else {
+        return String::new();
+    };
+    let n = *need
+        .get(&(complex.hdeg[x0 as usize] + 1, complex.deg[x0 as usize]))
+        .unwrap_or(&0);
+    if let Some(&x) = xs.iter().find(|&&x| complex.known[x as usize] < n) {
+        return format!(
+            "element {x} known to {} of {n} powers",
+            complex.known[x as usize]
+        );
+    }
+    let ys: Vec<u32> = odd(xs
+        .iter()
+        .flat_map(|&x| complex.columns[x as usize].iter().map(|&(y, _)| y))
+        .collect());
+    let w = complex.weight[x0 as usize] + 1;
+    let below = need
+        .get(&(complex.hdeg[x0 as usize] + 1, complex.deg[x0 as usize]))
+        .copied()
+        .unwrap_or(u32::MAX);
+    (homology.unclassified(&ys, w, below)).unwrap_or_else(|| "classified".into())
+}
+
+/// Writes the unread pairs `(x, factor, reason)` to `name` in the output directory, `x` by its
+/// tridegree and the factor as given.
+fn write_unread(
+    options: &Options,
+    complex: &PartialComplex,
+    name: &str,
+    unread: &[(u32, String, String)],
+) -> anyhow::Result<()> {
+    let mut w = std::io::BufWriter::new(std::fs::File::create(options.out.join(name))?);
+    writeln!(w, "n,s,w,factor,reason")?;
+    for (x, factor, reason) in unread {
+        let x = *x as usize;
+        let (t, s, wt) = (complex.deg[x], complex.hdeg[x] + 1, complex.weight[x] + 1);
+        writeln!(w, "{},{s},{wt},{factor},\"{reason}\"", t - s)?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
 fn boundary(
     complex: &PartialComplex,
     homology: &TauExt,
@@ -749,7 +807,12 @@ fn boundary(
             odd.push(run[0]);
         }
     }
-    let mut v = homology.classify(&odd, complex.weight[x0 as usize] + 1)?;
+    // the classes here are read below the power needed, which is all δ is known to
+    let below = need
+        .get(&(complex.hdeg[x0 as usize] + 1, complex.deg[x0 as usize]))
+        .copied()
+        .unwrap_or(u32::MAX);
+    let mut v = homology.classify_below(&odd, complex.weight[x0 as usize] + 1, below)?;
     v.sort_unstable();
     Some(v)
 }
@@ -1645,14 +1708,18 @@ fn bockstein_products(
     use maybe_rayon::prelude::*;
     // each factor on its own: its images by source tridegree, and the sources unread
     #[allow(clippy::type_complexity)]
-    let by_factor: Vec<(Tri3, Vec<(Tri3, usize, Vec<Vec<(u32, u32)>>, usize)>, usize)> = factors
+    let by_factor: Vec<(
+        Tri3,
+        Vec<(Tri3, usize, Vec<Vec<(u32, u32)>>, usize)>,
+        Vec<(u32, String, String)>,
+    )> = factors
         .iter()
         .collect::<Vec<_>>()
         .into_maybe_par_iter()
         .map(|f| {
             let c = &homology.classes[f.class as usize];
             let tf = (c.n(), c.h, c.w);
-            let mut unread = 0;
+            let mut unread: Vec<(u32, String, String)> = Vec::new();
             let mut pairs: BTreeMap<Tri3, Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>> =
                 BTreeMap::new();
             for x in 0..elements.len() as u32 {
@@ -1672,7 +1739,12 @@ fn bockstein_products(
                     .collect();
                 let targets = mul.times(x, &reduction);
                 let Some(dfx) = boundary(complex, homology, need, &targets) else {
-                    unread += 1;
+                    let reason = unread_reason(complex, homology, need, &targets);
+                    unread.push((
+                        x,
+                        format!("{} {} {} #{}", tf.0, tf.1, tf.2, f.class),
+                        reason,
+                    ));
                     continue;
                 };
                 pairs
@@ -1691,9 +1763,9 @@ fn bockstein_products(
         })
         .collect();
     let mut images: BTreeMap<(Tri3, Tri3), (usize, Vec<Vec<(u32, u32)>>, usize)> = BTreeMap::new();
-    let mut unread = 0usize;
+    let mut unread: Vec<(u32, String, String)> = Vec::new();
     for (tf, list, u) in by_factor {
-        unread += u;
+        unread.extend(u);
         for (ts, kernel, image, bad) in list {
             let slot = images.entry((tf, ts)).or_insert((kernel, Vec::new(), 0));
             slot.1.extend(image);
@@ -1711,10 +1783,12 @@ fn bockstein_products(
         total_bad += bad;
     }
     w.flush()?;
+    write_unread(options, complex, "unread_products.csv", &unread)?;
     eprintln!(
         "Bockstein products by {} factors: rank {total_rank} in all, {total_bad} inconsistent, \
-         {unread} unread",
-        factors.len()
+         {} unread",
+        factors.len(),
+        unread.len()
     );
     Ok(())
 }
