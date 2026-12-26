@@ -1685,6 +1685,193 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
     }
 }
 
+/// The $S$ with $S \le R$ termwise: the left factors of the coproduct $\Delta P(R) = \sum_{S + T
+/// = R} P(S) \otimes P(T)$.
+fn left_factors(r: PackedXi) -> Vec<PackedXi> {
+    let mut out = vec![0];
+    for (j, e) in unpack(r).into_iter().enumerate() {
+        let base = out.len();
+        for x in 1..=e {
+            let step = (x as PackedXi) << (j as u32 * XI_BITS);
+            for k in 0..base {
+                out.push(out[k] + step);
+            }
+        }
+    }
+    out
+}
+
+/// A chain map $F\colon P_{a+\bullet} \to P_\bullet \otimes Q$ of $A$-modules lifting a cocycle
+/// $P_a \to Q$ of weight `u`, with $A$ acting on the tensor product diagonally: for multiplying
+/// by the class of the cocycle.
+///
+/// On underlying vector spaces the differential of $P_\bullet \otimes Q$ is $d \otimes 1$, so a
+/// section $\sigma$ of $d$ lifts it: $F_j(z) = (\sigma \otimes 1) F_{j-1}(dz)$ on generators $z$.
+/// A term $\theta y \otimes n$ has weight $|\theta y| - |n|$, and the action only raises the
+/// degree $|\theta y|$ in $P$: so the part of degree at most `max_p` there, the only part a
+/// product in range reads, is lifted alone.
+pub struct TwistedChainMap {
+    /// The filtration and weight of the cocycle.
+    a: i32,
+    u: i32,
+    /// $F_j(z)$ for the generators $z$ of $P_{a+j}$, by `j` and the degree and index of `z`:
+    /// each monomial $n$ with its coefficient in $P_j$, of degree $|z| - u + |n|$.
+    values: Vec<FxHashMap<(i32, u32), Vec<(QMono, FpVector)>>>,
+}
+
+impl TwistedChainMap {
+    /// The lift of the cocycle with the values `g` on the generators of $P_a$, by degree and
+    /// index, of weight `u`, through $P_{a + j}$ for `j <= max_j`, on the generators of $P_s$
+    /// of degree at most `max_t[s]`, keeping degrees at most `max_p` in $P_j$.
+    pub fn new<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
+        cmp: &BarComparison<CC>,
+        q: &QAlgebra,
+        (a, u): (i32, i32),
+        g: &FxHashMap<(i32, u32), QPoly>,
+        max_j: i32,
+        max_t: &[i32],
+        max_p: i32,
+    ) -> Self {
+        use maybe_rayon::prelude::*;
+        let res = cmp.res;
+        let mut values: Vec<FxHashMap<(i32, u32), Vec<(QMono, FpVector)>>> = Vec::new();
+        let zero = res.module(0);
+        zero.compute_basis(0);
+        values.push(
+            g.iter()
+                .map(|(&key, f)| {
+                    let mut one = FpVector::new(TWO, zero.dimension(0));
+                    one.set_entry(0, 1);
+                    let terms = f.iter().map(|&n| (n, one.clone())).collect();
+                    (key, terms)
+                })
+                .collect(),
+        );
+        for j in 1..=max_j {
+            let s = a + j;
+            if s as usize >= max_t.len() {
+                break;
+            }
+            let (source, below, module) = (res.module(s), res.module(s - 1), res.module(j - 1));
+            let d = res.differential(s);
+            let prev = &values[j as usize - 1];
+            let gens: Vec<(i32, u32)> = (s..=max_t[s as usize].min(u + max_p))
+                .flat_map(|t| {
+                    let n = res.number_of_gens_in_bidegree(Bidegree::s_t(s, t)) as u32;
+                    (0..n).map(move |l| (t, l))
+                })
+                .collect();
+            let level: FxHashMap<(i32, u32), Vec<(QMono, FpVector)>> = gens
+                .into_maybe_par_iter()
+                .filter_map(|(t, l)| {
+                    source.compute_basis(t);
+                    below.compute_basis(t);
+                    let dz = d.output(t, l as usize);
+                    // F_{j-1}(dz), by monomial
+                    let mut sum: FxHashMap<QMono, FpVector> = FxHashMap::default();
+                    for (idx, _) in dz.iter_nonzero() {
+                        let og = below.index_to_op_gen(t, idx);
+                        let Some(terms) =
+                            prev.get(&(og.generator_degree, og.generator_index as u32))
+                        else {
+                            continue;
+                        };
+                        let theta = cmp.ops.pack(og.operation_degree, og.operation_index);
+                        for left in left_factors(theta) {
+                            let (ld, li) = cmp.ops.index(left);
+                            let right = theta - left;
+                            for (n, v) in terms {
+                                let p = og.generator_degree - u + mono_degree(n);
+                                if p + ld > max_p {
+                                    continue;
+                                }
+                                let images = if right == 0 {
+                                    vec![*n]
+                                } else {
+                                    q.act(right, n)
+                                };
+                                if images.is_empty() {
+                                    continue;
+                                }
+                                module.compute_basis(p + ld);
+                                let mut w = FpVector::new(TWO, module.dimension(p + ld));
+                                module.act(w.as_slice_mut(), 1, ld, li, p, v.as_slice());
+                                if w.is_zero() {
+                                    continue;
+                                }
+                                for n2 in images {
+                                    let dim = w.len();
+                                    sum.entry(n2)
+                                        .or_insert_with(|| FpVector::new(TWO, dim))
+                                        .add(&w, 1);
+                                }
+                            }
+                        }
+                    }
+                    let terms: Vec<(QMono, FpVector)> = sum
+                        .into_iter()
+                        .filter(|(_, w)| !w.is_zero())
+                        .map(|(n, w)| {
+                            let p = t - u + mono_degree(&n);
+                            let top = res.module(j);
+                            top.compute_basis(p);
+                            let mut out = FpVector::new(TWO, top.dimension(p));
+                            cmp.section(j, p).apply(out.as_slice_mut(), 1, w.as_slice());
+                            (n, out)
+                        })
+                        .collect();
+                    (!terms.is_empty()).then_some(((t, l), terms))
+                })
+                .collect();
+            values.push(level);
+        }
+        Self { a, u, values }
+    }
+
+    /// The filtration and weight of the cocycle lifted.
+    pub fn degree(&self) -> (i32, i32) {
+        (self.a, self.u)
+    }
+
+    /// The product of the class of the cocycle `c` on $P_{a'}$, by its values on generators,
+    /// with the class lifted: the cocycle $z \mapsto \sum (\theta \cdot c(y))\, n$ over the
+    /// terms $\theta y \otimes n$ of $F_{a'}(z)$, by its values on the generators of
+    /// $P_{a + a'}$.
+    pub fn product<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
+        &self,
+        cmp: &BarComparison<CC>,
+        q: &QAlgebra,
+        a2: i32,
+        c: &FxHashMap<(i32, u32), QPoly>,
+    ) -> FxHashMap<(i32, u32), QPoly> {
+        let mut out = FxHashMap::default();
+        let Some(level) = self.values.get(a2 as usize) else {
+            return out;
+        };
+        let module = cmp.res.module(a2);
+        for (&z, terms) in level {
+            let mut value = FxHashSet::default();
+            for (n, v) in terms {
+                let p = z.0 - self.u + mono_degree(n);
+                for (idx, _) in v.iter_nonzero() {
+                    let og = module.index_to_op_gen(p, idx);
+                    if let Some(f) = c.get(&(og.generator_degree, og.generator_index as u32)) {
+                        let theta = cmp.ops.pack(og.operation_degree, og.operation_index);
+                        poly_add(
+                            &mut value,
+                            q.act_poly(theta, f).iter().map(|m| mono_mul(m, n)),
+                        );
+                    }
+                }
+            }
+            if !value.is_empty() {
+                out.insert(z, value.into_iter().collect());
+            }
+        }
+        out
+    }
+}
+
 impl BarCocycle {
     /// The cocycle of tridegree `degree` with the nonzero `values`.
     pub fn from_values(degree: Tri, values: FxHashMap<Vec<PackedXi>, QPoly>) -> Self {

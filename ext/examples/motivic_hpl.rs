@@ -11,7 +11,7 @@ use std::{
 use algebra::MilnorAlgebra;
 use anyhow::Context;
 use ext::{
-    ctau::{BarComparison, ChainMapTerms, OpTable, QAlgebra, QPoly, Tri},
+    ctau::{BarComparison, ChainMapTerms, OpTable, QAlgebra, QPoly, Tri, TwistedChainMap},
     ctau_dual::{BarProduct, DualOptions, Maps},
     ctau_scale::{
         BackboneSource, ChainBackbone, Complex, OpTables, ScaledExt, StreamedBackbone,
@@ -413,6 +413,7 @@ fn main() -> anyhow::Result<()> {
                     )?;
                     anyhow::Ok((dual, dir))
                 };
+                let cmp = BarComparison::new(&*res, &ops);
                 let (base, _) = export(0, Vec::new())?;
                 let mut bar_transfer =
                     Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &base);
@@ -422,6 +423,7 @@ fn main() -> anyhow::Result<()> {
                     &mut transfer,
                     &h,
                     &mut bar_transfer,
+                    &cmp,
                 );
                 // Rounds by weight: a product by a bar cocycle is known from the round after its
                 // export, so the towers of a round can be written with those of earlier rounds.
@@ -454,15 +456,19 @@ fn main() -> anyhow::Result<()> {
                     end += (end + ROUND_GROWTH_DIVISOR - 1) / ROUND_GROWTH_DIVISOR;
                 }
                 eprintln!(
-                    "{} factors, {} towers, {} by bar cocycles, {} by chain maps: {:.1?}",
+                    "{} factors, {} towers, {} by bar cocycles: {:.1?}",
                     factors.len(),
                     mul.via.len(),
                     mul.exported.len(),
-                    mul.chains.len(),
                     begin.elapsed()
                 );
                 bockstein_products(&options, &elements, &complex, &homology, &mut mul, &factors)?;
-                eprintln!("products: {:.1?}", begin.elapsed());
+                eprintln!(
+                    "products: {} by classical chain maps, {} by chain maps into P ⊗ Q: {:.1?}",
+                    mul.chains.len(),
+                    mul.twisted.len(),
+                    begin.elapsed()
+                );
             }
             break;
         }
@@ -794,6 +800,22 @@ fn tower_name((a, u, i): Tower) -> String {
     format!("{a}_{u}_{i}")
 }
 
+/// The generator of a tower as a cochain on $P_a$: its values on generators by degree and index.
+fn cochain(
+    q: &QAlgebra,
+    bb: &StreamedBackbone,
+    ext: &ScaledExt,
+    (a, u, i): Tower,
+) -> FxHashMap<(i32, u32), QPoly> {
+    let space = ext.space(q, bb, a, u);
+    let mut g: FxHashMap<(i32, u32), QPoly> = FxHashMap::default();
+    for &pos in ext.reduced(a, u).unwrap().generator(i as usize) {
+        let (_, t, x, m, _) = space.decode(q, pos);
+        g.entry((t as i32, x)).or_default().push(m);
+    }
+    g
+}
+
 /// The products by the generators of `towers`, each by its cocycle on the bar resolution,
 /// pulled back from the classical resolution `res`.
 fn bar_products(
@@ -813,14 +835,8 @@ fn bar_products(
     let cmp = BarComparison::new(res, ops);
     let mut out = Vec::new();
     for &(a, u, i) in towers {
-        let red = ext.reduced(a, u).unwrap();
-        let space = ext.space(q, bb, a, u);
-        let mut g: FxHashMap<(i32, u32), QPoly> = FxHashMap::default();
-        for &pos in red.generator(i as usize) {
-            let (_, t, x, m, _) = space.decode(q, pos);
-            g.entry((t as i32, x)).or_default().push(m);
-        }
-        let birth = red.tower(i as usize).0 as i32;
+        let g = cochain(q, bb, ext, (a, u, i));
+        let birth = ext.reduced(a, u).unwrap().tower(i as usize).0 as i32;
         let gamma = cmp.cocycle_of(q, Tri::new(a, u, birth), &g);
         out.push(BarProduct {
             name: tower_name((a, u, i)),
@@ -973,6 +989,8 @@ enum Via {
     Bar,
     /// Born at level zero, by pulling back along the classical chain map lifting its generator.
     Chain,
+    /// By the chain map into $P_\bullet \otimes Q$ lifting its generator.
+    Twisted,
     /// As the sum of the elements times their parts.
     Sum(Vec<(Part, u32)>),
 }
@@ -1045,7 +1063,8 @@ impl Classical<'_> {
 /// is commutative: the birth element of a tower is written where it can be as a sum of $h_j$
 /// times elements, of older towers, and of birth elements of towers of lower weight whose
 /// products are known times elements, and $h_0$ raises the level. A tower born at level zero
-/// that is no such sum multiplies by its classical chain map, any other by its bar cocycle.
+/// that is no such sum multiplies by its classical chain map, any other by its chain map into
+/// $P_\bullet \otimes Q$ (or its bar cocycle).
 struct Multiplier<'a, 'b> {
     elements: &'a Elements,
     ext: &'a ScaledExt,
@@ -1056,6 +1075,13 @@ struct Multiplier<'a, 'b> {
     /// towers goes by its bar cocycle.
     classical: Option<Classical<'a>>,
     chains: FxHashMap<Tower, Arc<ChainBackbone>>,
+    /// Sections of the classical differentials, for the chain maps of [`Via::Twisted`].
+    cmp: &'a BarComparison<'a, ext::utils::QueryModuleResolution>,
+    /// Whether towers that are no sum go by [`Via::Twisted`] rather than [`Via::Bar`].
+    twisted_on: bool,
+    /// Whether towers born at level zero go by [`Via::Twisted`] too.
+    twisted_all: bool,
+    twisted: FxHashMap<Tower, Arc<TwistedChainMap>>,
     /// The transfer that reads the export of the $h_j$, and those products.
     h_transfer: &'a mut Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
@@ -1087,6 +1113,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         h_transfer: &'a mut Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
         bar_transfer: &'a mut Transfer<'b, SavedBackbone>,
+        cmp: &'a BarComparison<'a, ext::utils::QueryModuleResolution>,
     ) -> Self {
         Self {
             elements,
@@ -1099,6 +1126,10 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             h_transfer,
             h,
             bar_transfer,
+            cmp,
+            twisted_on: std::env::var("HPL_BAR").map_or(true, |v| v != "1"),
+            twisted_all: std::env::var("HPL_TWISTED_ALL").is_ok_and(|v| v == "1"),
+            twisted: FxHashMap::default(),
             bar: FxHashMap::default(),
             exported: Default::default(),
             empty: FxHashMap::default(),
@@ -1220,10 +1251,10 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             }
         }
         if !v.is_empty() {
-            let via = if b == 0 && self.classical.is_some() {
-                Via::Chain
-            } else {
-                Via::Bar
+            let via = match &self.classical {
+                Some(_) if b == 0 && !self.twisted_all => Via::Chain,
+                Some(_) if self.twisted_on => Via::Twisted,
+                _ => Via::Bar,
             };
             self.via.insert(t, via);
             return;
@@ -1325,6 +1356,40 @@ impl<'a, 'b> Multiplier<'a, 'b> {
                 let elements = self.elements;
                 self.h_transfer
                     .classify(elements, (a + t.0, u + t.1, k), &odd(cocycle))
+            }
+            Via::Twisted => {
+                let (q, bb, ext) = (self.q, self.bb, self.ext);
+                if !self.twisted.contains_key(&t) {
+                    let max_t = &self.classical.as_ref().unwrap().max_t;
+                    let max_p = (ext.keys().iter())
+                        .filter(|k| k.0 >= t.0 && k.1 >= t.1)
+                        .map(|k| k.1 - t.1)
+                        .max()
+                        .unwrap_or(0);
+                    let g = cochain(q, bb, ext, t);
+                    let map = TwistedChainMap::new(
+                        self.cmp,
+                        q,
+                        (t.0, t.1),
+                        &g,
+                        max_t.len() as i32 - 1 - t.0,
+                        max_t,
+                        max_p,
+                    );
+                    self.twisted.insert(t, Arc::new(map));
+                }
+                let map = Arc::clone(&self.twisted[&t]);
+                let b = self.birth(t);
+                let (a, u, i, k) = self.elements.get(x);
+                let c = cochain(q, bb, ext, (a, u, i));
+                let tgt = ext.space(q, bb, a + t.0, u + t.1);
+                let cocycle: Vec<u32> = (map.product(self.cmp, q, a, &c).iter())
+                    .flat_map(|(&(tz, l), f)| f.iter().map(move |m| (tz, l, *m)))
+                    .map(|(tz, l, m)| tgt.pos(q, 0, tz as u16, l, &m))
+                    .collect();
+                let elements = self.elements;
+                self.h_transfer
+                    .classify(elements, (a + t.0, u + t.1, k + b), &odd(cocycle))
             }
             Via::Sum(sum) => {
                 let mut out = Vec::new();
