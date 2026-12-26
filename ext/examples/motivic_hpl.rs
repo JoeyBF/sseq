@@ -934,7 +934,12 @@ fn lin_ring<'a, 'b>(
         max_n: options.max_n,
         max_s,
     };
-    let mut ring = Lin::ring(products);
+    // HPL_LIN_T=1: windows of t, else of stems
+    let mut ring = if std::env::var("HPL_LIN_T").is_ok_and(|v| v == "1") {
+        Lin::ring(products)
+    } else {
+        Lin::ring(products).by_stem()
+    };
     ring.extend(range, None)?;
     let gens = &ring.gens;
     eprintln!(

@@ -168,6 +168,8 @@ pub struct Lin<const N: usize, P> {
     range: Option<LinRange>,
     /// Candidates that were dependent: the leading terms of relations (not minimised).
     pub relations: usize,
+    /// Whether the degrees are decided in windows of stems rather than of `t`.
+    by_stem: bool,
 }
 
 impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
@@ -196,7 +198,21 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
             memo: HashMap::new(),
             range: None,
             relations: 0,
+            by_stem: false,
         }
+    }
+
+    /// Decides the degrees in windows of stems, as wide as the least stem of an indecomposable
+    /// whose products are not read off, and by filtration within a stem; otherwise in windows of
+    /// `t`. Either way a product read off a map is of a monomial of an earlier window.
+    pub fn by_stem(mut self) -> Self {
+        self.by_stem = true;
+        self
+    }
+
+    /// The coordinate the windows go by: the stem or `t`.
+    fn position(&self, d: MultiDegree<N>) -> i32 {
+        if self.by_stem { d.n() } else { d.t() }
     }
 
     /// What it reads.
@@ -414,24 +430,38 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
         let decided = |d: MultiDegree<N>| {
             old.is_some_and(|o| o.contains(d)) || (is_ring && d == MultiDegree::zero())
         };
-        let (t_lo, t_hi) = (new.min_n, new.max_n + new.max_s);
+        let (t_lo, t_hi) = if self.by_stem {
+            (new.min_n, new.max_n)
+        } else {
+            (new.min_n, new.max_n + new.max_s)
+        };
         let mut t0 = t_lo;
         while t0 <= t_hi {
             // A product m * a read off a map needs the map of m from an earlier window, so the window
-            // may be no wider than the least t of such an a. The ring has yet to find those with
-            // t >= t0.
+            // may be no wider than the least position of such an a. The ring has yet to find those
+            // at t0 or later.
             let width = (self.gens.iter())
                 .filter(|&&g| !self.products.reads_off(g))
-                .map(MultiDegreeGenerator::t)
+                .map(|g| self.position(g.degree()))
                 .chain(self.is_ring.then_some(t0))
                 .min()
                 .unwrap_or(i32::MAX)
                 .max(1);
             let t1 = t0.saturating_add(width - 1).min(t_hi);
-            let window: Vec<MultiDegree<N>> = (self.products.degrees(t0..t1 + 1, new.max_s))
-                .into_iter()
-                .filter(|&d| new.contains(d) && !decided(d))
-                .collect();
+            let mut window: Vec<MultiDegree<N>> = if self.by_stem {
+                (self
+                    .products
+                    .degrees(t0..t1 + new.max_s + 1, new.max_s)
+                    .into_iter())
+                .filter(|d| (t0..=t1).contains(&d.n()))
+                .collect()
+            } else {
+                self.products.degrees(t0..t1 + 1, new.max_s)
+            };
+            window.retain(|&d| new.contains(d) && !decided(d));
+            if self.by_stem {
+                window.sort_by_key(|d| (d.n(), d.s()));
+            }
             self.lift_window(&window)?;
             for &b in &window {
                 self.decide(b, width)?;
@@ -499,8 +529,8 @@ impl<const N: usize, P: YonedaProducts<N>> Lin<N, P> {
             v.set_entry(idx, 1);
             let (factors, repr) = if self.is_ring {
                 ensure!(
-                    self.products.reads_off(g) || b.t() >= width,
-                    "an indecomposable at {b}, below t = {width}, is not read off"
+                    self.products.reads_off(g) || self.position(b) >= width,
+                    "an indecomposable at {b}, below {width}, is not read off"
                 );
                 let j = self.gens.len();
                 self.gens.push(g);
