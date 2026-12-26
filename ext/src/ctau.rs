@@ -1790,8 +1790,15 @@ pub struct TwistedChainMap {
 /// $|z| - u + |n|$.
 type Level = FxHashMap<(i32, u32), Vec<(QMono, FpVector)>>;
 
-/// The terms of a component of a [`TwistedChainMap`] by generator and operation.
-type ByGenerator = FxHashMap<(i32, u32), Vec<(PackedXi, Vec<((i32, u32), QMono)>)>>;
+/// The terms of a component of a [`TwistedChainMap`] by generator and operation: the pairs
+/// (generator of the source, monomial) it has, once each, and by generator $y$ of the target and
+/// operation $\theta$ the pairs whose value has the term $\theta y$, as indices into them.
+///
+/// A pair has many terms, so the indices are far smaller than the pairs they name.
+struct ByGenerator {
+    pairs: Vec<((i32, u32), QMono)>,
+    terms: FxHashMap<(i32, u32), Vec<(PackedXi, Vec<u32>)>>,
+}
 
 impl TwistedChainMap {
     /// The lift of the cocycle with the values `g` on the generators of $P_a$, by degree and
@@ -2015,7 +2022,7 @@ impl TwistedChainMap {
             .sum();
         let terms = (self.by_generator.iter())
             .filter_map(|g| g.get())
-            .flat_map(|g| g.values().flatten())
+            .flat_map(|g| g.terms.values().flatten())
             .map(|(_, zs)| zs.len())
             .sum();
         (bytes, terms)
@@ -2043,33 +2050,36 @@ impl TwistedChainMap {
         let level = self.level(a2 as usize, sections, q);
         let by_generator = self.by_generator[a2 as usize].get_or_init(|| {
             let module = sections.res.module(a2);
-            let mut grouped: FxHashMap<((i32, u32), PackedXi), Vec<((i32, u32), QMono)>> =
-                FxHashMap::default();
-            for (&z, terms) in level {
-                for (n, v) in terms {
+            let mut grouped: FxHashMap<((i32, u32), PackedXi), Vec<u32>> = FxHashMap::default();
+            let mut pairs = Vec::new();
+            for (&z, values) in level {
+                for (n, v) in values {
+                    let pair = pairs.len() as u32;
+                    pairs.push((z, *n));
                     let p = z.0 - self.u + mono_degree(n);
                     for (idx, _) in v.iter_nonzero() {
                         let og = module.index_to_op_gen(p, idx);
                         let y = (og.generator_degree, og.generator_index as u32);
                         let theta = sections.ops.pack(og.operation_degree, og.operation_index);
-                        grouped.entry((y, theta)).or_default().push((z, *n));
+                        grouped.entry((y, theta)).or_default().push(pair);
                     }
                 }
             }
-            let mut out: ByGenerator = FxHashMap::default();
+            let mut terms: FxHashMap<(i32, u32), Vec<(PackedXi, Vec<u32>)>> = FxHashMap::default();
             for ((y, theta), zs) in grouped {
-                out.entry(y).or_default().push((theta, zs));
+                terms.entry(y).or_default().push((theta, zs));
             }
-            out
+            ByGenerator { pairs, terms }
         });
         let mut out: FxHashMap<(i32, u32), FxHashSet<QMono>> = FxHashMap::default();
         for (y, f) in c {
-            for (theta, zs) in by_generator.get(y).into_iter().flatten() {
+            for (theta, zs) in by_generator.terms.get(y).into_iter().flatten() {
                 let image = q.act_poly(*theta, f);
                 if image.is_empty() {
                     continue;
                 }
-                for (z, n) in zs {
+                for &pair in zs {
+                    let (z, n) = &by_generator.pairs[pair as usize];
                     poly_add(
                         out.entry(*z).or_default(),
                         image.iter().map(|m| mono_mul(m, n)),
