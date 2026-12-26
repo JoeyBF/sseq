@@ -10,7 +10,7 @@ use std::{
 
 use algebra::MilnorAlgebra;
 use anyhow::Context;
-use ext::ext_algebra::lin::{Lin, LinRange, YonedaProducts};
+use ext::ext_algebra::lin::{Lin, LinRange, RingCell, YonedaProducts};
 use ext::{
     ctau::{OpTable, QAlgebra, QPoly, Sections, TwistedChainMap},
     ctau_dual::{DualOptions, Maps},
@@ -383,14 +383,27 @@ fn main() -> anyhow::Result<()> {
                     Sections::native(&res, &ops)
                 };
                 if std::env::var("HPL_LIN").is_ok_and(|v| v == "1") {
-                    return lin_ring(
+                    let ring = lin_ring(
                         &options,
                         (&elements, &ext, &q, &bb),
                         &sections,
                         max_t.into(),
                         &transfer,
                         &h,
+                    )?;
+                    let mut products = LinTimes::new(ring, &elements);
+                    let chosen = indecomposables(&mut products, &elements, &homology, &factors);
+                    write_factors(&options, &homology, &factors, &chosen)?;
+                    bockstein_products(
+                        &options, &elements, &complex, &homology, &need, &products, &chosen,
+                    )?;
+                    eprintln!(
+                        "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
+                        factors.len(),
+                        begin.elapsed(),
+                        rss_gb()
                     );
+                    break;
                 }
                 let mut reductions: Vec<Tower> = (factors.iter())
                     .flat_map(|f| &f.reduction)
@@ -795,7 +808,7 @@ fn factors(
 /// products by the factors chosen determine those by the rest. Factors have positive filtration,
 /// so the products landing in a tridegree come from lower ones.
 fn indecomposables<'f>(
-    mul: &mut Multiplier,
+    mul: &mut impl Products,
     elements: &Elements,
     homology: &TauExt,
     factors: &'f [Factor],
@@ -833,9 +846,7 @@ fn indecomposables<'f>(
                 let rg = indices(g);
                 let mut v = Vec::new();
                 for x in indices(c) {
-                    for &e in &rg {
-                        v.extend(m.mul(x, e));
-                    }
+                    v.extend(m.times(x, &rg));
                 }
                 odd(v)
             })
@@ -862,14 +873,7 @@ fn indecomposables<'f>(
             if !reduce(indices(b), &mut rows) {
                 continue;
             }
-            let mut towers: Vec<Tower> = (b.reduction.iter())
-                .filter(|e| e.0 >= 1)
-                .map(|&(a, u, i, _)| (a, u, i))
-                .collect();
-            towers.sort_by_key(|t| (t.1, t.0, t.2));
-            for t in towers {
-                mul.decide(t);
-            }
+            mul.chosen(b);
             chosen.push(b);
         }
     }
@@ -904,8 +908,97 @@ fn write_factors(
     Ok(())
 }
 
-/// The ring $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ by Lin's method through the stems of
-/// `options`, checked against [`Multiplier`] on the products by the generators that are not read
+/// Products of elements of $E_1$ in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$, as the factors
+/// of products are chosen.
+trait Products: Sync {
+    /// The product of `x` with the sum of the elements `ys` of one degree, sorted.
+    fn times(&self, x: u32, ys: &[u32]) -> Vec<u32>;
+
+    /// Readies the products by `f`, before any are asked for.
+    fn chosen(&mut self, f: &Factor);
+}
+
+impl Products for Multiplier<'_, '_, '_> {
+    fn times(&self, x: u32, ys: &[u32]) -> Vec<u32> {
+        odd(ys.iter().flat_map(|&y| self.mul(x, y)).collect())
+    }
+
+    /// Decides the towers of the reduction of `f`, in order of weight.
+    fn chosen(&mut self, f: &Factor) {
+        let mut towers: Vec<Tower> = (f.reduction.iter())
+            .filter(|e| e.0 >= 1)
+            .map(|&(a, u, i, _)| (a, u, i))
+            .collect();
+        towers.sort_by_key(|t| (t.1, t.0, t.2));
+        for t in towers {
+            self.decide(t);
+        }
+    }
+}
+
+/// The products of the ring by Lin's method, which reads them off its basis monomials; it
+/// memoizes as it goes, so one thread at a time.
+struct LinTimes<'a, 'b> {
+    ring: std::sync::Mutex<Lin<3, CtauProducts<'a, 'b>>>,
+    elements: &'a Elements,
+    /// The basis of the ring in the degrees asked, by [`Lin::ring_cell`].
+    cells: std::sync::Mutex<FxHashMap<[i32; 3], Arc<RingCell>>>,
+}
+
+impl<'a, 'b> LinTimes<'a, 'b> {
+    /// The products of `ring`, whose basis is that of `elements`.
+    fn new(ring: Lin<3, CtauProducts<'a, 'b>>, elements: &'a Elements) -> Self {
+        Self {
+            ring: std::sync::Mutex::new(ring),
+            elements,
+            cells: Default::default(),
+        }
+    }
+}
+
+impl Products for LinTimes<'_, '_> {
+    fn times(&self, x: u32, ys: &[u32]) -> Vec<u32> {
+        let Some(&y0) = ys.first() else {
+            return Vec::new();
+        };
+        let b = MultiDegree::new(element_degree(self.elements.get(x)));
+        let c = MultiDegree::new(element_degree(self.elements.get(y0)));
+        let mut ring = self.ring.lock().unwrap();
+        // no elements there, as above the filtrations kept
+        if ring.products().dimension(b + c) == 0 {
+            return Vec::new();
+        }
+        let cell = {
+            let mut cells = self.cells.lock().unwrap();
+            let cell = cells.entry(c.coords()).or_insert_with(|| {
+                Arc::new(
+                    ring.ring_cell(c)
+                        .expect("a factor in the range of the ring"),
+                )
+            });
+            Arc::clone(cell)
+        };
+        let products = ring.products();
+        let mut v = FpVector::new(fp::prime::TWO, products.dimension(b));
+        v.set_entry(products.position[&x], 1);
+        let rows: Vec<usize> = ys.iter().map(|y| products.position[y]).collect();
+        let matrix =
+            (ring.right_products(b, &v, c, &cell)).expect("a product in the range of the ring");
+        let mut out = FpVector::new(fp::prime::TWO, matrix.columns());
+        for r in rows {
+            out.add(&matrix.row(r).to_owned(), 1);
+        }
+        let to = ring.products().elements_in(b + c);
+        let mut xs: Vec<u32> = out.iter_nonzero().map(|(i, _)| to[i]).collect();
+        xs.sort_unstable();
+        xs
+    }
+
+    fn chosen(&mut self, _: &Factor) {}
+}
+
+/// The ring $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ by Lin's method through the stem past those
+/// of `options`, checked against [`Multiplier`] on the products by the generators that are not read
 /// off, for the elements of up to `HPL_LIN_CHECK` degrees each.
 fn lin_ring<'a, 'b>(
     options: &Options,
@@ -919,7 +1012,7 @@ fn lin_ring<'a, 'b>(
     max_t: Arc<[i32]>,
     transfer: &'a Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Lin<3, CtauProducts<'a, 'b>>> {
     let begin = Instant::now();
     let products = CtauProducts::new(
         (elements, ext, q, bb),
@@ -929,9 +1022,10 @@ fn lin_ring<'a, 'b>(
         h,
     );
     let max_s = products.basis.keys().map(|c| c[1]).max().unwrap_or(0);
+    // through the stem past those of options, where the boundaries of products land
     let range = LinRange {
         min_n: 0,
-        max_n: options.max_n,
+        max_n: options.max_n + 1,
         max_s,
     };
     // HPL_LIN_T=1: windows of t, else of stems
@@ -959,7 +1053,7 @@ fn lin_ring<'a, 'b>(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if per_gen == 0 {
-        return Ok(());
+        return Ok(ring);
     }
     let degrees: Vec<MultiDegree<3>> = ring
         .products()
@@ -1025,7 +1119,7 @@ fn lin_ring<'a, 'b>(
         }
     });
     eprintln!("Lin against the chain maps of the towers: {checked} products, {wrong} differ");
-    Ok(())
+    Ok(ring)
 }
 
 /// $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ as an algebra for [`Lin`], graded by stem, filtration
@@ -1307,7 +1401,7 @@ fn bockstein_products(
     complex: &PartialComplex,
     homology: &TauExt,
     need: &FxHashMap<(i32, i32), u32>,
-    mul: &Multiplier,
+    mul: &impl Products,
     factors: &[&Factor],
 ) -> anyhow::Result<()> {
     type Tri3 = (i32, i32, i32);
@@ -1340,11 +1434,11 @@ fn bockstein_products(
                 if t - s + tf.0 > options.max_n {
                     continue;
                 }
-                let mut targets: Vec<u32> = Vec::new();
-                for e in &f.reduction {
-                    targets.extend(mul.mul(x, elements.index(e).unwrap()));
-                }
-                let Some(dfx) = boundary(complex, homology, need, &odd(targets)) else {
+                let reduction: Vec<u32> = (f.reduction.iter())
+                    .map(|e| elements.index(e).unwrap())
+                    .collect();
+                let targets = mul.times(x, &reduction);
+                let Some(dfx) = boundary(complex, homology, need, &targets) else {
                     unread += 1;
                     continue;
                 };
