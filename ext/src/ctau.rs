@@ -1489,24 +1489,20 @@ pub struct BarCocycle {
     pub(crate) extensions: FxHashMap<Vec<PackedXi>, Vec<PackedXi>>,
 }
 
-/// Sections of the differentials of a resolution in low degrees, for pulling a cocycle back to
-/// the bar resolution.
-pub struct BarComparison<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> {
+/// Sections of the differentials of a resolution, computed as they are asked for.
+pub struct Sections<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> {
     res: &'a CC,
     ops: &'a OpTable,
     sections: DashMap<(i32, i32), Arc<QuasiInverse>>,
-    /// $\psi_j$ on each bar word, as an element of $P_j$.
-    psi: DashMap<Vec<PackedXi>, Arc<FpVector>>,
 }
 
-impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
-    /// An empty comparison on `res`; sections are computed as words ask for them.
+impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> Sections<'a, CC> {
+    /// No sections yet of the differentials of `res`, whose operations `ops` packs.
     pub fn new(res: &'a CC, ops: &'a OpTable) -> Self {
         Self {
             res,
             ops,
             sections: DashMap::default(),
-            psi: DashMap::default(),
         }
     }
 
@@ -1532,6 +1528,24 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
         self.sections.insert((j, t), Arc::clone(&qi));
         qi
     }
+}
+
+/// The comparison map from the bar resolution to a resolution in low degrees, for pulling a
+/// cocycle back to the bar resolution.
+pub struct BarComparison<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> {
+    sections: Sections<'a, CC>,
+    /// $\psi_j$ on each bar word, as an element of $P_j$.
+    psi: DashMap<Vec<PackedXi>, Arc<FpVector>>,
+}
+
+impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
+    /// An empty comparison on `res`; sections are computed as words ask for them.
+    pub fn new(res: &'a CC, ops: &'a OpTable) -> Self {
+        Self {
+            sections: Sections::new(res, ops),
+            psi: DashMap::default(),
+        }
+    }
 
     /// The comparison map $\psi\colon B_j(A) \to P_j$ on the word $1[\theta_j | \dots |
     /// \theta_1]$, by $\psi_j = \sigma_j \psi_{j-1} d$ with $\sigma_j$ the [`Self::section`].
@@ -1541,36 +1555,37 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
         }
         let j = word.len() as i32;
         let t: i32 = word.iter().map(|&r| xi_degree(r)).sum();
-        let module = self.res.module(j);
+        let module = self.sections.res.module(j);
         module.compute_basis(t);
         let out = if j == 0 {
             let mut v = FpVector::new(TWO, module.dimension(0));
             v.set_entry(0, 1);
             v
         } else {
-            let algebra = self.res.algebra();
-            let below = self.res.module(j - 1);
+            let algebra = self.sections.res.algebra();
+            let below = self.sections.res.module(j - 1);
             below.compute_basis(t);
             let mut cycle = FpVector::new(TWO, below.dimension(t));
             // θ_j ψ[θ_{j-1} | ... | θ_1]
-            let (deg, idx) = self.ops.index(word[0]);
+            let (deg, idx) = self.sections.ops.index(word[0]);
             let rest = self.psi(&word[1..]);
             below.act(cycle.as_slice_mut(), 1, deg, idx, t - deg, rest.as_slice());
             // ψ[... | θ_{i+1} θ_i | ...]
             for i in 0..word.len() - 1 {
-                let (d1, i1) = self.ops.index(word[i]);
-                let (d2, i2) = self.ops.index(word[i + 1]);
+                let (d1, i1) = self.sections.ops.index(word[i]);
+                let (d2, i2) = self.sections.ops.index(word[i + 1]);
                 let mut prod = FpVector::new(TWO, algebra.dimension(d1 + d2));
                 algebra.multiply_basis_elements(prod.as_slice_mut(), 1, d1, i1, d2, i2);
                 for (p, _) in prod.iter_nonzero() {
                     let mut w = word.to_vec();
-                    w[i] = self.ops.pack(d1 + d2, p);
+                    w[i] = self.sections.ops.pack(d1 + d2, p);
                     w.remove(i + 1);
                     cycle.add(&self.psi(&w), 1u32);
                 }
             }
             let mut v = FpVector::new(TWO, module.dimension(t));
-            self.section(j, t)
+            self.sections
+                .section(j, t)
                 .apply(v.as_slice_mut(), 1, cycle.as_slice());
             v
         };
@@ -1596,14 +1611,14 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
     /// The pullback to the bar resolution of the cocycle $P_a \to Q_k$ with the values `g` on
     /// generators, by degree and index, of weight `x.u`.
     pub fn cocycle_of(&self, q: &QAlgebra, x: Tri, g: &FxHashMap<(i32, u32), QPoly>) -> BarCocycle {
-        let algebra = self.res.algebra();
+        let algebra = self.sections.res.algebra();
         algebra.compute_basis(x.u);
-        let module = self.res.module(x.a);
+        let module = self.sections.res.module(x.a);
         // the letters by degree
         let letters: Vec<Vec<PackedXi>> = (0..=x.u)
             .map(|d| {
                 (0..algebra.dimension(d))
-                    .map(|i| self.ops.pack(d, i))
+                    .map(|i| self.sections.ops.pack(d, i))
                     .collect()
             })
             .collect();
@@ -1664,7 +1679,10 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
             for (pos, _) in v.iter_nonzero() {
                 let og = module.index_to_op_gen(degree, pos);
                 if let Some(f) = g.get(&(og.generator_degree, og.generator_index as u32)) {
-                    let r = self.ops.pack(og.operation_degree, og.operation_index);
+                    let r = self
+                        .sections
+                        .ops
+                        .pack(og.operation_degree, og.operation_index);
                     poly_add(&mut out, q.act_poly(r, f));
                 }
             }
@@ -1724,7 +1742,7 @@ impl TwistedChainMap {
     /// index, of weight `u`, through $P_{a + j}$ for `j <= max_j`, on the generators of $P_s$
     /// of degree at most `max_t[s]`, keeping degrees at most `max_p` in $P_j$.
     pub fn new<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
-        cmp: &BarComparison<CC>,
+        sections: &Sections<CC>,
         q: &QAlgebra,
         (a, u): (i32, i32),
         g: &FxHashMap<(i32, u32), QPoly>,
@@ -1733,7 +1751,7 @@ impl TwistedChainMap {
         max_p: i32,
     ) -> Self {
         use maybe_rayon::prelude::*;
-        let res = cmp.res;
+        let res = sections.res;
         let mut values: Vec<FxHashMap<(i32, u32), Vec<(QMono, FpVector)>>> = Vec::new();
         let zero = res.module(0);
         zero.compute_basis(0);
@@ -1776,9 +1794,9 @@ impl TwistedChainMap {
                         else {
                             continue;
                         };
-                        let theta = cmp.ops.pack(og.operation_degree, og.operation_index);
+                        let theta = sections.ops.pack(og.operation_degree, og.operation_index);
                         for left in left_factors(theta) {
-                            let (ld, li) = cmp.ops.index(left);
+                            let (ld, li) = sections.ops.index(left);
                             let right = theta - left;
                             for (n, v) in terms {
                                 let p = og.generator_degree - u + mono_degree(n);
@@ -1816,7 +1834,9 @@ impl TwistedChainMap {
                             let top = res.module(j);
                             top.compute_basis(p);
                             let mut out = FpVector::new(TWO, top.dimension(p));
-                            cmp.section(j, p).apply(out.as_slice_mut(), 1, w.as_slice());
+                            sections
+                                .section(j, p)
+                                .apply(out.as_slice_mut(), 1, w.as_slice());
                             (n, out)
                         })
                         .collect();
@@ -1839,7 +1859,7 @@ impl TwistedChainMap {
     /// $P_{a + a'}$.
     pub fn product<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
         &self,
-        cmp: &BarComparison<CC>,
+        sections: &Sections<CC>,
         q: &QAlgebra,
         a2: i32,
         c: &FxHashMap<(i32, u32), QPoly>,
@@ -1848,7 +1868,7 @@ impl TwistedChainMap {
         let Some(level) = self.values.get(a2 as usize) else {
             return out;
         };
-        let module = cmp.res.module(a2);
+        let module = sections.res.module(a2);
         for (&z, terms) in level {
             let mut value = FxHashSet::default();
             for (n, v) in terms {
@@ -1856,7 +1876,7 @@ impl TwistedChainMap {
                 for (idx, _) in v.iter_nonzero() {
                     let og = module.index_to_op_gen(p, idx);
                     if let Some(f) = c.get(&(og.generator_degree, og.generator_index as u32)) {
-                        let theta = cmp.ops.pack(og.operation_degree, og.operation_index);
+                        let theta = sections.ops.pack(og.operation_degree, og.operation_index);
                         poly_add(
                             &mut value,
                             q.act_poly(theta, f).iter().map(|m| mono_mul(m, n)),

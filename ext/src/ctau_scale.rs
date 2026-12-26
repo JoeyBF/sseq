@@ -146,52 +146,6 @@ impl GenTerms {
     }
 }
 
-/// A chain map $f\colon P_{\bullet + s} \to P_\bullet$ lifting a classical class, filed like the
-/// differentials of a [`Backbone`] so that [`pullback_column`] pulls the cochains of $P_a$ back
-/// along it to $P_{a+s}$: [`Backbone::inv`] at `a + 1` holds the terms of the images of the
-/// generators of $P_{a+s}$ that land on a generator of $P_a$.
-pub struct ChainBackbone {
-    inv: FxHashMap<(i32, u16, u32), GenTerms>,
-}
-
-impl ChainBackbone {
-    /// Files the terms of `map`. The degree of an operation is that of its generator less that
-    /// of the one it lands on and of the class.
-    pub fn new(map: &crate::ctau::ChainMapTerms) -> Self {
-        let mut terms: FxHashMap<(i32, u16, u32), Vec<InvTerm>> = FxHashMap::default();
-        for (&(a, t_z), rows) in &map.values {
-            for (l, row) in rows.iter().enumerate() {
-                for term in row {
-                    terms
-                        .entry((a - map.s, term.t as u16, term.i))
-                        .or_default()
-                        .push(InvTerm {
-                            op: term.op,
-                            t: t_z as u16,
-                            l: l as u32,
-                        });
-                }
-            }
-        }
-        let inv = terms
-            .into_iter()
-            .map(|(key, v)| (key, GenTerms::new(v, key.1 + map.t as u16)))
-            .collect();
-        Self { inv }
-    }
-}
-
-impl Backbone for ChainBackbone {
-    /// Unused: a chain map has the generators of the resolution it maps.
-    fn gens(&self, _a: i32, _t: i32) -> usize {
-        unimplemented!("the generators of a chain map are those of its resolution")
-    }
-
-    fn inv(&self, a: i32, t: i32, i: u32) -> Option<&GenTerms> {
-        self.inv.get(&(a - 1, t as u16, i))
-    }
-}
-
 /// What the cochains read of a minimal resolution: its generators, and the terms of its
 /// differentials filed by the generator they land on.
 pub trait Backbone: Sync {

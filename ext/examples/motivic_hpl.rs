@@ -11,11 +11,11 @@ use std::{
 use algebra::MilnorAlgebra;
 use anyhow::Context;
 use ext::{
-    ctau::{BarComparison, ChainMapTerms, OpTable, QAlgebra, QPoly, Tri, TwistedChainMap},
-    ctau_dual::{BarProduct, DualOptions, Maps},
+    ctau::{OpTable, QAlgebra, QPoly, Sections, TwistedChainMap},
+    ctau_dual::{DualOptions, Maps},
     ctau_scale::{
-        BackboneSource, ChainBackbone, Complex, OpTables, ScaledExt, StreamedBackbone,
-        needed_operations, pullback_column, set_keep_combos,
+        BackboneSource, Complex, OpTables, ScaledExt, StreamedBackbone, needed_operations,
+        set_keep_combos,
     },
     koszul_lift::D1Source,
     motivic::{
@@ -27,12 +27,6 @@ use ext::{
     save::ZarrSaveStore,
 };
 use rustc_hash::FxHashMap;
-
-/// The weight below which the factors' towers are decided in the first round of bar exports.
-const FIRST_ROUND_END: i32 = 4;
-
-/// Each round of bar exports reaches `1 / ROUND_GROWTH_DIVISOR` further in weight than the last.
-const ROUND_GROWTH_DIVISOR: i32 = 2;
 
 /// The resident memory of this process, in GB.
 fn rss_gb() -> f64 {
@@ -351,20 +345,12 @@ fn main() -> anyhow::Result<()> {
                 bockstein_h(&options, &elements, &complex, &homology, &mut transfer)?;
                 let h = read_h(&options.out.join("ctau_export"))?;
                 let factors = factors(&elements, &complex, &homology, options.factor_n);
-                let res = Arc::new(ext::utils::construct_from_save(&options.save)?);
+                let res = ext::utils::construct_from_save(&options.save)?;
                 let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
-                let classical = std::env::var("HPL_CHAINS")
-                    .map_or(true, |v| v != "0")
-                    .then(|| {
-                        let max_t: Vec<i32> = (0..=max_a).map(&max_t).collect();
-                        let max_n = (0..=max_a).map(|a| max_t[a as usize] - a).max().unwrap();
-                        res.compute_through_stem(sseq::coordinates::Bidegree::n_s(max_n, max_a));
-                        Classical {
-                            res: Arc::clone(&res),
-                            ops: &ops,
-                            max_t,
-                        }
-                    });
+                let max_t: Vec<i32> = (0..=max_a).map(&max_t).collect();
+                let max_n = (0..=max_a).map(|a| max_t[a as usize] - a).max().unwrap();
+                res.compute_through_stem(sseq::coordinates::Bidegree::n_s(max_n, max_a));
+                let sections = Sections::new(&res, &ops);
                 let mut reductions: Vec<Tower> = (factors.iter())
                     .flat_map(|f| &f.reduction)
                     .filter(|e| e.0 >= 1)
@@ -372,101 +358,24 @@ fn main() -> anyhow::Result<()> {
                     .collect::<BTreeSet<Tower>>()
                     .into_iter()
                     .collect();
+                // by weight, so that a tower can be written with the chain maps of lighter ones
                 reductions.sort_by_key(|t| (t.1, t.0, t.2));
-                let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_t, None)?;
-                // An export of products by bar cocycles reduces level by level, which needs its
-                // own tables sorted by levels dropped and holding the letters of the cocycles.
-                let export = |round: usize, products: Vec<BarProduct>| {
-                    let mut shifts = shifts.clone();
-                    shifts.extend(
-                        products
-                            .iter()
-                            .flat_map(|p| p.gamma.values.keys().flatten()),
-                    );
-                    shifts.sort_unstable();
-                    shifts.dedup();
-                    let mut tables = OpTables::new(
-                        &q,
-                        Some(&needed_operations(
-                            bb.operations(ScaledExt::reach(n_e1)),
-                            &shifts,
-                        )),
-                        q_degree,
-                    );
-                    tables.reorder_by_drop(&q);
-                    let dir = options.out.join(format!("ctau_products_{round}"));
-                    std::fs::create_dir_all(&dir)?;
-                    let (dual, _) = ext::ctau_dual::export(
-                        &q,
-                        &bsource,
-                        &tables,
-                        &options.cx,
-                        n_e1,
-                        &Maps::Products,
-                        &|_| true,
-                        &dir,
-                        &DualOptions {
-                            in_flight: 8,
-                            products,
-                            max_h: h_count,
-                        },
-                    )?;
-                    anyhow::Ok((dual, dir))
-                };
-                let cmp = BarComparison::new(&*res, &ops);
-                let (base, _) = export(0, Vec::new())?;
-                let mut bar_transfer =
-                    Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &base);
                 let mut mul = Multiplier::new(
-                    (&elements, &ext, &q, &bb, &options.cx),
-                    classical,
+                    (&elements, &ext, &q, &bb),
+                    &sections,
+                    max_t,
                     &mut transfer,
                     &h,
-                    &mut bar_transfer,
-                    &cmp,
                 );
-                // Rounds by weight: a product by a bar cocycle is known from the round after its
-                // export, so the towers of a round can be written with those of earlier rounds.
-                // Wider rounds take fewer exports and leave more towers to bar cocycles.
-                let (mut end, mut round, mut next) = (FIRST_ROUND_END, 1, 0);
-                while next < reductions.len() {
-                    while next < reductions.len() && reductions[next].1 < end {
-                        mul.decide(reductions[next]);
-                        next += 1;
-                    }
-                    let towers = mul.pending_bar();
-                    if !towers.is_empty() {
-                        let products = bar_products(&q, &bb, &ext, &ops, &res, &towers)?;
-                        let (dual, dir) = export(round, products)?;
-                        anyhow::ensure!(
-                            dual.same_towers(&base),
-                            "an export of bar products found other towers"
-                        );
-                        mul.add_bar(&towers, read_maps(&export_file(&dir, "_products.csv")?)?);
-                        eprintln!(
-                            "round {round}: weights below {end}, bar cocycles of {:?} \
-                             (filtration, weight, birth): {:.1?}",
-                            (towers.iter())
-                                .map(|&t| (t.0, t.1, mul.birth(t)))
-                                .collect::<Vec<_>>(),
-                            begin.elapsed()
-                        );
-                        round += 1;
-                    }
-                    end += (end + ROUND_GROWTH_DIVISOR - 1) / ROUND_GROWTH_DIVISOR;
+                for &t in &reductions {
+                    mul.decide(t);
                 }
-                eprintln!(
-                    "{} factors, {} towers, {} by bar cocycles: {:.1?}",
-                    factors.len(),
-                    mul.via.len(),
-                    mul.exported.len(),
-                    begin.elapsed()
-                );
                 bockstein_products(&options, &elements, &complex, &homology, &mut mul, &factors)?;
                 eprintln!(
-                    "products: {} by classical chain maps, {} by chain maps into P ⊗ Q: {:.1?}",
+                    "{} factors, {} towers, {} by chain maps: {:.1?}",
+                    factors.len(),
+                    mul.via.len(),
                     mul.chains.len(),
-                    mul.twisted.len(),
                     begin.elapsed()
                 );
             }
@@ -795,11 +704,6 @@ fn factors(
         .collect()
 }
 
-/// The name an export writes the product by the generator of a tower under.
-fn tower_name((a, u, i): Tower) -> String {
-    format!("{a}_{u}_{i}")
-}
-
 /// The generator of a tower as a cochain on $P_a$: its values on generators by degree and index.
 fn cochain(
     q: &QAlgebra,
@@ -814,36 +718,6 @@ fn cochain(
         g.entry((t as i32, x)).or_default().push(m);
     }
     g
-}
-
-/// The products by the generators of `towers`, each by its cocycle on the bar resolution,
-/// pulled back from the classical resolution `res`.
-fn bar_products(
-    q: &QAlgebra,
-    bb: &StreamedBackbone,
-    ext: &ScaledExt,
-    ops: &OpTable,
-    res: &ext::utils::QueryModuleResolution,
-    towers: &BTreeSet<Tower>,
-) -> anyhow::Result<Vec<BarProduct>> {
-    use sseq::coordinates::Bidegree;
-    let Some(max_n) = towers.iter().map(|&(a, u, _)| u - a).max() else {
-        return Ok(Vec::new());
-    };
-    let max_a = towers.iter().map(|t| t.0).max().unwrap();
-    res.compute_through_stem(Bidegree::n_s(max_n, max_a));
-    let cmp = BarComparison::new(res, ops);
-    let mut out = Vec::new();
-    for &(a, u, i) in towers {
-        let g = cochain(q, bb, ext, (a, u, i));
-        let birth = ext.reduced(a, u).unwrap().tower(i as usize).0 as i32;
-        let gamma = cmp.cocycle_of(q, Tri::new(a, u, birth), &g);
-        out.push(BarProduct {
-            name: tower_name((a, u, i)),
-            gamma,
-        });
-    }
-    Ok(out)
 }
 
 /// Eliminates pairs $(\partial u, \partial(\beta u))$ on $\partial u$: the dimension of the
@@ -978,161 +852,65 @@ enum Part {
     Older,
     /// $h_j$.
     H(u8),
-    /// The birth element of a tower whose products are known: of [`Via::Chain`], or of
-    /// [`Via::Bar`] and exported.
+    /// The birth element of a tower of [`Via::Chain`].
     Tower(Tower),
 }
 
 /// How the product by the birth element of a tower of positive filtration is computed.
 enum Via {
-    /// By its cocycle on the bar resolution, in the export of [`Multiplier::bar`].
-    Bar,
-    /// Born at level zero, by pulling back along the classical chain map lifting its generator.
+    /// By the [`TwistedChainMap`] lifting its generator.
     Chain,
-    /// By the chain map into $P_\bullet \otimes Q$ lifting its generator.
-    Twisted,
     /// As the sum of the elements times their parts.
     Sum(Vec<(Part, u32)>),
 }
 
-/// The classical resolution, for the chain maps of [`Via::Chain`], and the range they are
-/// lifted through: the generators of $P_a$ with `a <= max_a` in degrees up to `max_t[a]`.
-struct Classical<'a> {
-    res: Arc<ext::utils::QueryModuleResolution>,
-    ops: &'a OpTable,
-    max_t: Vec<i32>,
-}
-
-impl Classical<'_> {
-    /// The chain map lifting the classical cocycle that is the generator of `(a, u, i)`, born at
-    /// level zero.
-    fn chain_map(
-        &self,
-        q: &QAlgebra,
-        bb: &StreamedBackbone,
-        ext: &ScaledExt,
-        (a, u, i): Tower,
-    ) -> ChainBackbone {
-        use ext::{
-            chain_complex::{ChainComplex, FreeChainComplex},
-            resolution_homomorphism::ResolutionHomomorphism,
-        };
-        use sseq::coordinates::Bidegree;
-        let res = &self.res;
-        let max_a = self.max_t.len() as i32 - 1;
-        let max_n = (0..=max_a)
-            .map(|a| self.max_t[a as usize] - a)
-            .max()
-            .unwrap();
-        let red = ext.reduced(a, u).unwrap();
-        let space = ext.space(q, bb, a, u);
-        let mut class = vec![0u32; res.number_of_gens_in_bidegree(Bidegree::s_t(a, u))];
-        for &pos in red.generator(i as usize) {
-            let (_, t, x, m, _) = space.decode(q, pos);
-            assert!(
-                t as i32 == u && m.iter().all(|&e| e == 0),
-                "a generator born at level zero that is not a classical cocycle"
-            );
-            class[x as usize] ^= 1;
-        }
-        let hom = ResolutionHomomorphism::from_class(
-            String::new(),
-            Arc::clone(res),
-            Arc::clone(res),
-            Bidegree::s_t(a, u),
-            &class,
-        );
-        hom.extend_through_stem(Bidegree::n_s(max_n, max_a));
-        let mut values = FxHashMap::default();
-        for a2 in a..=max_a {
-            let map = hom.get_map(a2);
-            let target = res.module(a2 - a);
-            for t in u.max(a2)..=self.max_t[a2 as usize] {
-                let gens = res.number_of_gens_in_bidegree(Bidegree::s_t(a2, t));
-                let rows = (0..gens)
-                    .map(|l| self.ops.terms(&target, t - u, map.output(t, l).as_slice()))
-                    .collect();
-                values.insert((a2, t), rows);
-            }
-        }
-        ChainBackbone::new(&ChainMapTerms { s: a, t: u, values })
-    }
-}
-
 /// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, using that the ring
 /// is commutative: the birth element of a tower is written where it can be as a sum of $h_j$
-/// times elements, of older towers, and of birth elements of towers of lower weight whose
-/// products are known times elements, and $h_0$ raises the level. A tower born at level zero
-/// that is no such sum multiplies by its classical chain map, any other by its chain map into
-/// $P_\bullet \otimes Q$ (or its bar cocycle).
+/// times elements, of older towers, and of birth elements of lighter towers that have chain
+/// maps times elements, and $h_0$ raises the level. Any other tower multiplies by the chain map
+/// into $P_\bullet \otimes Q$ lifting its generator.
 struct Multiplier<'a, 'b> {
     elements: &'a Elements,
     ext: &'a ScaledExt,
     q: &'a QAlgebra,
     bb: &'a StreamedBackbone,
-    cx: &'a Complex,
-    /// With `HPL_CHAINS=0`, none: every tower that is no sum of $h_j$ multiples and older
-    /// towers goes by its bar cocycle.
-    classical: Option<Classical<'a>>,
-    chains: FxHashMap<Tower, Arc<ChainBackbone>>,
-    /// Sections of the classical differentials, for the chain maps of [`Via::Twisted`].
-    cmp: &'a BarComparison<'a, ext::utils::QueryModuleResolution>,
-    /// Whether towers that are no sum go by [`Via::Twisted`] rather than [`Via::Bar`].
-    twisted_on: bool,
-    /// Whether towers born at level zero go by [`Via::Twisted`] too.
-    twisted_all: bool,
-    twisted: FxHashMap<Tower, Arc<TwistedChainMap>>,
+    sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
+    /// The chain maps are lifted on the generators of $P_a$ of degree up to `max_t[a]`.
+    max_t: Vec<i32>,
     /// The transfer that reads the export of the $h_j$, and those products.
     h_transfer: &'a mut Transfer<'b, SavedBackbone>,
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
-    /// The transfer that reads the exports of the bar products, which all have the towers of
-    /// one, and those products by name.
-    bar_transfer: &'a mut Transfer<'b, SavedBackbone>,
-    bar: FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>,
-    /// The towers of [`Via::Bar`] whose products have been exported.
-    exported: rustc_hash::FxHashSet<Tower>,
-    /// The products of a tower the export of bar products has no line for.
-    empty: FxHashMap<Tower, Vec<Tower>>,
+    chains: FxHashMap<Tower, Arc<TwistedChainMap>>,
     via: FxHashMap<Tower, Via>,
     /// The products of elements by birth elements of towers.
     memo: FxHashMap<(u32, Tower), Arc<Vec<u32>>>,
 }
 
 impl<'a, 'b> Multiplier<'a, 'b> {
-    /// A multiplier by the $h_j$ of the export `h_transfer` reads and by the chain maps of
-    /// `classical`, with no bar products yet: those are read with `bar_transfer`.
+    /// A multiplier by the $h_j$ of the export `h_transfer` reads and by chain maps lifted with
+    /// `sections` on the generators of $P_a$ of degree up to `max_t[a]`.
     fn new(
-        (elements, ext, q, bb, cx): (
+        (elements, ext, q, bb): (
             &'a Elements,
             &'a ScaledExt,
             &'a QAlgebra,
             &'a StreamedBackbone,
-            &'a Complex,
         ),
-        classical: Option<Classical<'a>>,
+        sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
+        max_t: Vec<i32>,
         h_transfer: &'a mut Transfer<'b, SavedBackbone>,
         h: &'a [FxHashMap<Tower, Vec<Tower>>],
-        bar_transfer: &'a mut Transfer<'b, SavedBackbone>,
-        cmp: &'a BarComparison<'a, ext::utils::QueryModuleResolution>,
     ) -> Self {
         Self {
             elements,
             ext,
             q,
             bb,
-            cx,
-            classical,
-            chains: FxHashMap::default(),
+            sections,
+            max_t,
             h_transfer,
             h,
-            bar_transfer,
-            cmp,
-            twisted_on: std::env::var("HPL_BAR").map_or(true, |v| v != "1"),
-            twisted_all: std::env::var("HPL_TWISTED_ALL").is_ok_and(|v| v == "1"),
-            twisted: FxHashMap::default(),
-            bar: FxHashMap::default(),
-            exported: Default::default(),
-            empty: FxHashMap::default(),
+            chains: FxHashMap::default(),
             via: FxHashMap::default(),
             memo: FxHashMap::default(),
         }
@@ -1177,29 +955,6 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         let (a, u, i) = t;
         let b = self.birth(t);
         let target = self.elements.index(&(a, u, i, b)).expect("a birth element");
-        // the towers of lower weight whose products are known: born at level zero and going by
-        // chain maps, or exported
-        let mut known: Vec<Tower> = (self.exported.iter())
-            .copied()
-            .filter(|&(ay, uy, _)| (1..a).contains(&ay) && uy < u)
-            .collect();
-        if self.classical.is_some() {
-            let keys: Vec<(i32, i32)> = (self.ext.keys().iter())
-                .copied()
-                .filter(|&(ay, uy)| (1..a).contains(&ay) && uy < u)
-                .collect();
-            for (ay, uy) in keys {
-                for iy in 0..self.ext.reduced(ay, uy).unwrap().towers.len() as u32 {
-                    let y = (ay, uy, iy);
-                    if self.birth(y) == 0 {
-                        self.decide(y);
-                        if matches!(self.via[&y], Via::Chain) {
-                            known.push(y);
-                        }
-                    }
-                }
-            }
-        }
         // the span, as reduced vectors with their labels
         let mut rows: Vec<(BTreeSet<u32>, Vec<(Part, u32)>)> = Vec::new();
         let add = |rows: &mut Vec<(BTreeSet<u32>, Vec<(Part, u32)>)>, v: Vec<u32>, l| {
@@ -1231,8 +986,12 @@ impl<'a, 'b> Multiplier<'a, 'b> {
                 add(&mut rows, v, (Part::H(j), z));
             }
         }
-        known.sort_unstable();
-        for y in known {
+        let mut lighter: Vec<Tower> = (self.via.iter())
+            .filter(|&(&(ay, uy, _), v)| (1..a).contains(&ay) && uy < u && matches!(v, Via::Chain))
+            .map(|(&y, _)| y)
+            .collect();
+        lighter.sort_unstable();
+        for y in lighter {
             let by = self.birth(y);
             if by > b {
                 continue;
@@ -1251,12 +1010,7 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             }
         }
         if !v.is_empty() {
-            let via = match &self.classical {
-                Some(_) if b == 0 && !self.twisted_all => Via::Chain,
-                Some(_) if self.twisted_on => Via::Twisted,
-                _ => Via::Bar,
-            };
-            self.via.insert(t, via);
+            self.via.insert(t, Via::Chain);
             return;
         }
         // labels that occur an even number of times cancel
@@ -1274,24 +1028,6 @@ impl<'a, 'b> Multiplier<'a, 'b> {
             }
         }
         self.via.insert(t, Via::Sum(sum));
-    }
-
-    /// The towers whose products need a bar cocycle and have not been exported.
-    fn pending_bar(&self) -> BTreeSet<Tower> {
-        (self.via.iter())
-            .filter(|(t, v)| matches!(v, Via::Bar) && !self.exported.contains(t))
-            .map(|(&t, _)| t)
-            .collect()
-    }
-
-    /// Takes in the products by the bar cocycles of `towers` that an export wrote, by name.
-    fn add_bar(
-        &mut self,
-        towers: &BTreeSet<Tower>,
-        maps: FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>,
-    ) {
-        self.bar.extend(maps);
-        self.exported.extend(towers.iter().copied());
     }
 
     /// The product of the elements `x` and `e`, as elements.
@@ -1319,77 +1055,51 @@ impl<'a, 'b> Multiplier<'a, 'b> {
         self.by_birth(x, t).to_vec()
     }
 
+    /// The chain map lifting the generator of `t`, through the products in range.
+    fn chain(&mut self, t: Tower) -> Arc<TwistedChainMap> {
+        if let Some(hit) = self.chains.get(&t) {
+            return Arc::clone(hit);
+        }
+        let (q, bb, ext) = (self.q, self.bb, self.ext);
+        // a product reads degrees up to the weight of the other factor
+        let max_p = (ext.keys().iter())
+            .filter(|k| k.0 >= t.0 && k.1 >= t.1)
+            .map(|k| k.1 - t.1)
+            .max()
+            .unwrap_or(0);
+        let map = Arc::new(TwistedChainMap::new(
+            self.sections,
+            q,
+            (t.0, t.1),
+            &cochain(q, bb, ext, t),
+            self.max_t.len() as i32 - 1 - t.0,
+            &self.max_t,
+            max_p,
+        ));
+        self.chains.insert(t, Arc::clone(&map));
+        map
+    }
+
     /// The product of `x` by the birth element of `t`.
     fn by_birth(&mut self, x: u32, t: Tower) -> Arc<Vec<u32>> {
         if let Some(hit) = self.memo.get(&(x, t)) {
             return Arc::clone(hit);
         }
         let out = match self.via.get(&t).expect("a tower not decided") {
-            Via::Bar => {
-                let b = self.birth(t);
-                assert!(self.exported.contains(&t), "a bar product not exported");
-                let Self {
-                    elements,
-                    bar_transfer,
-                    bar,
-                    empty,
-                    ..
-                } = self;
-                let map = bar.get(&tower_name(t)).unwrap_or(empty);
-                bar_transfer.product(elements, map, elements.get(x), b)
-            }
             Via::Chain => {
-                let (q, bb, cx, ext) = (self.q, self.bb, self.cx, self.ext);
-                if !self.chains.contains_key(&t) {
-                    let classical = self.classical.as_ref().unwrap();
-                    let chain = classical.chain_map(q, bb, ext, t);
-                    self.chains.insert(t, Arc::new(chain));
-                }
-                let chain = Arc::clone(&self.chains[&t]);
-                let (a, u, i, k) = self.elements.get(x);
-                let src = ext.space(q, bb, a, u);
-                let tgt = ext.space(q, bb, a + t.0, u + t.1);
-                let mut cocycle = Vec::new();
-                for &pos in ext.reduced(a, u).unwrap().generator(i as usize) {
-                    pullback_column(q, &*chain, cx, &src, &tgt, pos, 0, &mut cocycle);
-                }
-                let elements = self.elements;
-                self.h_transfer
-                    .classify(elements, (a + t.0, u + t.1, k), &odd(cocycle))
-            }
-            Via::Twisted => {
+                let map = self.chain(t);
                 let (q, bb, ext) = (self.q, self.bb, self.ext);
-                if !self.twisted.contains_key(&t) {
-                    let max_t = &self.classical.as_ref().unwrap().max_t;
-                    let max_p = (ext.keys().iter())
-                        .filter(|k| k.0 >= t.0 && k.1 >= t.1)
-                        .map(|k| k.1 - t.1)
-                        .max()
-                        .unwrap_or(0);
-                    let g = cochain(q, bb, ext, t);
-                    let map = TwistedChainMap::new(
-                        self.cmp,
-                        q,
-                        (t.0, t.1),
-                        &g,
-                        max_t.len() as i32 - 1 - t.0,
-                        max_t,
-                        max_p,
-                    );
-                    self.twisted.insert(t, Arc::new(map));
-                }
-                let map = Arc::clone(&self.twisted[&t]);
-                let b = self.birth(t);
                 let (a, u, i, k) = self.elements.get(x);
-                let c = cochain(q, bb, ext, (a, u, i));
                 let tgt = ext.space(q, bb, a + t.0, u + t.1);
-                let cocycle: Vec<u32> = (map.product(self.cmp, q, a, &c).iter())
+                let product = map.product(self.sections, q, a, &cochain(q, bb, ext, (a, u, i)));
+                let cocycle: Vec<u32> = (product.iter())
                     .flat_map(|(&(tz, l), f)| f.iter().map(move |m| (tz, l, *m)))
                     .map(|(tz, l, m)| tgt.pos(q, 0, tz as u16, l, &m))
                     .collect();
                 let elements = self.elements;
+                let level = k + self.birth(t);
                 self.h_transfer
-                    .classify(elements, (a + t.0, u + t.1, k + b), &odd(cocycle))
+                    .classify(elements, (a + t.0, u + t.1, level), &odd(cocycle))
             }
             Via::Sum(sum) => {
                 let mut out = Vec::new();
