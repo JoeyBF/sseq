@@ -369,7 +369,12 @@ fn main() -> anyhow::Result<()> {
                     &mut transfer,
                 )?;
                 let h = read_h(&options.out.join("ctau_export"))?;
-                let factors = factors(&elements, &complex, &homology, options.factor_n);
+                let mut factors = factors(&elements, &complex, &homology, options.factor_n);
+                // HPL_LEVEL0=1: only the factors reducing mod tau to level 0, the classical classes,
+                // whose chain maps are classical ones; they generate a subring
+                if std::env::var("HPL_LEVEL0").is_ok_and(|v| v == "1") {
+                    factors.retain(|f| f.reduction.iter().all(|e| e.3 == 0));
+                }
                 let res = ext::utils::construct_from_save(&options.save)?;
                 let (max_a, max_t) = ScaledExt::backbone_range(n_e1);
                 let max_t: Vec<i32> = (0..=max_a).map(&max_t).collect();
