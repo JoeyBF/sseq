@@ -1599,9 +1599,32 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
                     .collect()
             })
             .collect();
+        use maybe_rayon::prelude::*;
+        // the words by their last letter, in parallel
+        let firsts: Vec<(i32, PackedXi)> = if x.a == 0 {
+            Vec::new()
+        } else {
+            (1..=x.u - (x.a - 1))
+                .flat_map(|d| letters[d as usize].iter().map(move |&r| (d, r)))
+                .collect()
+        };
+        let parts: Vec<FxHashMap<Vec<PackedXi>, QPoly>> = firsts
+            .into_maybe_par_iter()
+            .map(|(d, r)| {
+                let mut values = FxHashMap::default();
+                let mut word = vec![r];
+                self.enumerate(q, &module, g, &letters, x, &mut word, d, &mut values);
+                values
+            })
+            .collect();
         let mut values = FxHashMap::default();
-        let mut word = Vec::new();
-        self.enumerate(q, &module, g, &letters, x, &mut word, 0, &mut values);
+        if x.a == 0 {
+            let mut word = Vec::new();
+            self.enumerate(q, &module, g, &letters, x, &mut word, 0, &mut values);
+        }
+        for part in parts {
+            values.extend(part);
+        }
         BarCocycle::from_values(x, values)
     }
 
@@ -1642,7 +1665,9 @@ impl<'a, CC: FreeChainComplex<Algebra = MilnorAlgebra>> BarComparison<'a, CC> {
             }
             return;
         }
-        for d in 1..=x.u - degree {
+        // every letter after this one takes at least one degree
+        let after = x.a - word.len() as i32 - 1;
+        for d in 1..=x.u - degree - after {
             for &r in &letters[d as usize] {
                 word.insert(0, r);
                 self.enumerate(q, module, g, letters, x, word, degree + d, values);

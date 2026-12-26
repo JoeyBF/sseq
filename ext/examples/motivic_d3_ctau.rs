@@ -143,6 +143,7 @@ fn main() -> anyhow::Result<()> {
         &DualOptions {
             in_flight: 8,
             products: Vec::new(),
+            max_h: 4,
         },
     )?;
     std::fs::remove_dir_all(&scratch)?;

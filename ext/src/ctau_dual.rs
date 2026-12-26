@@ -90,15 +90,16 @@ pub enum Maps<'a> {
     BottomCell(&'a Exported),
 }
 
-/// The index of the top cell map among the maps of [`Pulled::map`].
-const TOP_CELL: u8 = 4;
+/// The index of the top cell map among the maps of [`Pulled::map`], after those of the $h_j$,
+/// one for each bit of the exponent of $\xi_1$.
+const TOP_CELL: u16 = crate::ctau::XI_BITS as u16;
 
 /// The index of the bottom cell map.
-const BOTTOM_CELL: u8 = 5;
+const BOTTOM_CELL: u16 = TOP_CELL + 1;
 
 /// The index of the first product of [`DualOptions::products`] among the maps of
 /// [`Pulled::map`].
-const FIRST_PRODUCT: u8 = 6;
+const FIRST_PRODUCT: u16 = TOP_CELL + 2;
 
 /// A product an export computes besides the $h_j$: by the class of `gamma`, written under
 /// `name`.
@@ -111,9 +112,9 @@ pub struct BarProduct {
 /// The image of a tower functional under the transpose of a cochain map, reduced by the rows
 /// out of its source space: what is left for the functionals of that space to account for.
 struct Pulled {
-    /// The map: $h_{j+1}$ for `j` below 4, [`TOP_CELL`], [`BOTTOM_CELL`], or a product from
-    /// [`FIRST_PRODUCT`] on.
-    map: u8,
+    /// The map: $h_{j+1}$ for `j` below [`TOP_CELL`], [`TOP_CELL`], [`BOTTOM_CELL`], or a
+    /// product from [`FIRST_PRODUCT`] on.
+    map: u16,
     /// The filtration, weight and index of the tower pulled back.
     target: (i32, i32, u32),
     death: u16,
@@ -185,6 +186,9 @@ pub struct DualOptions {
     /// The products by the classes of these cocycles on the bar resolution, of the sphere
     /// alone: they need the reduction level by level.
     pub products: Vec<BarProduct>,
+    /// The products by $h_1, \dots, h_{\mathtt{max\_h}}$ are written, unless only a cell map
+    /// is wanted. The tables must hold their letters $\xi_1^{2^j}$.
+    pub max_h: u32,
 }
 
 /// The id of tower `i` at filtration `a` and weight `u`.
@@ -206,6 +210,8 @@ struct Step<'a> {
     plans: &'a FxHashMap<PackedXi, Resolved>,
     bb: &'a dyn crate::ctau_scale::Backbone,
     products: &'a [BarProduct],
+    /// The number of $h_j$ whose products are written ([`DualOptions::max_h`]).
+    max_h: u32,
     /// For the products, the differentials out of filtration `a + 1 + j` resolved for the
     /// letters of their words that a lift takes there, by `j`.
     bar_plans: Vec<FxHashMap<PackedXi, Resolved>>,
@@ -356,7 +362,7 @@ fn xor_from(v: &mut Vec<u32>, from: usize, w: &[u32], scratch: &mut Vec<u32>) {
 /// A tower functional pulled back along a map, before it is reduced by the rows out of the
 /// source space: [`Pulled`] with its positions as they come.
 struct Pending {
-    map: u8,
+    map: u16,
     target: (i32, i32, u32),
     death: u16,
     /// Positions of the source space below `cut`, sorted.
@@ -722,7 +728,7 @@ impl Step<'_> {
             tower_of[f as usize] = i as u32;
         }
         // (map, source tower) -> target ids
-        let mut products: BTreeMap<(u8, u32), Vec<String>> = BTreeMap::new();
+        let mut products: BTreeMap<(u16, u32), Vec<String>> = BTreeMap::new();
         for p in pulled {
             let mut rest: std::collections::BTreeSet<u32> = p.entries.iter().copied().collect();
             while let Some(first) = rest.pop_first() {
@@ -831,7 +837,7 @@ impl Step<'_> {
         let mut pending = Vec::new();
         // Keeps the functional with the given positions of `src`, counted from the end (a
         // repeated one cancels), below the level at which the tower `target` dies.
-        let mut pull_one = |map: u8,
+        let mut pull_one = |map: u16,
                             target: (i32, i32, u32),
                             death: u16,
                             positions: &mut dyn Iterator<Item = u32>,
@@ -858,7 +864,7 @@ impl Step<'_> {
             });
         };
         let products = !matches!(self.maps, Maps::BottomCell(_));
-        for j in (0..4u8).filter(|_| products) {
+        for j in (0..self.max_h as u16).filter(|_| products) {
             let weight = u + (1 << j);
             let Some(towers) = above.get(&weight).filter(|_| self.in_range(a + 1, weight)) else {
                 continue;
@@ -875,6 +881,7 @@ impl Step<'_> {
                 }
             }
             let shift: PackedXi = 1 << j;
+            assert!(j < TOP_CELL, "h_{} past the exponents of xi_1", j + 1);
             let (rows, built_entries) = timed(Phase::MapBuild, || {
                 if self.tables.is_by_drop() {
                     self.map_rows_by_levels(&src, &tgt, shift, &depth)
@@ -938,7 +945,7 @@ impl Step<'_> {
                     continue;
                 }
                 pull_one(
-                    FIRST_PRODUCT + b as u8,
+                    FIRST_PRODUCT + b as u16,
                     (a2, u2, i as u32),
                     death,
                     &mut image.into_iter().map(|x| dim - 1 - x),
@@ -1366,7 +1373,7 @@ pub fn export(
         // cell actions
         let mut shifts: Vec<PackedXi> = vec![0];
         if !matches!(maps, Maps::BottomCell(_)) {
-            shifts.extend((0..4).map(|j| 1 << j));
+            shifts.extend((0..options.max_h).map(|j| 1 << j));
         }
         for s in shifts.clone() {
             shifts.extend(cx.actions.iter().map(|x| s + x.0));
@@ -1414,6 +1421,7 @@ pub fn export(
             plans: &plans,
             bb: &window,
             products: &options.products,
+            max_h: options.max_h,
             bar_plans,
             far,
         };

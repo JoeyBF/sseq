@@ -407,6 +407,7 @@ fn lazy(
         let options = DualOptions {
             in_flight: options.in_flight,
             products,
+            max_h: 4,
         };
         let bound = |cx: Complex| Complex {
             max_k,

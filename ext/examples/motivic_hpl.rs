@@ -199,6 +199,17 @@ fn main() -> anyhow::Result<()> {
         .chain(options.cx.actions.iter().map(|x| x.0))
         .collect();
     shifts.extend([1, 2, 3, 4, 5, 6, 8, 9, 10, 12]);
+    // with HPL_PRODUCTS=1, the products by every h_j of weight in range
+    let h_count = if options.products {
+        (0..ext::ctau::XI_BITS)
+            .take_while(|&j| 1 << j <= n_e1)
+            .count() as u32
+    } else {
+        4
+    };
+    shifts.extend((0..h_count).map(|j| 1u128 << j));
+    shifts.sort_unstable();
+    shifts.dedup();
 
     // E_1 with the source combination of every column.
     set_keep_combos(true);
@@ -265,6 +276,7 @@ fn main() -> anyhow::Result<()> {
             &DualOptions {
                 in_flight: 8,
                 products: Vec::new(),
+                max_h: h_count,
             },
         )?;
         if !options.products {
@@ -331,11 +343,21 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("raised {raised} elements for the Bockstein");
                 let homology = complex.homology(options.max_n + 2);
                 bockstein_h(&options, &elements, &complex, &homology, &mut transfer)?;
+                let h = read_h(&options.out.join("ctau_export"))?;
                 let factors = factors(&elements, &complex, &homology, options.factor_n);
-                let products = bar_products(&q, &bb, &ext, &ops, &options.save, &factors)?;
+                let mut mul = Multiplier::new(&elements, &ext, &mut transfer, &h);
+                mul.decompose(
+                    (factors.iter())
+                        .flat_map(|f| &f.reduction)
+                        .filter(|e| e.0 >= 1)
+                        .map(|&(a, u, i, _)| (a, u, i)),
+                );
+                let towers = mul.bar_towers();
+                let products = bar_products(&q, &bb, &ext, &ops, &options.save, &towers)?;
                 eprintln!(
-                    "{} factors, {} bar cocycles: {:.1?}",
+                    "{} factors, {} towers, {} by bar cocycles: {:.1?}",
                     factors.len(),
+                    mul.via.len(),
                     products.len(),
                     begin.elapsed()
                 );
@@ -374,21 +396,20 @@ fn main() -> anyhow::Result<()> {
                     &DualOptions {
                         in_flight: 8,
                         products,
+                        max_h: h_count,
                     },
                 )?;
                 eprintln!("product export: {:.1?}", begin.elapsed());
-                let mut transfer =
+                let mut bar_transfer =
                     Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &dual);
-                bockstein_products(
-                    &options,
-                    &dir,
-                    &ext,
-                    &elements,
-                    &complex,
-                    &homology,
-                    &mut transfer,
-                    &factors,
-                )?;
+                let maps = if towers.is_empty() {
+                    FxHashMap::default()
+                } else {
+                    read_maps(&export_file(&dir, "_products.csv")?)?
+                };
+                mul.bar = Some((&mut bar_transfer, maps));
+                bockstein_products(&options, &elements, &complex, &homology, &mut mul, &factors)?;
+                eprintln!("products: {:.1?}", begin.elapsed());
             }
             break;
         }
@@ -499,7 +520,7 @@ fn bockstein_powers(complex: &PartialComplex, homology: &TauExt) -> Vec<(usize, 
         .collect()
 }
 
-/// The products by $h_1, \dots, h_4$ on the kernel of $\tau$, which is the image of the Bockstein
+/// The products by the $h_j$ on the kernel of $\tau$, which is the image of the Bockstein
 /// $\partial[u] = [\tau^{-1} \delta^E u]$ of $u \in E_1$. As $\partial$ is a map of modules,
 /// $h_j \partial(u) = \partial(h_j u)$ with $h_j u$ the product in $\mathrm{Ext}$ over
 /// $A_\mathbb{C}/\tau$ that the tower export wrote, so no correction in $\tau$ enters.
@@ -514,11 +535,7 @@ fn bockstein_h(
     homology: &TauExt,
     transfer: &mut Transfer<'_, SavedBackbone>,
 ) -> anyhow::Result<()> {
-    let dir = options.out.join("ctau_export");
-    let maps = read_maps(&export_file(&dir, "_h.csv")?)?;
-    let h: Vec<FxHashMap<Tower, Vec<Tower>>> = (0..5)
-        .map(|j| maps.get(&j.to_string()).cloned().unwrap_or_default())
-        .collect();
+    let h = read_h(&options.out.join("ctau_export"))?;
     let boundary = |xs: &[u32]| boundary(complex, homology, xs);
     type Key = (i32, i32, i32, u8);
     // By source tridegree and j: the pairs (∂u, ∂(h_j u)).
@@ -535,7 +552,7 @@ fn bockstein_h(
             complex.hdeg[x as usize] + 1,
             complex.weight[x as usize] + 1,
         );
-        for j in 1..=4u8 {
+        for j in 1..h.len() as u8 {
             let targets = transfer.product(elements, &h[j as usize], (a, u, i, k), 0);
             let Some(dhx) = boundary(&targets) else {
                 unread += 1;
@@ -635,6 +652,20 @@ fn read_maps(path: &Path) -> anyhow::Result<FxHashMap<String, FxHashMap<Tower, V
     Ok(out)
 }
 
+/// The products by the $h_j$ that the tower export in `dir` wrote, by $j$ from 0 to the
+/// largest written; those not written are empty.
+fn read_h(dir: &Path) -> anyhow::Result<Vec<FxHashMap<Tower, Vec<Tower>>>> {
+    let maps = read_maps(&export_file(dir, "_h.csv")?)?;
+    let last = (maps.keys().map(|j| j.parse::<usize>()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    Ok((0..=last)
+        .map(|j| maps.get(&j.to_string()).cloned().unwrap_or_default())
+        .collect())
+}
+
 /// $\partial$ of a sum of elements of one bidegree, as `(class, power)` sorted, or `None` if it
 /// does not classify.
 fn boundary(complex: &PartialComplex, homology: &TauExt, xs: &[u32]) -> Option<Vec<(u32, u32)>> {
@@ -710,23 +741,17 @@ fn tower_name((a, u, i): Tower) -> String {
     format!("{a}_{u}_{i}")
 }
 
-/// The products by the generators of the towers of positive filtration in the reductions of
-/// `factors`, each by its cocycle on the bar resolution, pulled back from the classical
-/// resolution saved at `save`.
+/// The products by the generators of `towers`, each by its cocycle on the bar resolution,
+/// pulled back from the classical resolution saved at `save`.
 fn bar_products(
     q: &QAlgebra,
     bb: &StreamedBackbone,
     ext: &ScaledExt,
     ops: &OpTable,
     save: &Path,
-    factors: &[Factor],
+    towers: &BTreeSet<Tower>,
 ) -> anyhow::Result<Vec<BarProduct>> {
     use sseq::coordinates::Bidegree;
-    let towers: BTreeSet<Tower> = (factors.iter())
-        .flat_map(|f| &f.reduction)
-        .filter(|e| e.0 >= 1)
-        .map(|&(a, u, i, _)| (a, u, i))
-        .collect();
     let Some(max_n) = towers.iter().map(|&(a, u, _)| u - a).max() else {
         return Ok(Vec::new());
     };
@@ -735,7 +760,7 @@ fn bar_products(
     res.compute_through_stem(Bidegree::n_s(max_n, max_a));
     let cmp = BarComparison::new(&res, ops);
     let mut out = Vec::new();
-    for (a, u, i) in towers {
+    for &(a, u, i) in towers {
         let red = ext.reduced(a, u).unwrap();
         let space = ext.space(q, bb, a, u);
         let mut g: FxHashMap<(i32, u32), QPoly> = FxHashMap::default();
@@ -744,9 +769,10 @@ fn bar_products(
             g.entry((t as i32, x)).or_default().push(m);
         }
         let birth = red.tower(i as usize).0 as i32;
+        let gamma = cmp.cocycle_of(q, Tri::new(a, u, birth), &g);
         out.push(BarProduct {
             name: tower_name((a, u, i)),
-            gamma: cmp.cocycle_of(q, Tri::new(a, u, birth), &g),
+            gamma,
         });
     }
     Ok(out)
@@ -787,26 +813,19 @@ fn eliminate(
 
 /// The products by every generator of `factors` on the kernel of $\tau$, by
 /// $\partial(u) \cdot g = \partial(r(g) \cdot u)$, with $r(g) \cdot u$ the product in
-/// $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ that the export in `dir` wrote. A tower element at
-/// level $k$ is $q_0^{k - b}$ times the one at its birth $b$, so the product by it is that by
-/// the generator from level $k - b$ up; the tower of filtration zero is the unit.
+/// $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of [`Multiplier`].
 ///
 /// Writes `bockstein_products.csv` as `nf,sf,wf,n,s,w,kernel,rank,inconsistent` by the
 /// tridegree of the factors and that of the kernel of $\tau$: its dimension, the rank of the
 /// products by all the factors there on it, and the inconsistent pairs as in [`eliminate`].
-#[allow(clippy::too_many_arguments)]
 fn bockstein_products(
     options: &Options,
-    dir: &Path,
-    ext: &ScaledExt,
     elements: &Elements,
     complex: &PartialComplex,
     homology: &TauExt,
-    transfer: &mut Transfer<'_, SavedBackbone>,
+    mul: &mut Multiplier,
     factors: &[Factor],
 ) -> anyhow::Result<()> {
-    let maps = read_maps(&export_file(dir, "_products.csv")?)?;
-    let empty = FxHashMap::default();
     type Tri3 = (i32, i32, i32);
     // By factor tridegree and source tridegree: the images, and the inconsistent pairs.
     let mut images: BTreeMap<(Tri3, Tri3), (usize, Vec<Vec<(u32, u32)>>, usize)> = BTreeMap::new();
@@ -822,7 +841,6 @@ fn bockstein_products(
             let Some(dx) = &dxs[x as usize] else {
                 continue;
             };
-            let (a, u, i, k) = elements.get(x);
             let (t, s, w) = (
                 complex.deg[x as usize],
                 complex.hdeg[x as usize] + 1,
@@ -832,28 +850,10 @@ fn bockstein_products(
                 continue;
             }
             let mut targets: Vec<u32> = Vec::new();
-            for &(ae, ue, ie, ke) in &f.reduction {
-                if ae == 0 {
-                    assert_eq!(
-                        (ue, ie),
-                        (0, 0),
-                        "a tower of filtration zero besides the unit"
-                    );
-                    targets.extend(elements.index(&(a, u, i, k + ke)));
-                    continue;
-                }
-                let birth = ext.reduced(ae, ue).unwrap().tower(ie as usize).0 as i32;
-                let map = maps.get(&tower_name((ae, ue, ie))).unwrap_or(&empty);
-                targets.extend(transfer.product(elements, map, (a, u, i, k + ke - birth), birth));
+            for e in &f.reduction {
+                targets.extend(mul.mul(x, elements.index(e).unwrap()));
             }
-            targets.sort_unstable();
-            let mut odd = Vec::with_capacity(targets.len());
-            for run in targets.chunk_by(|p, q| p == q) {
-                if run.len() % 2 == 1 {
-                    odd.push(run[0]);
-                }
-            }
-            let Some(dfx) = boundary(complex, homology, &odd) else {
+            let Some(dfx) = boundary(complex, homology, &odd(targets)) else {
                 unread += 1;
                 continue;
             };
@@ -889,4 +889,233 @@ fn bockstein_products(
         factors.len()
     );
     Ok(())
+}
+
+/// The odd entries of a list: a sum over $\mathbb{F}_2$.
+fn odd(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort_unstable();
+    let mut out = Vec::with_capacity(v.len());
+    for run in v.chunk_by(|p, q| p == q) {
+        if run.len() % 2 == 1 {
+            out.push(run[0]);
+        }
+    }
+    out
+}
+
+/// How the product by the birth element of a tower of positive filtration is computed.
+enum Via {
+    /// By its cocycle on the bar resolution, in the export of [`Multiplier::bar`].
+    Bar,
+    /// As $\sum_j h_j z_j + \sum w$, by the `(j, z)` with $j \geq 1$ and the `(0, w)`, with
+    /// the $w$ elements of older towers of the same filtration, weight and level.
+    Sum(Vec<(u8, u32)>),
+}
+
+/// Products in $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ of elements of $E_1$, by the $h_j$ of
+/// the tower export and by bar cocycles, using that the ring is commutative: the product by a
+/// birth element that is a sum of multiples of the $h_j$ and of older towers is the sum of the
+/// products by those, and $h_0$ raises the level.
+struct Multiplier<'a, 'b> {
+    elements: &'a Elements,
+    ext: &'a ScaledExt,
+    /// The transfer that reads the export of the $h_j$, and those products.
+    h_transfer: &'a mut Transfer<'b, SavedBackbone>,
+    h: &'a [FxHashMap<Tower, Vec<Tower>>],
+    /// The transfer that reads the export of the bar products, and those products by name.
+    bar: Option<(
+        &'a mut Transfer<'b, SavedBackbone>,
+        FxHashMap<String, FxHashMap<Tower, Vec<Tower>>>,
+    )>,
+    /// The products of a tower the export of bar products has no line for.
+    empty: FxHashMap<Tower, Vec<Tower>>,
+    via: FxHashMap<Tower, Via>,
+    /// The products of elements by birth elements of towers.
+    memo: FxHashMap<(u32, Tower), Arc<Vec<u32>>>,
+}
+
+impl<'a, 'b> Multiplier<'a, 'b> {
+    /// A multiplier by the $h_j$ of the export `h_transfer` reads, with no bar products yet.
+    fn new(
+        elements: &'a Elements,
+        ext: &'a ScaledExt,
+        h_transfer: &'a mut Transfer<'b, SavedBackbone>,
+        h: &'a [FxHashMap<Tower, Vec<Tower>>],
+    ) -> Self {
+        Self {
+            elements,
+            ext,
+            h_transfer,
+            h,
+            bar: None,
+            empty: FxHashMap::default(),
+            via: FxHashMap::default(),
+            memo: FxHashMap::default(),
+        }
+    }
+
+    /// The level at which tower `t` is born.
+    fn birth(&self, (a, u, i): Tower) -> i32 {
+        self.ext.reduced(a, u).unwrap().tower(i as usize).0 as i32
+    }
+
+    /// The elements at filtration `a`, weight `u` and level `k`.
+    fn at(&self, a: i32, u: i32, k: i32) -> Vec<u32> {
+        let Some(red) = self.ext.reduced(a, u) else {
+            return Vec::new();
+        };
+        (0..red.towers.len() as u32)
+            .filter_map(|i| self.elements.index(&(a, u, i, k)))
+            .collect()
+    }
+
+    /// The product of `x` by $h_j$.
+    fn h_product(&mut self, x: u32, j: u8) -> Vec<u32> {
+        let (elements, h) = (self.elements, self.h);
+        let e = elements.get(x);
+        self.h_transfer.product(elements, &h[j as usize], e, 0)
+    }
+
+    /// Decides [`Via`] for each of `towers` and every tower their sums reach, writing each
+    /// birth element as a sum of $h_j$ times elements and of older towers where it is one.
+    fn decompose(&mut self, towers: impl IntoIterator<Item = Tower>) {
+        let mut todo: Vec<Tower> = towers.into_iter().collect();
+        while let Some(t) = todo.pop() {
+            if self.via.contains_key(&t) {
+                continue;
+            }
+            let (a, u, i) = t;
+            let b = self.birth(t);
+            let target = self.elements.index(&(a, u, i, b)).expect("a birth element");
+            // the span, as reduced vectors with their labels
+            let mut rows: Vec<(BTreeSet<u32>, Vec<(u8, u32)>)> = Vec::new();
+            let add = |rows: &mut Vec<(BTreeSet<u32>, Vec<(u8, u32)>)>, v: Vec<u32>, l| {
+                let mut v: BTreeSet<u32> = v.into_iter().collect();
+                let mut labels = vec![l];
+                for (r, rl) in rows.iter() {
+                    if v.contains(r.last().unwrap()) {
+                        v = v.symmetric_difference(r).copied().collect();
+                        labels.extend(rl.iter().copied());
+                    }
+                }
+                if !v.is_empty() {
+                    rows.push((v, labels));
+                }
+            };
+            for w in self.at(a, u, b) {
+                let (_, _, iw, _) = self.elements.get(w);
+                if self.birth((a, u, iw)) < b {
+                    add(&mut rows, vec![w], (0, w));
+                }
+            }
+            for j in 1..self.h.len() as u8 {
+                let (a1, u1) = (a - 1, u - (1 << (j - 1)));
+                if a1 < 0 || u1 < 0 {
+                    continue;
+                }
+                for z in self.at(a1, u1, b) {
+                    let v = self.h_product(z, j);
+                    add(&mut rows, v, (j, z));
+                }
+            }
+            let mut v = BTreeSet::from([target]);
+            let mut labels = Vec::new();
+            for (r, rl) in &rows {
+                if v.contains(r.last().unwrap()) {
+                    v = v.symmetric_difference(r).copied().collect();
+                    labels.extend(rl.iter().copied());
+                }
+            }
+            if !v.is_empty() {
+                self.via.insert(t, Via::Bar);
+                continue;
+            }
+            // labels that occur an even number of times cancel
+            labels.sort_unstable();
+            let mut sum = Vec::new();
+            for run in labels.chunk_by(|p, q| p == q) {
+                if run.len() % 2 == 1 {
+                    sum.push(run[0]);
+                }
+            }
+            for &(_, z) in &sum {
+                let (az, uz, iz, _) = self.elements.get(z);
+                if az >= 1 {
+                    todo.push((az, uz, iz));
+                }
+            }
+            self.via.insert(t, Via::Sum(sum));
+        }
+    }
+
+    /// The towers whose products need a bar cocycle.
+    fn bar_towers(&self) -> BTreeSet<Tower> {
+        (self.via.iter())
+            .filter(|(_, v)| matches!(v, Via::Bar))
+            .map(|(&t, _)| t)
+            .collect()
+    }
+
+    /// The product of the elements `x` and `e`, as elements.
+    fn mul(&mut self, x: u32, e: u32) -> Vec<u32> {
+        let (a, u, i, k) = self.elements.get(x);
+        let (ae, ue, ie, ke) = self.elements.get(e);
+        if ae == 0 {
+            assert_eq!(
+                (ue, ie),
+                (0, 0),
+                "a tower of filtration zero besides the unit"
+            );
+            return self
+                .elements
+                .index(&(a, u, i, k + ke))
+                .into_iter()
+                .collect();
+        }
+        let t = (ae, ue, ie);
+        let b = self.birth(t);
+        // e is q_0^{ke - b} times the birth element
+        let Some(x) = self.elements.index(&(a, u, i, k + ke - b)) else {
+            return Vec::new();
+        };
+        self.by_birth(x, t).to_vec()
+    }
+
+    /// The product of `x` by the birth element of `t`.
+    fn by_birth(&mut self, x: u32, t: Tower) -> Arc<Vec<u32>> {
+        if let Some(hit) = self.memo.get(&(x, t)) {
+            return Arc::clone(hit);
+        }
+        let out = match self.via.get(&t).expect("a tower not decomposed") {
+            Via::Bar => {
+                let b = self.birth(t);
+                let Self {
+                    elements,
+                    bar,
+                    empty,
+                    ..
+                } = self;
+                let (transfer, maps) = bar.as_mut().expect("no bar products");
+                let map = maps.get(&tower_name(t)).unwrap_or(empty);
+                transfer.product(elements, map, elements.get(x), b)
+            }
+            Via::Sum(sum) => {
+                let mut out = Vec::new();
+                for (j, z) in sum.clone() {
+                    let xz = self.mul(x, z);
+                    if j == 0 {
+                        out.extend(xz);
+                    } else {
+                        for y in xz {
+                            out.extend(self.h_product(y, j));
+                        }
+                    }
+                }
+                odd(out)
+            }
+        };
+        let out = Arc::new(out);
+        self.memo.insert((x, t), Arc::clone(&out));
+        out
+    }
 }
