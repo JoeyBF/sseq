@@ -1862,7 +1862,7 @@ impl TwistedChainMap {
             return hit;
         }
         let prev = self.level(j - 1, sections, q);
-        let _ = self.levels[j].set(self.lift(j as i32, prev, sections, q));
+        let _ = self.levels[j].set(self.lift(j as i32, prev, sections, q, -1));
         self.levels[j].get().unwrap()
     }
 
@@ -1875,13 +1875,62 @@ impl TwistedChainMap {
         self.level(self.levels.len() - 1, sections, q);
     }
 
-    /// $F_j$ from `prev`, $F_{j-1}$.
+    /// Lifts further, so that products read $F_j$ in degrees up to the larger of `reads[j]` and
+    /// what they did: each component gains the terms of the degrees in $P_j$ it did not keep.
+    ///
+    /// A term $\theta y \otimes n$ of $F_j(z)$ has degree $|z| - u + |n|$ in $P_j$, so the terms
+    /// gained are those of the monomials of the degrees added, and none kept changes.
+    pub fn extend<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
+        &mut self,
+        sections: &Sections<CC>,
+        q: &QAlgebra,
+        reads: &[i32],
+    ) {
+        self.lift_all(sections, q);
+        let old = self.max_p.clone();
+        let mut wanted = old.clone();
+        wanted.resize(wanted.len().max(reads.len()), -1);
+        for (w, &r) in wanted.iter_mut().zip(reads) {
+            *w = (*w).max(r);
+        }
+        let count = (wanted.iter().rposition(|&r| r >= 0).map_or(0, |j| j + 1))
+            .min((self.max_t.len() as i32 - self.a).max(0) as usize)
+            .max(old.len());
+        wanted.truncate(count);
+        for j in (0..count.saturating_sub(1)).rev() {
+            wanted[j] = wanted[j].max(wanted[j + 1]);
+        }
+        if wanted == old {
+            return;
+        }
+        self.max_p = wanted;
+        self.levels.resize_with(count, Default::default);
+        self.by_generator = (0..count).map(|_| Default::default()).collect();
+        for j in 1..count {
+            let kept = old.get(j).copied().unwrap_or(-1);
+            if self.max_p[j] == kept {
+                continue;
+            }
+            let prev = self.levels[j - 1]
+                .get()
+                .expect("the component below lifted");
+            let gained = self.lift(j as i32, prev, sections, q, kept);
+            let mut level = self.levels[j].take().unwrap_or_default();
+            for (z, terms) in gained {
+                level.entry(z).or_default().extend(terms);
+            }
+            self.levels[j].set(level).unwrap();
+        }
+    }
+
+    /// $F_j$ from `prev`, $F_{j-1}$, its terms of degree in $P_j$ above `kept`.
     fn lift<CC: FreeChainComplex<Algebra = MilnorAlgebra>>(
         &self,
         j: i32,
         prev: &Level,
         sections: &Sections<CC>,
         q: &QAlgebra,
+        kept: i32,
     ) -> Level {
         use maybe_rayon::prelude::*;
         let (a, u, max_t) = (self.a, self.u, &self.max_t);
@@ -1926,7 +1975,7 @@ impl TwistedChainMap {
                         let p = og.generator_degree - u + mono_degree(n);
                         let psi = q.coaction(n);
                         for &(left, ld, li) in &lefts {
-                            if p + ld > max_p {
+                            if p + ld > max_p || p + ld <= kept {
                                 continue;
                             }
                             let right = theta - left;

@@ -938,13 +938,13 @@ fn lin_ring<'a, 'b>(
     ring.extend(range, None)?;
     let gens = &ring.gens;
     eprintln!(
-        "Lin: {} generators ({} not read off), {} basis monomials, {} maps ({} rebuilt), {} \
+        "Lin: {} generators ({} not read off), {} basis monomials, {} maps ({} extended), {} \
          relations: {:.1?}, rss {:.1} GB",
         gens.len(),
         gens.iter().filter(|g| g.s() != 1).count(),
         ring.basis.len(),
         ring.maps(),
-        ring.products().rebuilt,
+        ring.products().extended,
         ring.relations,
         begin.elapsed(),
         rss_gb()
@@ -1040,8 +1040,8 @@ struct CtauProducts<'a, 'b> {
     basis: BTreeMap<[i32; 3], Vec<u32>>,
     position: FxHashMap<u32, usize>,
     maps: Vec<CtauMap>,
-    /// The number of maps built again for a larger corner.
-    rebuilt: usize,
+    /// The number of times a map was lifted over a larger corner.
+    extended: usize,
 }
 
 /// The chain map of a class of [`CtauProducts`]: its filtration, weight and level, its cochain on
@@ -1096,7 +1096,7 @@ impl<'a, 'b> CtauProducts<'a, 'b> {
             basis,
             position,
             maps: Vec::new(),
-            rebuilt: 0,
+            extended: 0,
         }
     }
 
@@ -1187,7 +1187,7 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
     fn lift(&mut self, maps: &BTreeMap<usize, Vec<MultiDegree<3>>>) -> anyhow::Result<()> {
         use maybe_rayon::prelude::*;
         let (sections, q, max_t) = (self.sections, self.q, &*self.max_t);
-        let mut rebuilt = 0;
+        let mut extended = 0;
         let todo: Vec<&mut CtauMap> = (self.maps.iter_mut().enumerate())
             .filter_map(|(i, m)| {
                 let mut grew = false;
@@ -1203,15 +1203,18 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
                         grew = true;
                     }
                 }
-                rebuilt += usize::from(grew && m.map.is_some());
+                extended += usize::from(grew && m.map.is_some());
                 (grew || m.map.is_none()).then_some(m)
             })
             .collect();
-        self.rebuilt += rebuilt;
-        todo.into_maybe_par_iter().for_each(|m| {
-            let map = TwistedChainMap::new(sections, (m.a, m.u), &m.cochain, max_t, &m.reads);
-            map.lift_all(sections, q);
-            m.map = Some(map);
+        self.extended += extended;
+        todo.into_maybe_par_iter().for_each(|m| match &mut m.map {
+            Some(map) => map.extend(sections, q, &m.reads),
+            None => {
+                let map = TwistedChainMap::new(sections, (m.a, m.u), &m.cochain, max_t, &m.reads);
+                map.lift_all(sections, q);
+                m.map = Some(map);
+            }
         });
         Ok(())
     }
