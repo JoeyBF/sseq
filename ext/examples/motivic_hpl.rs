@@ -10,6 +10,7 @@ use std::{
 
 use algebra::MilnorAlgebra;
 use anyhow::Context;
+use ext::ext_algebra::lin::{Lin, LinRange, YonedaProducts};
 use ext::{
     ctau::{OpTable, QAlgebra, QPoly, Sections, TwistedChainMap},
     ctau_dual::{DualOptions, Maps},
@@ -26,7 +27,9 @@ use ext::{
     motivic_sphere::{SavedBackbone, TauExt},
     save::ZarrSaveStore,
 };
+use fp::{matrix::Matrix, prime::ValidPrime, vector::FpVector};
 use rustc_hash::FxHashMap;
+use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
 
 /// A concurrent map hashed with Fx.
 type DashMap<K, V> = dashmap::DashMap<K, V, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>;
@@ -379,6 +382,16 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     Sections::native(&res, &ops)
                 };
+                if std::env::var("HPL_LIN").is_ok_and(|v| v == "1") {
+                    return lin_ring(
+                        &options,
+                        (&elements, &ext, &q, &bb),
+                        &sections,
+                        max_t.into(),
+                        &transfer,
+                        &h,
+                    );
+                }
                 let mut reductions: Vec<Tower> = (factors.iter())
                     .flat_map(|f| &f.reduction)
                     .filter(|e| e.0 >= 1)
@@ -889,6 +902,339 @@ fn write_factors(
     }
     w.flush()?;
     Ok(())
+}
+
+/// The ring $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ by Lin's method through the stems of
+/// `options`, checked against [`Multiplier`] on the products by the generators that are not read
+/// off, for the elements of up to `HPL_LIN_CHECK` degrees each.
+fn lin_ring<'a, 'b>(
+    options: &Options,
+    (elements, ext, q, bb): (
+        &'a Elements,
+        &'a ScaledExt,
+        &'a QAlgebra,
+        &'a StreamedBackbone,
+    ),
+    sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
+    max_t: Arc<[i32]>,
+    transfer: &'a Transfer<'b, SavedBackbone>,
+    h: &'a [FxHashMap<Tower, Vec<Tower>>],
+) -> anyhow::Result<()> {
+    let begin = Instant::now();
+    let products = CtauProducts::new(
+        (elements, ext, q, bb),
+        sections,
+        Arc::clone(&max_t),
+        transfer,
+        h,
+    );
+    let max_s = products.basis.keys().map(|c| c[1]).max().unwrap_or(0);
+    let range = LinRange {
+        min_n: 0,
+        max_n: options.max_n,
+        max_s,
+    };
+    let mut ring = Lin::ring(products);
+    ring.extend(range, None)?;
+    let gens = &ring.gens;
+    eprintln!(
+        "Lin: {} generators ({} not read off), {} basis monomials, {} maps ({} rebuilt), {} \
+         relations: {:.1?}, rss {:.1} GB",
+        gens.len(),
+        gens.iter().filter(|g| g.s() != 1).count(),
+        ring.basis.len(),
+        ring.maps(),
+        ring.products().rebuilt,
+        ring.relations,
+        begin.elapsed(),
+        rss_gb()
+    );
+    let per_gen: usize = std::env::var("HPL_LIN_CHECK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if per_gen == 0 {
+        return Ok(());
+    }
+    let degrees: Vec<MultiDegree<3>> = ring
+        .products()
+        .basis
+        .keys()
+        .map(|&c| MultiDegree::new(c))
+        .collect();
+    let gens: Vec<MultiDegreeGenerator<3>> =
+        ring.gens.iter().copied().filter(|g| g.s() != 1).collect();
+    let (mut checked, mut wrong) = (0usize, 0usize);
+    maybe_rayon::in_place_scope(|scope| {
+        let mut mul = Multiplier::new((elements, ext, q, bb), sections, max_t, scope, transfer, h);
+        let basis = &ring.products().basis.clone();
+        for g in gens {
+            let c = g.degree();
+            let Some(cell) = ring.ring_cell(c) else {
+                continue;
+            };
+            let es: Vec<u32> = basis[&c.coords()].clone();
+            let mut towers: Vec<Tower> = es
+                .iter()
+                .map(|&e| elements.get(e))
+                .filter(|e| e.0 >= 1)
+                .map(|(a, u, i, _)| (a, u, i))
+                .collect();
+            towers.sort_by_key(|t| (t.1, t.0, t.2));
+            for t in towers {
+                mul.decide(t);
+            }
+            // spread over the range: every so many degrees
+            let fit: Vec<&MultiDegree<3>> = (degrees.iter())
+                .filter(|&&b| range.contains(b + c) && b.s() >= 1)
+                .collect();
+            let step = (fit.len() / per_gen).max(1);
+            for &&b in fit.iter().step_by(step) {
+                for (xi, &x) in basis[&b.coords()].iter().enumerate() {
+                    let mut v = FpVector::new(fp::prime::TWO, basis[&b.coords()].len());
+                    v.set_entry(xi, 1);
+                    let Some(lin) = ring.right_products(b, &v, c, &cell) else {
+                        continue;
+                    };
+                    let to = &basis.get(&(b + c).coords());
+                    for (y, &e) in es.iter().enumerate() {
+                        let theirs = odd(mul.mul(x, e));
+                        let mut ours: Vec<u32> = (lin.row(y).iter_nonzero())
+                            .map(|(i, _)| to.unwrap()[i])
+                            .collect();
+                        ours.sort_unstable();
+                        checked += 1;
+                        if ours != theirs {
+                            if wrong < 10 {
+                                eprintln!(
+                                    "Lin differs: {x} {:?} . {e} {:?}: {ours:?} against {theirs:?}",
+                                    elements.get(x),
+                                    elements.get(e)
+                                );
+                            }
+                            wrong += 1;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    eprintln!("Lin against the chain maps of the towers: {checked} products, {wrong} differ");
+    Ok(())
+}
+
+/// $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ as an algebra for [`Lin`], graded by stem, filtration
+/// and weight: its basis in a degree is the elements of $E_1$ there, which share their filtration,
+/// weight and level; the products by the $h_j$ are read off the tower export, and the chain maps
+/// are [`TwistedChainMap`]s of the classes.
+struct CtauProducts<'a, 'b> {
+    elements: &'a Elements,
+    ext: &'a ScaledExt,
+    q: &'a QAlgebra,
+    bb: &'a StreamedBackbone,
+    sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
+    max_t: Arc<[i32]>,
+    h_transfer: &'a Transfer<'b, SavedBackbone>,
+    h: &'a [FxHashMap<Tower, Vec<Tower>>],
+    /// The elements in each degree `[n, s, w]`, and the position of each in its degree.
+    basis: BTreeMap<[i32; 3], Vec<u32>>,
+    position: FxHashMap<u32, usize>,
+    maps: Vec<CtauMap>,
+    /// The number of maps built again for a larger corner.
+    rebuilt: usize,
+}
+
+/// The chain map of a class of [`CtauProducts`]: its filtration, weight and level, its cochain on
+/// $P_a$, the weights it is read to on each component, and the map lifted that far.
+struct CtauMap {
+    a: i32,
+    u: i32,
+    k: i32,
+    cochain: FxHashMap<(i32, u32), QPoly>,
+    reads: Vec<i32>,
+    map: Option<TwistedChainMap>,
+}
+
+/// The degree `[n, s, w]` of an element of $E_1$.
+fn element_degree((a, u, _, k): Element) -> [i32; 3] {
+    [2 * u - a, a + k, u]
+}
+
+impl<'a, 'b> CtauProducts<'a, 'b> {
+    /// The algebra of the elements `elements`, with the products by the $h_j$ of `h`.
+    fn new(
+        (elements, ext, q, bb): (
+            &'a Elements,
+            &'a ScaledExt,
+            &'a QAlgebra,
+            &'a StreamedBackbone,
+        ),
+        sections: &'a Sections<'a, ext::utils::QueryModuleResolution>,
+        max_t: Arc<[i32]>,
+        h_transfer: &'a Transfer<'b, SavedBackbone>,
+        h: &'a [FxHashMap<Tower, Vec<Tower>>],
+    ) -> Self {
+        let mut basis: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
+        for x in 0..elements.len() as u32 {
+            basis
+                .entry(element_degree(elements.get(x)))
+                .or_default()
+                .push(x);
+        }
+        let position = (basis.values())
+            .flat_map(|xs| xs.iter().enumerate().map(|(i, &x)| (x, i)))
+            .collect();
+        Self {
+            elements,
+            ext,
+            q,
+            bb,
+            sections,
+            max_t,
+            h_transfer,
+            h,
+            basis,
+            position,
+            maps: Vec::new(),
+            rebuilt: 0,
+        }
+    }
+
+    /// The elements of a degree.
+    fn elements_in(&self, d: MultiDegree<3>) -> &[u32] {
+        self.basis.get(&d.coords()).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds the elements `xs` of degree `d` to `out`.
+    fn add_elements(&self, d: MultiDegree<3>, xs: &[u32], mut out: fp::vector::FpSliceMut) {
+        for &x in xs {
+            debug_assert_eq!(element_degree(self.elements.get(x)), d.coords());
+            out.add_basis_element(self.position[&x], 1);
+        }
+    }
+}
+
+impl YonedaProducts<3> for CtauProducts<'_, '_> {
+    fn prime(&self) -> ValidPrime {
+        fp::prime::TWO
+    }
+
+    fn dimension(&self, d: MultiDegree<3>) -> usize {
+        self.elements_in(d).len()
+    }
+
+    fn degrees(&self, t: std::ops::Range<i32>, max_s: i32) -> Vec<MultiDegree<3>> {
+        let mut out: Vec<MultiDegree<3>> = (self.basis.keys())
+            .filter(|&&[n, s, _]| t.contains(&(n + s)) && s <= max_s)
+            .map(|&c| MultiDegree::new(c))
+            .collect();
+        out.sort_by_key(|d| (d.t(), d.s(), d.coords()[2]));
+        out
+    }
+
+    /// Those by the $h_j$: $h_0$ raises the level, and the others are in the tower export.
+    fn reads_off(&self, g: MultiDegreeGenerator<3>) -> bool {
+        g.s() == 1
+    }
+
+    fn read_off(&self, g: MultiDegreeGenerator<3>, d: MultiDegree<3>) -> Matrix {
+        let to = d + g.degree();
+        let xs = self.elements_in(d);
+        let mut out = Matrix::new(fp::prime::TWO, xs.len(), self.dimension(to));
+        for (r, &x) in xs.iter().enumerate() {
+            let (a, u, i, k) = self.elements.get(x);
+            let products: Vec<u32> = if g.n() == 0 {
+                self.elements.index(&(a, u, i, k + 1)).into_iter().collect()
+            } else {
+                let j = (g.n() + 1).trailing_zeros() as usize;
+                self.h_transfer
+                    .product(self.elements, &self.h[j], (a, u, i, k), 0)
+            };
+            self.add_elements(to, &products, out.row_mut(r));
+        }
+        out
+    }
+
+    fn add_map(&mut self, d: MultiDegree<3>, class: &FpVector) {
+        let xs = self.elements_in(d);
+        let (a, u, _, k) = self.elements.get(xs[0]);
+        let mut sum: FxHashMap<(i32, u32), std::collections::HashSet<_>> = FxHashMap::default();
+        for (i, _) in class.iter_nonzero() {
+            let (_, _, tower, _) = self.elements.get(xs[i]);
+            for (key, poly) in cochain(self.q, self.bb, self.ext, (a, u, tower)) {
+                let slot = sum.entry(key).or_default();
+                for m in poly {
+                    if !slot.remove(&m) {
+                        slot.insert(m);
+                    }
+                }
+            }
+        }
+        let cochain = (sum.into_iter())
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(key, v)| (key, v.into_iter().collect()))
+            .collect();
+        self.maps.push(CtauMap {
+            a,
+            u,
+            k,
+            cochain,
+            reads: Vec::new(),
+            map: None,
+        });
+    }
+
+    fn lift(&mut self, maps: &BTreeMap<usize, Vec<MultiDegree<3>>>) -> anyhow::Result<()> {
+        use maybe_rayon::prelude::*;
+        let (sections, q, max_t) = (self.sections, self.q, &*self.max_t);
+        let mut rebuilt = 0;
+        let todo: Vec<&mut CtauMap> = (self.maps.iter_mut().enumerate())
+            .filter_map(|(i, m)| {
+                let mut grew = false;
+                for d in maps.get(&i)? {
+                    // a product with an element of filtration j and weight w reads F_j to w
+                    let [n, _, w] = d.coords();
+                    let j = (2 * w - n) as usize;
+                    if m.reads.len() <= j {
+                        m.reads.resize(j + 1, -1);
+                    }
+                    if m.reads[j] < w {
+                        m.reads[j] = w;
+                        grew = true;
+                    }
+                }
+                rebuilt += usize::from(grew && m.map.is_some());
+                (grew || m.map.is_none()).then_some(m)
+            })
+            .collect();
+        self.rebuilt += rebuilt;
+        todo.into_maybe_par_iter().for_each(|m| {
+            let map = TwistedChainMap::new(sections, (m.a, m.u), &m.cochain, max_t, &m.reads);
+            map.lift_all(sections, q);
+            m.map = Some(map);
+        });
+        Ok(())
+    }
+
+    fn product(&self, map: usize, g: MultiDegreeGenerator<3>, out: &mut FpVector) {
+        let m = &self.maps[map];
+        let lifted = m.map.as_ref().expect("a map lifted");
+        let (ag, ug, ig, kg) = self.elements.get(self.elements_in(g.degree())[g.idx()]);
+        let (q, bb, ext) = (self.q, self.bb, self.ext);
+        let tgt = ext.space(q, bb, m.a + ag, m.u + ug);
+        let product = lifted.product(self.sections, q, ag, &cochain(q, bb, ext, (ag, ug, ig)));
+        let cocycle: Vec<u32> = (product.iter())
+            .flat_map(|(&(tz, l), f)| f.iter().map(move |mono| (tz, l, *mono)))
+            .map(|(tz, l, mono)| tgt.pos(q, 0, tz as u16, l, &mono))
+            .collect();
+        let xs = (self.h_transfer).classify(
+            self.elements,
+            (m.a + ag, m.u + ug, m.k + kg),
+            &odd(cocycle),
+        );
+        let to = g.degree() + MultiDegree::new([2 * m.u - m.a, m.a + m.k, m.u]);
+        self.add_elements(to, &xs, out.as_slice_mut());
+    }
 }
 
 /// The generator of a tower as a cochain on $P_a$: its values on generators by degree and index.
