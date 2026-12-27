@@ -90,6 +90,13 @@ fn main() -> anyhow::Result<()> {
     let source: &dyn ThetaSource = if lazy_mode { &lazy } else { &boxed };
     let begin = Instant::now();
     let mut tau_one = TauOne::new(&classical, source, max_t);
+    // TAU_ONE_RANDOM=<seed>: the free choices of the corrections at random.
+    if let Ok(d) = std::env::var("TAU_ONE_DEPTH") {
+        tau_one.depth = d.parse()?;
+    }
+    if let Ok(seed) = std::env::var("TAU_ONE_RANDOM") {
+        tau_one.random = seed.parse()?;
+    }
     let mut seeds = Vec::new();
     for (s, level) in maps.iter().enumerate().take(max_s as usize) {
         for (&(t, _), cells) in level {

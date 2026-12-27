@@ -579,6 +579,13 @@ fn tau_one_check(
     thetas.prepare(full);
     let lazy = Lazy::new(source, thetas, full);
     let mut tau_one = TauOne::new(&classical, &lazy, max_n + max_s + 2);
+    // HPL_TAU_ONE_RANDOM=<seed>: the free choices of the corrections at random.
+    if let Ok(d) = std::env::var("HPL_TAU_ONE_DEPTH") {
+        tau_one.depth = d.parse()?;
+    }
+    if let Ok(seed) = std::env::var("HPL_TAU_ONE_RANDOM") {
+        tau_one.random = seed.parse()?;
+    }
     let mut keys: Vec<(i32, i32, i32)> = (0..elements.len() as u32)
         .map(|i| elements.get(i))
         .filter(|e| 2 * e.1 - e.0 <= max_n && e.0 + e.3 >= 1)
