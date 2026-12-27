@@ -99,7 +99,7 @@ pub fn level(g: &Gen) -> i32 {
 struct Milnor {
     algebra: MilnorAlgebra,
     labels: FxHashMap<PackedXi, (i32, usize)>,
-    products: FxHashMap<(i32, usize, i32, usize), Vec<usize>>,
+    products: FxHashMap<(i32, usize, i32, usize), Arc<[usize]>>,
 }
 
 impl Milnor {
@@ -128,13 +128,14 @@ impl Milnor {
 
     /// The basis elements of $Sq(R) Sq(S)$, for the `i`-th $R$ of degree `dr` and the `j`-th $S$
     /// of degree `ds`.
-    fn product(&mut self, (dr, i): (i32, usize), (ds, j): (i32, usize)) -> &[usize] {
+    fn product(&mut self, (dr, i): (i32, usize), (ds, j): (i32, usize)) -> Arc<[usize]> {
         let algebra = &self.algebra;
-        self.products.entry((dr, i, ds, j)).or_insert_with(|| {
+        let p = self.products.entry((dr, i, ds, j)).or_insert_with(|| {
             let mut v = FpVector::new(TWO, algebra.dimension(dr + ds));
             algebra.multiply_basis_elements(v.as_slice_mut(), 1, dr, i, ds, j);
             v.iter_nonzero().map(|(l, _)| l).collect()
-        })
+        });
+        Arc::clone(p)
     }
 }
 
@@ -153,6 +154,8 @@ type Change = Vec<(Gen, FpVector)>;
 /// The basis of $(X \otimes F_s)_t$: where each generator's block starts and its degree in $X$.
 struct Space {
     blocks: FxHashMap<(i32, u32), (usize, i32)>,
+    /// The blocks by where they start: start, generator, degree in $X$.
+    order: Vec<(usize, (i32, u32), i32)>,
     dim: usize,
 }
 
@@ -218,7 +221,7 @@ pub struct TauOne<'a, F, T: ?Sized> {
     f: &'a F,
     theta: &'a T,
     milnor: Milnor,
-    spaces: FxHashMap<(Over, i32, i32), Space>,
+    spaces: FxHashMap<(Over, i32, i32), Arc<Space>>,
     /// The differential of $X \otimes F_s \to X \otimes F_{s-1}$ in degree $t$, reduced.
     sections: FxHashMap<(Over, i32, i32), Reduction>,
     phi: FxHashMap<QMono, FpVector>,
@@ -235,6 +238,19 @@ pub struct TauOne<'a, F, T: ?Sized> {
     /// The most levels a free change is carried up: more cancels more classes and costs a lift
     /// per change and level.
     pub depth: u32,
+    /// Seconds in building reductions, in $\psi(\Theta g)$, in forced changes, and in solving the
+    /// equations of the levels.
+    pub seconds: [f64; 4],
+    /// The class in $\Gamma$ of $P(R) \iota(\gamma_K)$, by $(R, K)$.
+    gamma: FxHashMap<(PackedXi, QMono), Arc<[QMono]>>,
+    /// Whether the free changes are carried up.
+    carrying: bool,
+    /// Whether the last level corrected left a class.
+    stuck: bool,
+    /// The old values of $\psi$ changed at the level being lifted.
+    undo: Vec<(Gen, Option<FpVector>)>,
+    /// The levels corrected again with the free changes carried.
+    pub backtracks: usize,
     /// $\Theta$ of the cells seen.
     theta_memo: FxHashMap<Gen, Arc<[(PackedXi, Gen)]>>,
     /// The classes in $\Gamma$ of the cycles of $B \otimes F$, by level and degree.
@@ -255,6 +271,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             theta,
             milnor: Milnor::new(max_t),
             spaces: FxHashMap::default(),
+            gamma: FxHashMap::default(),
+            seconds: [0.0; 4],
             sections: FxHashMap::default(),
             phi: FxHashMap::default(),
             psi: FxHashMap::default(),
@@ -265,6 +283,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             carried_used: 0,
             carried: Vec::new(),
             theta_memo: FxHashMap::default(),
+            carrying: false,
+            stuck: false,
+            undo: Vec::new(),
+            backtracks: 0,
             depth: 2,
             classes: FxHashMap::default(),
         }
@@ -279,10 +301,11 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
     }
 
     /// The basis of $(X \otimes F_s)_t$.
-    fn space(&mut self, over: Over, s: i32, t: i32) -> &Space {
+    fn space(&mut self, over: Over, s: i32, t: i32) -> Arc<Space> {
         let (f, milnor) = (self.f, &self.milnor);
-        self.spaces.entry((over, s, t)).or_insert_with(|| {
+        let space = self.spaces.entry((over, s, t)).or_insert_with(|| {
             let mut blocks = FxHashMap::default();
+            let mut order = Vec::new();
             let mut dim = 0;
             if s >= 0 {
                 for tz in 0..=t {
@@ -291,12 +314,14 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                     };
                     for z in 0..f.num_gens(s, tz) as u32 {
                         blocks.insert((tz, z), (dim, d));
+                        order.push((dim, (tz, z), d));
                         dim += milnor.dim(d);
                     }
                 }
             }
-            Space { blocks, dim }
-        })
+            Arc::new(Space { blocks, order, dim })
+        });
+        Arc::clone(space)
     }
 
     /// Adds $Sq(R) v$ to `out`, for $R$ the `i`-th basis element of degree `dr` and `v` in
@@ -311,23 +336,16 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         out: &mut FpVector,
     ) {
         let tt = t + if over == Over::A { dr } else { 2 * dr };
-        let terms: Vec<((i32, u32), i32, usize)> = {
-            let space = self.space(over, s, t);
-            let mut by_start: Vec<(&(i32, u32), &(usize, i32))> = space.blocks.iter().collect();
-            by_start.sort_unstable_by_key(|x| x.1.0);
-            let mut terms = Vec::new();
-            for (l, _) in v.iter_nonzero() {
-                let at = by_start.partition_point(|x| x.1.0 <= l) - 1;
-                let (&z, &(start, d)) = by_start[at];
-                terms.push((z, d, l - start));
+        let (from, to) = (self.space(over, s, t), self.space(over, s, tt));
+        let mut block = (usize::MAX, 0);
+        for (l, _) in v.iter_nonzero() {
+            let at = from.order.partition_point(|x| x.0 <= l) - 1;
+            if at != block.0 {
+                block = (at, to.blocks[&from.order[at].1].0);
             }
-            terms
-        };
-        for (z, d, j) in terms {
-            let start = self.space(over, s, tt).blocks[&z].0;
-            let product: Vec<usize> = self.milnor.product((dr, i), (d, j)).to_vec();
-            for l in product {
-                out.add_basis_element(start + l, 1);
+            let (start, _, d) = from.order[at];
+            for &m in self.milnor.product((dr, i), (d, l - start)).iter() {
+                out.add_basis_element(block.1 + m, 1);
             }
         }
     }
@@ -353,8 +371,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             }
             let (dc, c) = self.milnor.labels[&pack(&r)];
             let start = self.space(over, s - 1, t).blocks[&z2].0;
-            let product: Vec<usize> = self.milnor.product((dr, i), (dc, c)).to_vec();
-            for l in product {
+            let product = self.milnor.product((dr, i), (dc, c));
+            for &l in product.iter() {
                 out.add_basis_element(start + l, 1);
             }
         }
@@ -364,6 +382,14 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
     /// The reduced differential into $(X \otimes F_{s-1})_t$, its rows tagged by the basis of
     /// $(X \otimes F_s)_t$, and after them the `extra` rows.
     fn reduction(&mut self, over: Over, s: i32, t: i32, extra: &[FpVector]) -> Reduction {
+        let begin = std::time::Instant::now();
+        let red = self.reduction_untimed(over, s, t, extra);
+        self.seconds[0] += begin.elapsed().as_secs_f64();
+        red
+    }
+
+    /// [`Self::reduction`], not timed.
+    fn reduction_untimed(&mut self, over: Over, s: i32, t: i32, extra: &[FpVector]) -> Reduction {
         let blocks: Vec<((i32, u32), (usize, i32))> = {
             let space = self.space(over, s, t);
             let mut b: Vec<_> = space.blocks.iter().map(|(&z, &x)| (z, x)).collect();
@@ -490,6 +516,14 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
 
     /// $\sum P(R) \psi(y)$ over $\Theta g$.
     fn psi_theta(&mut self, g: Gen) -> FpVector {
+        let begin = std::time::Instant::now();
+        let v = self.psi_theta_untimed(g);
+        self.seconds[1] += begin.elapsed().as_secs_f64();
+        v
+    }
+
+    /// [`Self::psi_theta`], not timed.
+    fn psi_theta_untimed(&mut self, g: Gen) -> FpVector {
         let (s, t) = (level(&g), gen_degree(&g));
         let mut rhs = FpVector::new(TWO, self.space(Over::B, s - 1, t).dim);
         for &(r, y) in self.theta_of(g).iter() {
@@ -500,7 +534,24 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         rhs
     }
 
+    /// Sets $\psi(g)$, keeping the old value in the undo log.
+    fn set_psi(&mut self, g: Gen, v: FpVector) {
+        let old = self.psi.insert(g, v);
+        self.undo.push((g, old));
+    }
+
+    /// Adds `v` to $\psi(g)$, keeping the old value in the undo log.
+    fn add_psi(&mut self, g: Gen, v: &FpVector) {
+        let w = self.psi.get_mut(&g).expect("psi below");
+        self.undo.push((g, Some(w.clone())));
+        w.add(v, 1);
+    }
+
     /// Lifts $\psi$ on the closure of `seeds` under $\Theta$.
+    ///
+    /// The levels are corrected with their own cycles alone; a level they cannot correct is
+    /// corrected again from [`Self::depth`] levels down to as many levels up, with the changes
+    /// left free carried up ([`Self::correct`]).
     pub fn extend(&mut self, seeds: &[Gen]) {
         let mut need: FxHashSet<Gen> = FxHashSet::default();
         let mut stack: Vec<Gen> = seeds.to_vec();
@@ -523,45 +574,79 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         for cells in &mut by_level {
             cells.sort_unstable();
         }
+        // the changes made at each level, to undo
+        let mut logs: Vec<Vec<(Gen, Option<FpVector>)>> = vec![Vec::new(); by_level.len()];
+        let mut carry_until: Option<usize> = None;
         self.carried.clear();
-        for s in 0..by_level.len() {
-            for &g in &by_level[s] {
+        let mut s = 0;
+        while s < by_level.len() {
+            self.carrying = carry_until.is_some();
+            self.undo.clear();
+            for i in 0..by_level[s].len() {
+                let g = by_level[s][i];
                 if g.0 == 0 || s == 0 {
                     let v = if g.0 == 0 {
                         self.iota(g.2)
                     } else {
                         FpVector::new(TWO, self.space(Over::B, 0, gen_degree(&g)).dim)
                     };
-                    self.psi.insert(g, v);
+                    self.set_psi(g, v);
                 }
-            }
-            if s == 0 {
-                continue;
             }
             let cells: Vec<Gen> = by_level[s].iter().copied().filter(|g| g.0 != 0).collect();
-            if cells.is_empty() {
+            if s > 0 && cells.is_empty() {
                 self.carried.clear();
-                continue;
             }
-            self.correct(s as i32, &cells, &by_level[s - 1]);
-            for &g in &cells {
-                let rhs = self.psi_theta(g);
-                let t = gen_degree(&g);
-                let lifted = self.lift(Over::B, s as i32, t, &rhs);
-                let v = lifted.unwrap_or_else(|| {
-                    if self.left < 5 {
-                        eprintln!("psi left a class on g = {g:?}");
+            if s > 0 && !cells.is_empty() {
+                self.stuck = false;
+                self.correct(s as i32, &cells, &by_level[s - 1]);
+                if self.stuck && carry_until.is_none() {
+                    logs[s] = std::mem::take(&mut self.undo);
+                    let back = s.saturating_sub(self.depth as usize).max(1);
+                    for log in logs[back..=s].iter_mut().rev() {
+                        for (g, old) in log.drain(..).rev() {
+                            match old {
+                                Some(v) => self.psi.insert(g, v),
+                                None => self.psi.remove(&g),
+                            };
+                        }
                     }
-                    self.left += 1;
-                    FpVector::new(TWO, self.space(Over::B, s as i32, t).dim + 0)
-                });
-                let n = self.space(Over::B, s as i32, t).dim;
-                let mut out = FpVector::new(TWO, n);
-                for (l, _) in v.iter_nonzero().filter(|&(l, _)| l < n) {
-                    out.add_basis_element(l, 1);
+                    self.backtracks += 1;
+                    self.carried.clear();
+                    carry_until = Some(s + self.depth as usize);
+                    s = back;
+                    continue;
                 }
-                self.psi.insert(g, out);
+                for &g in &cells {
+                    let rhs = self.psi_theta(g);
+                    let t = gen_degree(&g);
+                    let n = self.space(Over::B, s as i32, t).dim;
+                    let mut out = FpVector::new(TWO, n);
+                    match self.lift(Over::B, s as i32, t, &rhs) {
+                        Some(v) => {
+                            for (l, _) in v.iter_nonzero().filter(|&(l, _)| l < n) {
+                                out.add_basis_element(l, 1);
+                            }
+                        }
+                        None => {
+                            if self.left < 5 {
+                                eprintln!("psi left a class on g = {g:?}");
+                            }
+                            self.left += 1;
+                        }
+                    }
+                    self.set_psi(g, out);
+                }
             }
+            logs[s] = std::mem::take(&mut self.undo);
+            if carry_until.is_some_and(|c| c <= s) {
+                carry_until = None;
+                self.carried.clear();
+            }
+            if s > self.depth as usize {
+                logs[s - self.depth as usize - 1] = Vec::new();
+            }
+            s += 1;
         }
     }
 
@@ -584,6 +669,24 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         )
     }
 
+    /// The class in $\Gamma$ of $P(R) \iota(\gamma_K)$.
+    fn gamma_class(&mut self, r: PackedXi, k: QMono) -> Arc<[QMono]> {
+        if let Some(c) = self.gamma.get(&(r, k)) {
+            return Arc::clone(c);
+        }
+        let (l, t) = (qmono_len(&k) as i32, gen_degree(&(0, (0, 0), k)));
+        let c = self.milnor.labels[&r];
+        let iota = self.iota(k);
+        let tt = t + 2 * c.0;
+        let mut moved = FpVector::new(TWO, self.space(Over::B, l, tt).dim);
+        self.multiply(Over::B, l, t, c, &iota, &mut moved);
+        let class: Arc<[QMono]> = (self.class_of(l, tt, &moved))
+            .expect("P(R) of a cycle")
+            .into();
+        self.gamma.insert((r, k), Arc::clone(&class));
+        class
+    }
+
     /// The equations on the `changes` of $\psi$ on level `s - 1` (each a sum of cycles, or of
     /// what cycles further down force there) for the classes of $\psi(\Theta g)$ to vanish on the
     /// `cells` of level `s`, reduced: the pivot rows, as (pivot, row, value), and the number of
@@ -592,10 +695,17 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         &mut self,
         s: i32,
         cells: &[Gen],
-        changes: &[Change],
+        cycles: &[(Gen, QMono)],
+        carried: &[Change],
     ) -> (Vec<(usize, FpVector, bool)>, usize) {
+        let width = cycles.len() + carried.len();
+        let mut koszul_on: FxHashMap<Gen, Vec<(usize, QMono)>> = FxHashMap::default();
+        for (i, &(y, k)) in cycles.iter().enumerate() {
+            koszul_on.entry(y).or_default().push((i, k));
+        }
         let mut by_cell: FxHashMap<Gen, Vec<(usize, usize)>> = FxHashMap::default();
-        for (i, change) in changes.iter().enumerate() {
+        for (i, change) in carried.iter().enumerate() {
+            let i = cycles.len() + i;
             for (j, (y, _)) in change.iter().enumerate() {
                 by_cell.entry(*y).or_default().push((i, j));
             }
@@ -605,7 +715,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             let t = gen_degree(&g);
             let rhs = self.psi_theta(g);
             let mut eq: FxHashMap<QMono, (FpVector, bool)> = FxHashMap::default();
-            let fresh = || (FpVector::new(TWO, changes.len()), false);
+            let fresh = || (FpVector::new(TWO, width), false);
             let Some(class) = self.class_of(s - 1, t, &rhs) else {
                 if self.not_cycles < 5 {
                     let sq = self.theta_squared(g);
@@ -620,7 +730,15 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             for k in class {
                 eq.entry(k).or_insert_with(fresh).1 ^= true;
             }
-            // what each change moves psi(Theta g) by, a cycle only as a whole
+            // a cycle iota(gamma_K) on y moves the class by that of each P(R) iota(gamma_K)
+            for &(r, y) in self.theta_of(g).iter() {
+                for &(i, k) in koszul_on.get(&y).map_or(&[][..], |v| &v[..]) {
+                    for &k2 in self.gamma_class(r, k).iter() {
+                        eq.entry(k2).or_insert_with(fresh).0.add_basis_element(i, 1);
+                    }
+                }
+            }
+            // what each carried change moves psi(Theta g) by, a cycle only as a whole
             let mut moved: FxHashMap<usize, FpVector> = FxHashMap::default();
             let dim = self.space(Over::B, s - 1, t).dim;
             for &(r, y) in self.theta_of(g).iter() {
@@ -629,7 +747,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 };
                 let c = self.milnor.labels[&r];
                 for &(i, j) in hits {
-                    let v = changes[i][j].1.clone();
+                    let v = carried[i - cycles.len()][j].1.clone();
                     let mut out = moved.remove(&i).unwrap_or_else(|| FpVector::new(TWO, dim));
                     self.multiply(Over::B, s - 1, gen_degree(&y), c, &v, &mut out);
                     moved.insert(i, out);
@@ -760,7 +878,13 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             wholes.push(whole);
             ages.push(age);
         }
-        let (pivots, inconsistent) = self.solve_level(s, cells, &tops);
+        let begin = std::time::Instant::now();
+        let (pivots, inconsistent) = self.solve_level(s, cells, &unknowns, &tops[u..]);
+        self.seconds[3] += begin.elapsed().as_secs_f64();
+        self.stuck |= inconsistent > 0;
+        if inconsistent > 0 && !self.carrying {
+            return;
+        }
         if inconsistent > 0 {
             eprintln!(
                 "level {s}: {inconsistent} classes left with {u} cycles and {} choices carried",
@@ -799,11 +923,14 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 self.carried_used += 1;
             }
             for (y, v) in wholes[i].clone() {
-                self.psi.get_mut(&y).expect("psi below").add(&v, 1);
+                self.add_psi(y, &v);
             }
         }
         // the free changes, each a free column with the pivots it moves, carried if they move
         // a cell of level s
+        if !self.carrying {
+            return;
+        }
         let users = self.users(cells);
         for f in (0..tops.len()).filter(|f| !is_pivot.contains(f)) {
             let columns: Vec<usize> = std::iter::once(f)
@@ -817,7 +944,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 .iter()
                 .flat_map(|&i| tops[i].iter().cloned())
                 .collect();
-            let Some(up) = self.forced(&users, &top) else {
+            let begin = std::time::Instant::now();
+            let up = self.forced(&users, &top);
+            self.seconds[2] += begin.elapsed().as_secs_f64();
+            let Some(up) = up else {
                 continue;
             };
             if up.is_empty() {
@@ -839,7 +969,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             let c = self.milnor.labels[&r];
             for &(r2, y2) in self.theta_of(y).iter() {
                 let c2 = self.milnor.labels[&r2];
-                for &l in self.milnor.product(c, c2) {
+                for &l in self.milnor.product(c, c2).iter() {
                     terms.push((l, c.0 + c2.0, y2));
                 }
             }

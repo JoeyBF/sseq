@@ -633,6 +633,11 @@ fn tau_one_check(
         tau_one.not_cycles,
         begin.elapsed()
     );
+    eprintln!(
+        "tau = 1: seconds in reductions, psi(Theta g), forced changes, level equations: {:.1?}; \
+         {} backtracks",
+        tau_one.seconds, tau_one.backtracks
+    );
     // the projection of each classical generator, as sorted elements
     let mut projected: FxHashMap<(i32, (i32, u32)), Vec<u32>> = FxHashMap::default();
     for ((a, u, k), cells) in &chains {
