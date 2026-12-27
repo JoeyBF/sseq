@@ -898,8 +898,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         users
     }
 
-    /// The change on the cells one level up that a change by cycles on lower cells forces, if
-    /// the classes it makes there vanish; `users` from [`Self::users`] of those cells.
+    /// The change one level up forced by the change `low` of $\psi$, as a combination of the
+    /// rows of the reduction of [`Self::class_of`] on each cell of `users`: a preimage under
+    /// $\bar d$ and the classes of $\Gamma$ left over. Linear in `low`, so a sum of changes is
+    /// forced up by the sum, which is a change of $\psi$ exactly when its classes cancel.
     fn forced(
         &mut self,
         users: &FxHashMap<Gen, Vec<(Gen, PackedXi)>>,
@@ -927,10 +929,38 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 continue;
             }
             let (s, t) = (level(&g), gen_degree(&g));
-            let n = self.space(Over::B, s, t).dim;
-            let v = self.lift(Over::B, s, t, &rhs)?;
+            self.class_of(s - 1, t, &rhs)?;
+            out.push((g, self.classes[&(s - 1, t)].0.solve(&rhs)?));
+        }
+        out.sort_unstable_by_key(|x| x.0);
+        Some(out)
+    }
+
+    /// The sum of the forced changes `parts` (from [`Self::forced`]) as a change of $\psi$, or
+    /// `None` if their classes do not cancel.
+    fn forced_sum(&mut self, parts: &[&Change]) -> Option<Change> {
+        let mut sum: FxHashMap<Gen, FpVector> = FxHashMap::default();
+        for part in parts {
+            for (g, v) in part.iter() {
+                match sum.get_mut(g) {
+                    Some(w) => w.add(v, 1),
+                    None => {
+                        sum.insert(*g, v.clone());
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (g, v) in sum {
+            let n = self.space(Over::B, level(&g), gen_degree(&g)).dim;
+            if v.iter_nonzero().any(|(l, _)| l >= n) {
+                return None;
+            }
+            if v.is_zero() {
+                continue;
+            }
             let mut w = FpVector::new(TWO, n);
-            for (l, _) in v.iter_nonzero().filter(|&(l, _)| l < n) {
+            for (l, _) in v.iter_nonzero() {
                 w.add_basis_element(l, 1);
             }
             out.push((g, w));
@@ -1022,6 +1052,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         }
         let users = self.users(cells);
         let mut counts = [0usize; 5];
+        // each column forced up once, the changes carried being sums of columns
+        let mut parts: Vec<Option<Change>> = vec![None; tops.len()];
         for f in (0..tops.len()).filter(|f| !is_pivot.contains(f)) {
             counts[0] += 1;
             if f < u
@@ -1040,12 +1072,24 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 counts[1] += 1;
                 continue;
             }
-            let top: Change = columns
-                .iter()
-                .flat_map(|&i| tops[i].iter().cloned())
-                .collect();
             let begin = std::time::Instant::now();
-            let up = self.forced(&users, &top);
+            let mut failed = false;
+            for &i in &columns {
+                if parts[i].is_none() {
+                    match self.forced(&users, &tops[i]) {
+                        Some(p) => parts[i] = Some(p),
+                        None => failed = true,
+                    }
+                }
+            }
+            let up = if failed {
+                None
+            } else {
+                let ps: Vec<&Change> = (columns.iter())
+                    .map(|&i| parts[i].as_ref().expect("forced above"))
+                    .collect();
+                self.forced_sum(&ps)
+            };
             self.seconds[2] += begin.elapsed().as_secs_f64();
             let Some(up) = up else {
                 counts[2] += 1;
