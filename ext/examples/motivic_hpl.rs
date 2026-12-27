@@ -21,7 +21,7 @@ use ext::{
     koszul_lift::D1Source,
     motivic::{
         partial::PartialComplex,
-        tau_one::{Lazy, TauOne},
+        tau_one::{Lazy, TauOne, unpack_exponents},
         tensored::theta::Thetas,
         transfer::{Element, Elements, Transfer},
     },
@@ -673,6 +673,17 @@ fn tau_one_check(
         let e = elements.get(i);
         by_ns.entry((2 * e.1 - e.0, e.0 + e.3)).or_default().push(i);
     }
+    let tau_ext = complex.homology(max_n + 2);
+    let mut classes_at: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+    for (i, c) in tau_ext.classes.iter().enumerate() {
+        classes_at.entry((c.n(), c.h)).or_default().push(i);
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(options.out.join("tau_one.csv"))?);
+    writeln!(out, "n,s,w,class,order,image")?;
+    // T on the classes: free ones a basis of classical Ext, the others zero
+    let (mut t_good, mut t_bad, mut undecided) = (0, 0, 0);
+    // by (n, s): T of each free class, with its index
+    let mut free_t: FxHashMap<(i32, i32), Vec<(usize, Vec<u32>)>> = FxHashMap::default();
     let (mut good, mut bad, mut classes) = (0, 0, 0);
     for s in 1..=max_s {
         for n in 0..=max_n {
@@ -694,10 +705,56 @@ fn tau_one_check(
                 .count();
             let homology = here.len() - rank_d - image.len();
             let (mut cycles, mut independent) = (0, 0);
+            // the boundaries, then the projections tagged by their generator
+            let mut tagged: FxHashMap<u32, (Vec<u32>, Vec<u32>)> = (image.iter())
+                .map(|(&p, v)| (p, (v.clone(), Vec::new())))
+                .collect();
             for z in 0..gens {
                 let v = projected.remove(&(s, (n + s, z))).unwrap_or_default();
                 cycles += usize::from(boundary(&v).is_empty());
-                independent += usize::from(insert_sparse(&mut image, v));
+                independent += usize::from(insert_sparse(&mut image, v.clone()));
+                insert_tagged(&mut tagged, v, vec![z]);
+            }
+            let (mut free_images, mut wrong) = (Vec::new(), 0);
+            for &i in classes_at.get(&(n, s)).map_or(&[][..], |v| &v[..]) {
+                let c = &tau_ext.classes[i];
+                let mut v = c.rep.clone();
+                v.sort_unstable();
+                let Some(t) = reduce_tagged(&tagged, v) else {
+                    wrong += 1;
+                    continue;
+                };
+                let order = match (c.order, c.known) {
+                    (Some(o), _) => o.to_string(),
+                    (None, u32::MAX) => {
+                        free_images.push(t.clone());
+                        free_t.entry((n, s)).or_default().push((i, t.clone()));
+                        "free".to_string()
+                    }
+                    (None, p) => {
+                        undecided += 1;
+                        format!(">{p}")
+                    }
+                };
+                if c.order.is_some() && !t.is_empty() {
+                    wrong += 1;
+                }
+                let image: Vec<String> = t.iter().map(|z| z.to_string()).collect();
+                writeln!(out, "{n},{s},{},{i},{order},{}", c.w, image.join(" "))?;
+            }
+            let mut rank_rows = FxHashMap::default();
+            let rank = (free_images.iter())
+                .filter(|t| insert_sparse(&mut rank_rows, (*t).clone()))
+                .count();
+            if wrong == 0 && free_images.len() == gens as usize && rank == gens as usize {
+                t_good += usize::from(gens > 0);
+            } else {
+                t_bad += 1;
+                eprintln!(
+                    "tau = 1 at ({n}, {s}): T of {} free classes of rank {rank} for {gens} \
+                     classical, {wrong} wrong",
+                    free_images.len()
+                );
             }
             let ok = cycles == gens as usize
                 && independent == gens as usize
@@ -720,7 +777,102 @@ fn tau_one_check(
         good + bad,
         begin.elapsed()
     );
+    // h_j c for the free classes c: h_j T(c) in the free classes of its degree, each with weight at
+    // least that of h_j c, as a sum of tau-multiples requires
+    let mut hj =
+        std::io::BufWriter::new(std::fs::File::create(options.out.join("tau_one_hj.csv"))?);
+    writeln!(hj, "j,class,n,s,w,product")?;
+    let (mut products, mut low_weight, mut with_multiples) = (0, 0, 0);
+    for (&(n, s), cs) in &free_t {
+        for j in 0..4 {
+            let (n2, s2) = (n + (1 << j) - 1, s + 1);
+            if n2 > max_n || s2 > max_s {
+                continue;
+            }
+            let wj = if j == 0 { 0 } else { 1 << (j - 1) };
+            let mut basis: FxHashMap<u32, (Vec<u32>, Vec<u32>)> = FxHashMap::default();
+            for (i, t) in free_t.get(&(n2, s2)).into_iter().flatten() {
+                insert_tagged(&mut basis, t.clone(), vec![*i as u32]);
+            }
+            // h_j x_z: the z' whose differential has Sq(2^j) z
+            let mut hz: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            let t2 = n2 + s2;
+            for z2 in 0..ext::tau_lift::Backbone::num_gens(&classical, s2, t2) as u32 {
+                for (r, (tz, z)) in ext::tau_lift::Backbone::terms(&classical, s2, t2, z2) {
+                    if tz == n + s && unpack_exponents(r) == [1 << j] {
+                        hz.entry(z).or_default().push(z2);
+                    }
+                }
+            }
+            for (c, t) in cs {
+                let w = tau_ext.classes[*c].w + wj;
+                let v: Vec<u32> = xor_sorted(
+                    &t.iter()
+                        .flat_map(|z| hz.get(z).into_iter().flatten().copied())
+                        .collect::<Vec<_>>(),
+                    &[],
+                );
+                let Some(classes) = reduce_tagged(&basis, v) else {
+                    low_weight += 1;
+                    continue;
+                };
+                products += 1;
+                let terms: Vec<String> = (classes.iter())
+                    .map(|&i| {
+                        let wi = tau_ext.classes[i as usize].w;
+                        if wi < w {
+                            low_weight += 1;
+                        }
+                        if wi > w {
+                            with_multiples += 1;
+                        }
+                        format!("{i}:{}", wi - w)
+                    })
+                    .collect();
+                writeln!(hj, "{j},{c},{n},{s},{w},{}", terms.join(" "))?;
+            }
+        }
+    }
+    eprintln!(
+        "tau = 1: {products} products h_j c of free classes, {with_multiples} terms tau^k y with k > \
+         0, {low_weight} terms of too low a weight (must be 0)"
+    );
+    eprintln!(
+        "tau = 1: T takes the free classes to a basis of classical Ext and the others to zero at \
+         {t_good} nonzero (n, s), not at {t_bad}; {undecided} classes undecided"
+    );
     Ok(())
+}
+
+/// Adds the sorted list `v`, tagged by the sorted list `tags`, to the reduced rows `rows`.
+fn insert_tagged(
+    rows: &mut FxHashMap<u32, (Vec<u32>, Vec<u32>)>,
+    mut v: Vec<u32>,
+    mut tags: Vec<u32>,
+) {
+    while let Some(&p) = v.first() {
+        match rows.get(&p) {
+            Some((r, t)) => {
+                v = xor_sorted(&v, r);
+                tags = xor_sorted(&tags, t);
+            }
+            None => {
+                rows.insert(p, (v, tags));
+                return;
+            }
+        }
+    }
+}
+
+/// The tags of the combination of `rows` that gives `v`, if any.
+fn reduce_tagged(rows: &FxHashMap<u32, (Vec<u32>, Vec<u32>)>, mut v: Vec<u32>) -> Option<Vec<u32>> {
+    let mut tags = Vec::new();
+    while let Some(&p) = v.first() {
+        let (r, t) = rows.get(&p)?;
+        v = xor_sorted(&v, r);
+        tags = xor_sorted(&tags, t);
+    }
+    Some(tags)
 }
 
 /// Writes the homology of `complex` to `generators.csv`, as `n,s,w,order,count`: `order` is `free`,

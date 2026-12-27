@@ -1002,3 +1002,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
 pub fn pack_exponents(r: &[u32]) -> PackedXi {
     pack(r)
 }
+
+/// The exponent sequence $R$ packed by [`pack_exponents`], trimmed.
+pub fn unpack_exponents(r: PackedXi) -> Vec<u32> {
+    unpack(r)
+}
