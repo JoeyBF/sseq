@@ -8,6 +8,7 @@ pub mod minimal;
 pub mod partial;
 pub mod resolution;
 pub mod retract;
+pub mod tau_one;
 pub mod ring;
 pub mod tensored;
 pub mod transfer;
