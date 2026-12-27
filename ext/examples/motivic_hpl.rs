@@ -21,6 +21,7 @@ use ext::{
     koszul_lift::D1Source,
     motivic::{
         partial::PartialComplex,
+        tau_one::{Lazy, TauOne},
         tensored::theta::Thetas,
         transfer::{Element, Elements, Transfer},
     },
@@ -87,6 +88,10 @@ struct Options {
     /// `HPL_FACTOR_N=<n>` (the largest stem by default): with [`Self::products`], the largest
     /// stem of the generators that the kernel of $\tau$ is multiplied by.
     factor_n: i32,
+    /// `HPL_TAU_ONE=<n>`: checks through stem `n` that the projection of the classical classes
+    /// through the comparison at $\tau = 1$ is a basis of the homology at $\tau = 1`
+    /// ([`tau_one_check`]).
+    tau_one: Option<i32>,
     /// `HPL_PRODUCTS=1`: keeps the tower export in `<out dir>/ctau_export` and writes the
     /// products by $h_1, \dots, h_4$ on the $\tau$-torsion ([`bockstein_h`]).
     products: bool,
@@ -131,6 +136,10 @@ impl Options {
                 Err(_) => max_n,
             },
             products: std::env::var("HPL_PRODUCTS").is_ok(),
+            tau_one: std::env::var("HPL_TAU_ONE")
+                .ok()
+                .map(|n| n.parse())
+                .transpose()?,
         })
     }
 
@@ -499,7 +508,206 @@ fn main() -> anyhow::Result<()> {
         );
         compute(&mut complex, &raised, 2);
     }
+    if let Some(n) = options.tau_one {
+        tau_one_check(
+            &options, n, &transfer, &elements, &complex, &source, &thetas,
+        )?;
+    }
     eprintln!("done, {:.1?}", begin.elapsed());
+    Ok(())
+}
+
+/// Adds the sorted list `v` to the reduced rows `rows`, keyed by their first entry; false if it is
+/// in their span.
+fn insert_sparse(rows: &mut FxHashMap<u32, Vec<u32>>, mut v: Vec<u32>) -> bool {
+    while let Some(&p) = v.first() {
+        match rows.get(&p) {
+            Some(r) => v = xor_sorted(&v, r),
+            None => {
+                rows.insert(p, v);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Exclusive or of sorted lists.
+fn xor_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = a.iter().chain(b).copied().collect();
+    v.sort_unstable();
+    let mut out = Vec::with_capacity(v.len());
+    for run in v.chunk_by(|x, y| x == y) {
+        if run.len() % 2 == 1 {
+            out.push(run[0]);
+        }
+    }
+    out
+}
+
+/// Checks through stem `max_n` the comparison at $\tau = 1$: for each generator $z$ of the
+/// classical resolution $F$, the cochain $\psi^* z$ on the tensored resolution (the cells whose
+/// image under [`TauOne`] has the constant term $z$) is projected to $E_1$ by the perturbed
+/// projection of [`Transfer::projection_cells`]. At $\tau = 1$ the transferred complex has the
+/// homology of the classical $\mathrm{Ext}$, and the projections must be cycles there whose classes
+/// are a basis, in each stem and filtration.
+fn tau_one_check(
+    options: &Options,
+    max_n: i32,
+    transfer: &Transfer<'_, SavedBackbone>,
+    elements: &Elements,
+    complex: &PartialComplex,
+    source: &D1Source<'_, SavedBackbone>,
+    thetas: &Thetas<'_, SavedBackbone>,
+) -> anyhow::Result<()> {
+    let begin = Instant::now();
+    let max_s = (0..elements.len() as u32)
+        .map(|i| elements.get(i))
+        .filter(|e| 2 * e.1 - e.0 <= max_n)
+        .map(|e| e.0 + e.3)
+        .max()
+        .unwrap_or(0);
+    // HPL_TAU_ONE_CAP=0 projects by p alone, which the perturbation must correct.
+    let full = (max_s / 2 + 1) as u32;
+    let cap = match std::env::var("HPL_TAU_ONE_CAP") {
+        Ok(c) if !c.is_empty() => c.parse()?,
+        _ => full,
+    };
+    // psi moves a cell down in level at the same degree, so it needs F through the top degree at
+    // every level.
+    let classical = SavedBackbone::read(&options.save, max_s + 1, |_| max_n + max_s + 2)?;
+    thetas.prepare(full);
+    let lazy = Lazy::new(source, thetas, full);
+    let mut tau_one = TauOne::new(&classical, &lazy, max_n + max_s + 2);
+    let mut keys: Vec<(i32, i32, i32)> = (0..elements.len() as u32)
+        .map(|i| elements.get(i))
+        .filter(|e| 2 * e.1 - e.0 <= max_n && e.0 + e.3 >= 1)
+        .map(|e| (e.0, e.1, e.3))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let chains: Vec<((i32, i32, i32), Vec<Vec<ext::tau_lift::Gen>>)> = keys
+        .iter()
+        .map(|&key| (key, transfer.projection_cells(key, cap)))
+        .collect();
+    let mut seeds: Vec<ext::tau_lift::Gen> = chains.iter().flat_map(|c| c.1.concat()).collect();
+    seeds.sort_unstable();
+    seeds.dedup();
+    eprintln!(
+        "tau = 1: {} keys, {} cells in the projections, {:.1?}",
+        keys.len(),
+        seeds.len(),
+        begin.elapsed()
+    );
+    // HPL_TAU_ONE_SEED=a,t,i,k_0,...: first lifts on that cell alone.
+    if let Ok(v) = std::env::var("HPL_TAU_ONE_SEED") {
+        let x: Vec<i32> = v.split(',').map(|e| e.parse().unwrap()).collect();
+        let mut g: ext::tau_lift::Gen = (x[0], (x[1], x[2] as u32), Default::default());
+        for (j, &e) in x[3..].iter().enumerate() {
+            g.2[j] = e as u16;
+        }
+        let mut alone = TauOne::new(&classical, &lazy, max_n + max_s + 2);
+        alone.extend(&[g]);
+        eprintln!(
+            "tau = 1, {g:?} alone: psi on {} cells, {} classes left, {} not cycles",
+            alone.psi.len(),
+            alone.left,
+            alone.not_cycles
+        );
+    }
+    tau_one.extend(&seeds);
+    eprintln!(
+        "tau = 1: psi on {} cells, {} corrections, carried choices used at {} levels, {} classes \
+         left, {} not cycles, {:.1?}",
+        tau_one.psi.len(),
+        tau_one.corrections,
+        tau_one.carried_used,
+        tau_one.left,
+        tau_one.not_cycles,
+        begin.elapsed()
+    );
+    // the projection of each classical generator, as sorted elements
+    let mut projected: FxHashMap<(i32, (i32, u32)), Vec<u32>> = FxHashMap::default();
+    for ((a, u, k), cells) in &chains {
+        let s = a + k;
+        let mut vals: FxHashMap<(i32, u32), Vec<bool>> = FxHashMap::default();
+        for (j, chain) in cells.iter().enumerate() {
+            for &g in chain {
+                for z in tau_one.constants(g) {
+                    let v = vals.entry(z).or_insert_with(|| vec![false; cells.len()]);
+                    v[j] ^= true;
+                }
+            }
+        }
+        for (z, v) in vals {
+            let found = transfer.elements_of(elements, (*a, *u, *k), &v);
+            let entry = projected.entry((s, z)).or_default();
+            *entry = xor_sorted(entry, &{
+                let mut f = found;
+                f.sort_unstable();
+                f
+            });
+        }
+    }
+    let boundary = |v: &[u32]| -> Vec<u32> {
+        let ys: Vec<u32> = v
+            .iter()
+            .flat_map(|&x| complex.columns[x as usize].iter().map(|&(y, _)| y))
+            .collect();
+        xor_sorted(&ys, &[])
+    };
+    let mut by_ns: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+    for i in 0..elements.len() as u32 {
+        let e = elements.get(i);
+        by_ns.entry((2 * e.1 - e.0, e.0 + e.3)).or_default().push(i);
+    }
+    let (mut good, mut bad, mut classes) = (0, 0, 0);
+    for s in 1..=max_s {
+        for n in 0..=max_n {
+            let gens = ext::tau_lift::Backbone::num_gens(&classical, s, n + s) as u32;
+            let here = by_ns.get(&(n, s)).map_or(&[][..], |v| &v[..]);
+            let above = by_ns.get(&(n + 1, s - 1)).map_or(&[][..], |v| &v[..]);
+            let min_known = (here.iter().chain(above))
+                .map(|&x| complex.known[x as usize])
+                .min()
+                .unwrap_or(u32::MAX);
+            let mut image = FxHashMap::default();
+            for &x in above {
+                insert_sparse(&mut image, boundary(&[x]));
+            }
+            let mut kernel_rows = FxHashMap::default();
+            let rank_d = here
+                .iter()
+                .filter(|&&x| insert_sparse(&mut kernel_rows, boundary(&[x])))
+                .count();
+            let homology = here.len() - rank_d - image.len();
+            let (mut cycles, mut independent) = (0, 0);
+            for z in 0..gens {
+                let v = projected.remove(&(s, (n + s, z))).unwrap_or_default();
+                cycles += usize::from(boundary(&v).is_empty());
+                independent += usize::from(insert_sparse(&mut image, v));
+            }
+            let ok = cycles == gens as usize
+                && independent == gens as usize
+                && homology == gens as usize;
+            if ok {
+                good += usize::from(gens > 0);
+                classes += gens as usize;
+            } else {
+                bad += 1;
+                eprintln!(
+                    "tau = 1 at ({n}, {s}): {gens} classical, homology {homology}, {cycles} \
+                     cycles, {independent} independent, known through tau^{min_known}"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "tau = 1: the projections are a basis of the homology at {good} of {} nonzero (n, s) \
+         ({classes} classes), and it is wrong at {bad}, {:.1?}",
+        good + bad,
+        begin.elapsed()
+    );
     Ok(())
 }
 

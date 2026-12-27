@@ -514,6 +514,74 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
             .collect()
     }
 
+    /// For each functional $\psi$ alive at `key`, the cells of the chain
+    /// $p_\infty^T \psi = \sum_n (h^T \delta'^T)^n \psi$ at $\tau = 1$, for $p_\infty = p \sum_n
+    /// (\delta' h)^n$ the projection that homological perturbation makes of $p$: the value of
+    /// $p_\infty$ of a cocycle on $\psi$ is the sum of its values on those cells. A step
+    /// $h^T \delta_f^T$ goes from $(a, u, k)$ to $(a - 2f, u - f, k + 2f)$, keeping the stem and
+    /// filtration, so the chains are added
+    /// at each key before they leave it, by decreasing $a$. The $\theta_p$ are readied through
+    /// `cap`.
+    pub fn projection_cells(&self, key: Key, cap: u32) -> Vec<Vec<Gen>> {
+        self.thetas.prepare(cap);
+        let (a, u, k) = key;
+        if self.ext.reduced(a, u).is_none_or(|r| r.towers.is_empty()) {
+            return Vec::new();
+        }
+        let space = self.space(a, u);
+        let funcs = self.dual.towers_at(a, u);
+        let basis = self.pairing(key);
+        let mut out = Vec::new();
+        for &j in &basis.alive {
+            let psi: Vec<u32> = (funcs[j].psi().iter().copied())
+                .filter(|&p| space.level(p) as i32 <= k)
+                .collect();
+            let mut pending: BTreeMap<(std::cmp::Reverse<i32>, i32, i32), Vec<u32>> =
+                BTreeMap::new();
+            pending.insert((std::cmp::Reverse(a), u, k), psi);
+            let mut cells = Vec::new();
+            while let Some(((std::cmp::Reverse(a), u, k), chain)) = pending.pop_first() {
+                if chain.is_empty() {
+                    continue;
+                }
+                let here = self.space(a, u);
+                for &p in &chain {
+                    if here.level(p) as i32 > k {
+                        continue;
+                    }
+                    let (g, c) = cell(self.q, &here, a, p, k);
+                    assert_eq!(c, 0, "the comparison at tau = 1 is for the sphere");
+                    cells.push(g);
+                }
+                for f in 1..=cap.min(((a - 1) / 2).max(0) as u32) {
+                    let (a2, u2, k2) = (a - 2 * f as i32, u - f as i32, k + 2 * f as i32);
+                    if self.ext.reduced(a2, u2).is_none() {
+                        continue;
+                    }
+                    self.fill(std::iter::once(((a, u, k), &chain[..], f)));
+                    let pushed = self.push((a, u, k), &chain, f);
+                    if pushed.is_empty() {
+                        continue;
+                    }
+                    let lifted = self.h_transpose((a2, u2, k2), &pushed);
+                    let slot = pending.entry((std::cmp::Reverse(a2), u2, k2)).or_default();
+                    *slot = xor(slot, &lifted);
+                }
+            }
+            out.push(cells);
+        }
+        out
+    }
+
+    /// The elements whose sum has the values `vals` on the functionals alive at `key`, in the order
+    /// of [`Self::projection_cells`].
+    pub fn elements_of(&self, elements: &Elements, key: Key, vals: &[bool]) -> Vec<u32> {
+        let (a, u, k) = key;
+        (self.towers(key, vals).into_iter())
+            .filter_map(|t| elements.index(&(a, u, t as u32, k)))
+            .collect()
+    }
+
     /// The product of the element `x` by a class of $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ born
     /// at level `shift`, as elements: `map` takes each tower of the export (by filtration,
     /// weight and number) to the towers whose functionals pulled back along the product contain

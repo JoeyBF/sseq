@@ -98,6 +98,17 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    // TAU_ONE_SEED=a,t,i,k_0,k_1,...: more cells to lift on.
+    if let Ok(v) = std::env::var("TAU_ONE_SEED") {
+        for cell in v.split(';') {
+            let x: Vec<i32> = cell.split(',').map(|e| e.parse().unwrap()).collect();
+            let mut g: Gen = (x[0], (x[1], x[2] as u32), Default::default());
+            for (j, &e) in x[3..].iter().enumerate() {
+                g.2[j] = e as u16;
+            }
+            seeds.push(g);
+        }
+    }
     seeds.sort_unstable();
     seeds.dedup();
     tau_one.extend(&seeds);

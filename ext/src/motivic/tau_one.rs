@@ -145,6 +145,9 @@ enum Over {
     B,
 }
 
+/// A change of $\psi$ on some cells.
+type Change = Vec<(Gen, FpVector)>;
+
 /// The basis of $(X \otimes F_s)_t$: where each generator's block starts and its degree in $X$.
 struct Space {
     blocks: FxHashMap<(i32, u32), (usize, i32)>,
@@ -222,6 +225,15 @@ pub struct TauOne<'a, F, T: ?Sized> {
     /// The number of cycles added to cancel classes, and of classes left.
     pub corrections: usize,
     pub left: usize,
+    /// The levels where the choices carried from the level below were needed.
+    pub carried_used: usize,
+    /// The choices left free on the level below the last one corrected.
+    carried: Vec<Vec<(Gen, QMono)>>,
+    /// The classes in $\Gamma$ of the cycles of $B \otimes F$, by level and degree.
+    classes: FxHashMap<(i32, i32), (Reduction, Vec<QMono>, usize)>,
+    /// The cells $g$ where $\psi(\Theta g)$ is not a cycle: $\Theta^2 g \neq 0$, or $\psi$ failed
+    /// below.
+    pub not_cycles: usize,
 }
 
 impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
@@ -237,6 +249,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             psi: FxHashMap::default(),
             corrections: 0,
             left: 0,
+            not_cycles: 0,
+            carried_used: 0,
+            carried: Vec::new(),
+            classes: FxHashMap::default(),
         }
     }
 
@@ -493,6 +509,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         for cells in &mut by_level {
             cells.sort_unstable();
         }
+        self.carried.clear();
         for s in 0..by_level.len() {
             for &g in &by_level[s] {
                 if g.0 == 0 || s == 0 {
@@ -509,6 +526,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             }
             let cells: Vec<Gen> = by_level[s].iter().copied().filter(|g| g.0 != 0).collect();
             if cells.is_empty() {
+                self.carried.clear();
                 continue;
             }
             self.correct(s as i32, &cells, &by_level[s - 1]);
@@ -517,6 +535,9 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 let t = gen_degree(&g);
                 let lifted = self.lift(Over::B, s as i32, t, &rhs);
                 let v = lifted.unwrap_or_else(|| {
+                    if self.left < 5 {
+                        eprintln!("psi left a class on g = {g:?}");
+                    }
                     self.left += 1;
                     FpVector::new(TWO, self.space(Over::B, s as i32, t).dim + 0)
                 });
@@ -530,71 +551,87 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         }
     }
 
-    /// Cancels the classes in $\Gamma$ of $\psi(\Theta g)$ for the `cells` of level `s` by adding
-    /// $\iota(\gamma)$ to $\psi$ on the cells `below`, of level `s - 1` (but not on the Koszul
-    /// cells, where $\psi$ is given).
-    fn correct(&mut self, s: i32, cells: &[Gen], below: &[Gen]) {
-        // the unknowns: a Koszul class to add on each cell below
-        let mut unknowns: Vec<(Gen, QMono)> = Vec::new();
-        for &c in below.iter().filter(|c| c.0 != 0) {
-            for k in Self::koszul(s - 1, gen_degree(&c)) {
-                unknowns.push((c, k));
+    /// The class in $\Gamma$ of a cycle `v` of $(B \otimes F_l)_t$, by the Koszul monomials there;
+    /// `None` if `v` is not a cycle.
+    fn class_of(&mut self, l: i32, t: i32, v: &FpVector) -> Option<Vec<QMono>> {
+        if !self.classes.contains_key(&(l, t)) {
+            let ks = Self::koszul(l, t);
+            let extra: Vec<FpVector> = ks.iter().map(|&k| self.iota(k)).collect();
+            let n = self.space(Over::B, l + 1, t).dim;
+            let red = self.reduction(Over::B, l + 1, t, &extra);
+            self.classes.insert((l, t), (red, ks, n));
+        }
+        let (red, ks, n) = &self.classes[&(l, t)];
+        let c = red.solve(v)?;
+        Some(
+            (c.iter_nonzero().filter(|&(i, _)| i >= *n))
+                .map(|(i, _)| ks[i - n])
+                .collect(),
+        )
+    }
+
+    /// The equations on the `changes` of $\psi$ on level `s - 1` (each a sum of cycles, or of
+    /// what cycles further down force there) for the classes of $\psi(\Theta g)$ to vanish on the
+    /// `cells` of level `s`, reduced: the pivot rows, as (pivot, row, value), and the number of
+    /// equations that cannot hold.
+    fn solve_level(
+        &mut self,
+        s: i32,
+        cells: &[Gen],
+        changes: &[Change],
+    ) -> (Vec<(usize, FpVector, bool)>, usize) {
+        let mut by_cell: FxHashMap<Gen, Vec<(usize, usize)>> = FxHashMap::default();
+        for (i, change) in changes.iter().enumerate() {
+            for (j, (y, _)) in change.iter().enumerate() {
+                by_cell.entry(*y).or_default().push((i, j));
             }
         }
-        if unknowns.is_empty() {
-            return;
-        }
-        let index: FxHashMap<(Gen, QMono), usize> =
-            unknowns.iter().enumerate().map(|(i, &x)| (x, i)).collect();
-        // the class of a cycle of (B (x) F_{s-1})_t in Gamma, by the Koszul monomials there
-        let mut classes: FxHashMap<i32, (Reduction, Vec<QMono>, usize)> = FxHashMap::default();
-        let mut class_of = |this: &mut Self, t: i32, v: &FpVector| -> Vec<QMono> {
-            if !classes.contains_key(&t) {
-                let ks = Self::koszul(s - 1, t);
-                let extra: Vec<FpVector> = ks.iter().map(|&k| this.iota(k)).collect();
-                let n = this.space(Over::B, s, t).dim;
-                let red = this.reduction(Over::B, s, t, &extra);
-                classes.insert(t, (red, ks, n));
-            }
-            let (red, ks, n) = &classes[&t];
-            let c = red
-                .solve(v)
-                .expect("a cycle of B (x) F, whose homology is Gamma");
-            c.iter_nonzero()
-                .filter(|&(l, _)| l >= *n)
-                .map(|(l, _)| ks[l - n])
-                .collect()
-        };
         let mut rows: Vec<(FpVector, bool)> = Vec::new();
         for &g in cells {
             let t = gen_degree(&g);
             let rhs = self.psi_theta(g);
             let mut eq: FxHashMap<QMono, (FpVector, bool)> = FxHashMap::default();
-            let fresh = || (FpVector::new(TWO, unknowns.len()), false);
-            for k in class_of(self, t, &rhs) {
+            let fresh = || (FpVector::new(TWO, changes.len()), false);
+            let Some(class) = self.class_of(s - 1, t, &rhs) else {
+                if self.not_cycles < 5 {
+                    let sq = self.theta_squared(g);
+                    eprintln!(
+                        "psi(Theta g) is not a cycle for g = {g:?}; Theta^2 g has {} terms",
+                        sq.len()
+                    );
+                }
+                self.not_cycles += 1;
+                continue;
+            };
+            for k in class {
                 eq.entry(k).or_insert_with(fresh).1 ^= true;
             }
+            // what each change moves psi(Theta g) by, a cycle only as a whole
+            let mut moved: FxHashMap<usize, FpVector> = FxHashMap::default();
+            let dim = self.space(Over::B, s - 1, t).dim;
             for (r, y) in self.theta.theta(g) {
-                if y.0 == 0 || level(&y) != s - 1 {
+                let Some(hits) = by_cell.get(&y) else {
                     continue;
-                }
+                };
                 let c = self.milnor.labels[&r];
-                for k in Self::koszul(s - 1, gen_degree(&y)) {
-                    let Some(&u) = index.get(&(y, k)) else {
-                        continue;
-                    };
-                    let iota = self.iota(k);
-                    let mut moved = FpVector::new(TWO, self.space(Over::B, s - 1, t).dim);
-                    self.multiply(Over::B, s - 1, gen_degree(&y), c, &iota, &mut moved);
-                    for k2 in class_of(self, t, &moved) {
-                        eq.entry(k2).or_insert_with(fresh).0.add_basis_element(u, 1);
-                    }
+                for &(i, j) in hits {
+                    let v = changes[i][j].1.clone();
+                    let mut out = moved.remove(&i).unwrap_or_else(|| FpVector::new(TWO, dim));
+                    self.multiply(Over::B, s - 1, gen_degree(&y), c, &v, &mut out);
+                    moved.insert(i, out);
+                }
+            }
+            for (i, v) in moved {
+                for k2 in self
+                    .class_of(s - 1, t, &v)
+                    .expect("a change of psi by a chain map")
+                {
+                    eq.entry(k2).or_insert_with(fresh).0.add_basis_element(i, 1);
                 }
             }
             rows.extend(eq.into_values());
         }
-        // solve: the rows reduced, then back substitution with the free unknowns zero
-        let mut pivots: Vec<(usize, FpVector, bool)> = Vec::new();
+        let (mut pivots, mut inconsistent) = (Vec::<(usize, FpVector, bool)>::new(), 0);
         for (mut m, mut c) in rows {
             for (p, pm, pc) in &pivots {
                 if m.entry(*p) != 0 {
@@ -612,17 +649,145 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                     }
                     pivots.push((p, m, c));
                 }
-                None => self.left += usize::from(c),
+                None => inconsistent += usize::from(c),
+            }
+        }
+        (pivots, inconsistent)
+    }
+
+    /// The change on the cells `above` (one level up) that a change by cycles on lower cells
+    /// forces, if the classes it makes there vanish.
+    fn forced(&mut self, above: &[Gen], low: &Change) -> Option<Change> {
+        let low: FxHashMap<Gen, &FpVector> = low.iter().map(|(y, v)| (*y, v)).collect();
+        let mut out = Vec::new();
+        for &g in above.iter().filter(|g| g.0 != 0) {
+            let (s, t) = (level(&g), gen_degree(&g));
+            let mut rhs = FpVector::new(TWO, self.space(Over::B, s - 1, t).dim);
+            for (r, y) in self.theta.theta(g) {
+                if let Some(v) = low.get(&y) {
+                    let c = self.milnor.labels[&r];
+                    self.multiply(Over::B, s - 1, gen_degree(&y), c, v, &mut rhs);
+                }
+            }
+            if !rhs.is_zero() {
+                let n = self.space(Over::B, s, t).dim;
+                let v = self.lift(Over::B, s, t, &rhs)?;
+                let mut w = FpVector::new(TWO, n);
+                for (l, _) in v.iter_nonzero().filter(|&(l, _)| l < n) {
+                    w.add_basis_element(l, 1);
+                }
+                out.push((g, w));
+            }
+        }
+        Some(out)
+    }
+
+    /// Cancels the classes in $\Gamma$ of $\psi(\Theta g)$ for the `cells` of level `s` by adding
+    /// cycles $\iota(\gamma)$ to $\psi$ on the cells `below`, of level `s - 1` (but not on the
+    /// Koszul cells, where $\psi$ is given). The choices this leaves free at level `s - 1` are
+    /// carried to level `s + 1`, where they are used, with the change they force on level `s`, if
+    /// the cycles of level `s` alone cannot cancel the classes there.
+    fn correct(&mut self, s: i32, cells: &[Gen], below: &[Gen]) {
+        let carried = std::mem::take(&mut self.carried);
+        let mut unknowns: Vec<(Gen, QMono)> = Vec::new();
+        for &c in below.iter().filter(|c| c.0 != 0) {
+            for k in Self::koszul(s - 1, gen_degree(&c)) {
+                unknowns.push((c, k));
+            }
+        }
+        let mut changes: Vec<Change> = (unknowns.iter())
+            .map(|&(c, k)| vec![(c, self.iota(k))])
+            .collect();
+        let (mut pivots, inconsistent) = self.solve_level(s, cells, &changes);
+        // the free choices: each free unknown, with the pivots it moves
+        let pivot_of: FxHashSet<usize> = pivots.iter().map(|x| x.0).collect();
+        self.carried = (0..unknowns.len())
+            .filter(|f| !pivot_of.contains(f))
+            .map(|f| {
+                let mut kappa = vec![unknowns[f]];
+                kappa.extend(
+                    (pivots.iter())
+                        .filter(|x| x.1.entry(f) != 0)
+                        .map(|x| unknowns[x.0]),
+                );
+                kappa
+            })
+            .collect();
+        let mut lower: Vec<Change> = Vec::new();
+        if inconsistent > 0 && carried.is_empty() {
+            eprintln!("level {s}: {inconsistent} classes the cycles cannot cancel, none carried");
+        }
+        if inconsistent > 0 && !carried.is_empty() {
+            for kappa in &carried {
+                let mut low: FxHashMap<Gen, FpVector> = FxHashMap::default();
+                for &(z, k) in kappa {
+                    let v = self.iota(k);
+                    match low.get_mut(&z) {
+                        Some(w) => w.add(&v, 1),
+                        None => {
+                            low.insert(z, v);
+                        }
+                    }
+                }
+                let low: Change = low.into_iter().collect();
+                if let Some(up) = self.forced(below, &low) {
+                    changes.push(up);
+                    lower.push(low);
+                }
+            }
+            let (again, left) = self.solve_level(s, cells, &changes);
+            eprintln!(
+                "level {s}: {inconsistent} classes the cycles cannot cancel, {} choices carried \
+                 ({} usable), {left} left with them",
+                carried.len(),
+                lower.len()
+            );
+            if left < inconsistent {
+                pivots = again;
+                self.carried_used += 1;
             }
         }
         for (p, _, c) in pivots {
-            if c {
-                let (cell, k) = unknowns[p];
-                let iota = self.iota(k);
-                self.psi.get_mut(&cell).expect("psi below").add(&iota, 1);
+            if !c {
+                continue;
+            }
+            let applied: Vec<(Gen, FpVector)> = if p < unknowns.len() {
                 self.corrections += 1;
+                changes[p].clone()
+            } else {
+                let i = p - unknowns.len();
+                lower[i]
+                    .iter()
+                    .cloned()
+                    .chain(changes[p].iter().cloned())
+                    .collect()
+            };
+            for (y, v) in applied {
+                self.psi.get_mut(&y).expect("psi below").add(&v, 1);
             }
         }
+    }
+
+    /// $\Theta^2 g$, as the terms $P(R) y$ with odd coefficient.
+    pub fn theta_squared(&mut self, g: Gen) -> Vec<(usize, i32, Gen)> {
+        let mut terms: Vec<(usize, i32, Gen)> = Vec::new();
+        for (r, y) in self.theta.theta(g) {
+            let c = self.milnor.labels[&r];
+            for (r2, y2) in self.theta.theta(y) {
+                let c2 = self.milnor.labels[&r2];
+                for &l in self.milnor.product(c, c2) {
+                    terms.push((l, c.0 + c2.0, y2));
+                }
+            }
+        }
+        terms.sort_unstable();
+        let mut out = Vec::new();
+        for run in terms.chunk_by(|a, b| a == b) {
+            if run.len() % 2 == 1 {
+                out.push(run[0]);
+            }
+        }
+        out
     }
 
     /// The constant terms of $\psi(g)$: the generators $z$ of $F$ with $1 \cdot z$ in it.
