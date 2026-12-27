@@ -622,6 +622,17 @@ fn tau_one_check(
             alone.not_cycles
         );
     }
+    // HPL_TAU_ONE_ALL=<m>: psi on every cell of stem at most m too.
+    if let Some(m) = std::env::var("HPL_TAU_ONE_ALL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        let all = ext::motivic::tau_one::cells_through(&classical, m, max_s + 1);
+        eprintln!("tau = 1: {} cells of stem at most {m}", all.len());
+        seeds.extend(all);
+        seeds.sort_unstable();
+        seeds.dedup();
+    }
     tau_one.extend(&seeds);
     eprintln!(
         "tau = 1: psi on {} cells, {} corrections, carried choices used at {} levels, {} classes \

@@ -1323,6 +1323,27 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
     }
 }
 
+/// Every cell $x \otimes \gamma_K$ of stem at most `max_n` and level at most `max_s`, $x$ a
+/// generator of `f`.
+pub fn cells_through<F: Backbone>(f: &F, max_n: i32, max_s: i32) -> Vec<Gen> {
+    let mut out = Vec::new();
+    for a in 0..=max_s {
+        // 2t - a <= max_n for the cell x (x) 1, and gamma_K adds at least as much degree as level
+        for t in a..=(max_n + a) / 2 {
+            for i in 0..f.num_gens(a, t) as u32 {
+                for l in 0..=max_s - a {
+                    for d in l..=max_n + a + l - 2 * t {
+                        for &k in TauOne::<F, dyn ThetaSource>::koszul(l, d).iter() {
+                            out.push((a, (t, i), k));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Packs an exponent sequence $R$ as [`ThetaSource::theta`] gives it.
 pub fn pack_exponents(r: &[u32]) -> PackedXi {
     pack(r)
