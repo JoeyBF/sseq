@@ -249,6 +249,11 @@ pub struct TauOne<'a, F, T: ?Sized> {
     stuck: bool,
     /// The old values of $\psi$ changed at the level being lifted.
     undo: Vec<(Gen, Option<FpVector>)>,
+    /// The cells of the equations that could not hold at the last level corrected.
+    stuck_cells: Vec<Gen>,
+    /// While correcting again, the cells whose cycles are carried: those below the cells that
+    /// were stuck, or all of them if that did not suffice.
+    allowed: Option<FxHashSet<Gen>>,
     /// The levels corrected again with the free changes carried.
     pub backtracks: usize,
     /// $\Theta$ of the cells seen.
@@ -287,6 +292,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             stuck: false,
             undo: Vec::new(),
             backtracks: 0,
+            stuck_cells: Vec::new(),
+            allowed: None,
             depth: 2,
             classes: FxHashMap::default(),
         }
@@ -577,6 +584,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         // the changes made at each level, to undo
         let mut logs: Vec<Vec<(Gen, Option<FpVector>)>> = vec![Vec::new(); by_level.len()];
         let mut carry_until: Option<usize> = None;
+        let mut replay_from: Option<usize> = None;
         self.carried.clear();
         let mut s = 0;
         while s < by_level.len() {
@@ -600,9 +608,36 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             if s > 0 && !cells.is_empty() {
                 self.stuck = false;
                 self.correct(s as i32, &cells, &by_level[s - 1]);
-                if self.stuck && carry_until.is_none() {
+                // stuck: correct again from depth levels down, carrying the cycles below the stuck
+                // cells, and below those stuck then, until that adds none, then all of them
+                let widen = self.stuck && carry_until.is_some() && self.allowed.is_some();
+                if self.stuck && (carry_until.is_none() || widen) {
                     logs[s] = std::mem::take(&mut self.undo);
-                    let back = s.saturating_sub(self.depth as usize).max(1);
+                    let back = match (widen, replay_from) {
+                        (true, Some(b)) => b,
+                        _ => s.saturating_sub(self.depth as usize).max(1),
+                    };
+                    let mut allowed = self.allowed.take().unwrap_or_default();
+                    let before = allowed.len();
+                    let mut frontier: Vec<Gen> = self.stuck_cells.clone();
+                    for _ in 0..=self.depth {
+                        let mut next = Vec::new();
+                        for g in frontier {
+                            for &(_, y) in self.theta_of(g).iter() {
+                                if allowed.insert(y) {
+                                    next.push(y);
+                                }
+                            }
+                        }
+                        frontier = next;
+                    }
+                    // a widening that adds no cell carries every cycle
+                    if !widen || allowed.len() > before {
+                        self.allowed = Some(allowed);
+                    }
+                    if !widen {
+                        replay_from = Some(back);
+                    }
                     for log in logs[back..=s].iter_mut().rev() {
                         for (g, old) in log.drain(..).rev() {
                             match old {
@@ -641,10 +676,12 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             logs[s] = std::mem::take(&mut self.undo);
             if carry_until.is_some_and(|c| c <= s) {
                 carry_until = None;
+                replay_from = None;
+                self.allowed = None;
                 self.carried.clear();
             }
-            if s > self.depth as usize {
-                logs[s - self.depth as usize - 1] = Vec::new();
+            if s > 2 * self.depth as usize + 1 {
+                logs[s - 2 * self.depth as usize - 2] = Vec::new();
             }
             s += 1;
         }
@@ -710,7 +747,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 by_cell.entry(*y).or_default().push((i, j));
             }
         }
-        let mut rows: Vec<(FpVector, bool)> = Vec::new();
+        let mut rows: Vec<(FpVector, bool, Gen)> = Vec::new();
         for &g in cells {
             let t = gen_degree(&g);
             let rhs = self.psi_theta(g);
@@ -761,15 +798,24 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                     eq.entry(k2).or_insert_with(fresh).0.add_basis_element(i, 1);
                 }
             }
-            rows.extend(eq.into_values());
+            rows.extend(eq.into_values().map(|(m, c)| (m, c, g)));
         }
         let (mut pivots, mut inconsistent) = (Vec::<(usize, FpVector, bool)>::new(), 0);
-        for (mut m, mut c) in rows {
-            for (p, pm, pc) in &pivots {
+        // the cell of the equation each pivot row was made from
+        let mut pivot_cell: Vec<Gen> = Vec::new();
+        self.stuck_cells.clear();
+        for (mut m, mut c, g) in rows {
+            let mut used = Vec::new();
+            for (i, (p, pm, pc)) in pivots.iter().enumerate() {
                 if m.entry(*p) != 0 {
                     m.add(pm, 1);
                     c ^= *pc;
+                    used.push(pivot_cell[i]);
                 }
+            }
+            if m.is_zero() && c {
+                self.stuck_cells.push(g);
+                self.stuck_cells.extend(used);
             }
             match m.first_nonzero() {
                 Some((p, _)) => {
@@ -780,6 +826,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                         }
                     }
                     pivots.push((p, m, c));
+                    pivot_cell.push(g);
                 }
                 None => inconsistent += usize::from(c),
             }
@@ -932,12 +979,23 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             return;
         }
         let users = self.users(cells);
+        let mut counts = [0usize; 5];
         for f in (0..tops.len()).filter(|f| !is_pivot.contains(f)) {
+            counts[0] += 1;
+            if f < u
+                && self
+                    .allowed
+                    .as_ref()
+                    .is_some_and(|a| !a.contains(&unknowns[f].0))
+            {
+                continue;
+            }
             let columns: Vec<usize> = std::iter::once(f)
                 .chain((pivots.iter()).filter(|x| x.1.entry(f) != 0).map(|x| x.0))
                 .collect();
             let age = columns.iter().map(|&i| ages[i]).max().unwrap_or(0) + 1;
             if age > self.depth {
+                counts[1] += 1;
                 continue;
             }
             let top: Change = columns
@@ -948,11 +1006,14 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             let up = self.forced(&users, &top);
             self.seconds[2] += begin.elapsed().as_secs_f64();
             let Some(up) = up else {
+                counts[2] += 1;
                 continue;
             };
             if up.is_empty() {
+                counts[3] += 1;
                 continue;
             }
+            counts[4] += 1;
             let mut whole: Change = columns
                 .iter()
                 .flat_map(|&i| wholes[i].iter().cloned())
@@ -960,6 +1021,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             whole.extend(up.iter().cloned());
             self.carried.push((whole, up, age));
         }
+        eprintln!(
+            "level {s} carrying: {} free, {} too old, {} not lifted, {} moving nothing, {} carried",
+            counts[0], counts[1], counts[2], counts[3], counts[4]
+        );
     }
 
     /// $\Theta^2 g$, as the terms $P(R) y$ with odd coefficient.
