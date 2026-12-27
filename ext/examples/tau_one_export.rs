@@ -112,6 +112,22 @@ fn main() -> anyhow::Result<()> {
         writeln!(f, "{} {} {} {order} {}", c.h, c.t, c.w, rep.join(" "))?;
     }
     f.flush()?;
+    // the terms of D_m, and those with no Q_i, by m
+    let mut stats: Vec<(usize, usize)> = Vec::new();
+    for g in 0..lean.gens.len() {
+        let t = lean.deg[g];
+        for (m, dm) in std::iter::once(&lean.d0[g]).chain(&lean.d[g]).enumerate() {
+            if stats.len() <= m {
+                stats.resize(m + 1, (0, 0));
+            }
+            for &(y, c, _) in dm {
+                let q = k.ac.basis_element(t - lean.deg[y as usize], u32::from(c)).q_part;
+                stats[m].0 += 1;
+                stats[m].1 += usize::from(q == 0);
+            }
+        }
+    }
+    eprintln!("terms of D_m (all, with no Q_i) by m: {stats:?}");
     eprintln!("{} generators", lean.gens.len());
     Ok(())
 }
