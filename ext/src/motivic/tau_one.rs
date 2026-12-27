@@ -254,6 +254,9 @@ pub struct TauOne<'a, F, T: ?Sized> {
     /// While correcting again, the cells whose cycles are carried: those below the cells that
     /// were stuck, or all of them if that did not suffice.
     allowed: Option<FxHashSet<Gen>>,
+    /// How many levels down a replay starts and a carried change lives: [`Self::depth`], doubled
+    /// while that adds no cell to carry.
+    reach: u32,
     /// The levels corrected again with the free changes carried.
     pub backtracks: usize,
     /// $\Theta$ of the cells seen.
@@ -292,6 +295,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             stuck: false,
             undo: Vec::new(),
             backtracks: 0,
+            reach: 2,
             stuck_cells: Vec::new(),
             allowed: None,
             depth: 2,
@@ -541,6 +545,27 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         rhs
     }
 
+    /// Adds to `allowed` the cells within `reach + 1` levels below the stuck cells; the number
+    /// added.
+    fn below_stuck(&mut self, allowed: &mut FxHashSet<Gen>, reach: u32) -> usize {
+        let before = allowed.len();
+        let mut frontier: Vec<Gen> = self.stuck_cells.clone();
+        let mut seen: FxHashSet<Gen> = FxHashSet::default();
+        for _ in 0..=reach {
+            let mut next = Vec::new();
+            for g in frontier {
+                for &(_, y) in self.theta_of(g).iter() {
+                    allowed.insert(y);
+                    if seen.insert(y) {
+                        next.push(y);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        allowed.len() - before
+    }
+
     /// Sets $\psi(g)$, keeping the old value in the undo log.
     fn set_psi(&mut self, g: Gen, v: FpVector) {
         let old = self.psi.insert(g, v);
@@ -585,6 +610,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         let mut logs: Vec<Vec<(Gen, Option<FpVector>)>> = vec![Vec::new(); by_level.len()];
         let mut carry_until: Option<usize> = None;
         let mut replay_from: Option<usize> = None;
+        // the first level whose log is kept
+        let mut kept_from = 1;
         // the last replay: first and last level, and the cells whose cycles it carried
         let mut last_window: Option<(usize, usize, FxHashSet<Gen>)> = None;
         // what was carried into each level of the replays, for a replay starting there
@@ -616,39 +643,37 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 self.stuck = false;
                 self.correct(s as i32, &cells, &by_level[s - 1]);
                 // stuck: correct again from depth levels down, carrying the cycles below the stuck
-                // cells, and below those stuck then, until that adds none, then all of them
+                // cells, and below those stuck then, reaching further down while that adds none
                 let widen = self.stuck && carry_until.is_some() && self.allowed.is_some();
                 if self.stuck && (carry_until.is_none() || widen) {
                     logs[s] = std::mem::take(&mut self.undo);
-                    let back = match (widen, replay_from) {
-                        (true, Some(b)) => b,
-                        _ => s.saturating_sub(self.depth as usize).max(1),
-                    };
+                    if !widen {
+                        self.reach = self.depth;
+                    }
                     let mut allowed = self.allowed.take().unwrap_or_default();
+                    let mut added = self.below_stuck(&mut allowed, self.reach);
+                    // nothing new below the stuck cells: reach further down, then carry all
+                    let mut all = false;
+                    while widen && added == 0 && !all {
+                        if self.reach < 4 * self.depth {
+                            self.reach *= 2;
+                            added = self.below_stuck(&mut allowed, self.reach);
+                        } else {
+                            all = true;
+                        }
+                    }
+                    let mut back = s.saturating_sub(self.reach as usize).max(1);
+                    if widen {
+                        back = back.min(replay_from.unwrap_or(back));
+                    }
+                    // no further down than the logs kept
+                    back = back.max(kept_from);
                     // a replay starting inside the last one starts from what that one carried there
                     if let Some((_, _, cells)) = last_window.as_ref().filter(|w| back <= w.1) {
                         allowed.extend(cells.iter().copied());
                     }
-                    let before = allowed.len();
-                    let mut frontier: Vec<Gen> = self.stuck_cells.clone();
-                    for _ in 0..=self.depth {
-                        let mut next = Vec::new();
-                        for g in frontier {
-                            for &(_, y) in self.theta_of(g).iter() {
-                                if allowed.insert(y) {
-                                    next.push(y);
-                                }
-                            }
-                        }
-                        frontier = next;
-                    }
-                    // a widening that adds no cell carries every cycle
-                    if !widen || allowed.len() > before {
-                        self.allowed = Some(allowed);
-                    }
-                    if !widen {
-                        replay_from = Some(back);
-                    }
+                    self.allowed = (!all).then_some(allowed);
+                    replay_from = Some(back);
                     for log in logs[back..=s].iter_mut().rev() {
                         for (g, old) in log.drain(..).rev() {
                             match old {
@@ -659,7 +684,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                     }
                     self.backtracks += 1;
                     self.carried = carried_at.get(&back).cloned().unwrap_or_default();
-                    carry_until = Some(s + self.depth as usize);
+                    carry_until = Some(s + self.reach as usize);
                     s = back;
                     continue;
                 }
@@ -692,8 +717,9 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 self.carried.clear();
             }
             // the logs a replay can reach: depth levels down
-            let keep = s.saturating_sub(self.depth as usize).saturating_sub(1);
+            let keep = s.saturating_sub(5 * self.depth as usize).saturating_sub(1);
             carried_at.retain(|&l, _| l >= keep);
+            kept_from = kept_from.max(keep);
             for log in &mut logs[..keep] {
                 if !log.is_empty() {
                     *log = Vec::new();
@@ -1010,7 +1036,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 .chain((pivots.iter()).filter(|x| x.1.entry(f) != 0).map(|x| x.0))
                 .collect();
             let age = columns.iter().map(|&i| ages[i]).max().unwrap_or(0) + 1;
-            if age > self.depth {
+            if age > self.reach {
                 counts[1] += 1;
                 continue;
             }
