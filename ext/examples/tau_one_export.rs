@@ -23,6 +23,9 @@ use ext::{
 /// - `phi_b.txt`: `s t z g r_1,r_2,..` for each term $P(R) g$ of that comparison with no $Q_i$;
 /// - `classes.txt`: `h t w order g_1 g_2 ..` for each class of $\mathrm{Ext}_{A_\mathbb{C}}$, with
 ///   the generators of its cocycle (`free` for a $\tau$-free class);
+/// - `koszul.txt`: `g y r_1,r_2,..` for each term of $D g$ on a generator $g$ with $a = 0$, its
+///   coefficient $Q(E) P(R')$ written as the classical $Sq(R)$, $R = E + 2R'$, that it is at
+///   $\tau = 1$;
 /// - `hj.txt`: `i j c:e ..` for each $\tau$-free class $i$ (its line in `classes.txt`) and each
 ///   $h_j$ in range, with $h_j \cdot i = \sum \tau^e c$ (classes $c$ by line).
 fn main() -> anyhow::Result<()> {
@@ -112,6 +115,26 @@ fn main() -> anyhow::Result<()> {
         let order = c.order.map_or("free".to_string(), |o| o.to_string());
         let rep: Vec<String> = c.rep.iter().map(u32::to_string).collect();
         writeln!(f, "{} {} {} {order} {}", c.h, c.t, c.w, rep.join(" "))?;
+    }
+    f.flush()?;
+    let mut f = file("koszul.txt")?;
+    for g in (0..lean.gens.len()).filter(|&g| lean.gens[g].0 == 0) {
+        let t = lean.deg[g];
+        for &(y, c, _) in lean.d[g].iter().flatten().chain(&lean.d0[g]) {
+            let m = k.ac.basis_element(t - lean.deg[y as usize], u32::from(c));
+            let len = m.p_part.len().max(32 - m.q_part.leading_zeros() as usize);
+            let r: Vec<String> = (0..len)
+                .map(|j| {
+                    let p = if j < m.p_part.len() {
+                        m.p_part.get(j)
+                    } else {
+                        0
+                    };
+                    ((m.q_part >> j & 1) + 2 * p).to_string()
+                })
+                .collect();
+            writeln!(f, "{g} {y} {}", r.join(","))?;
+        }
     }
     f.flush()?;
     // h_j y on the cochains: the terms of D whose coefficient is the indecomposable of h_j, which
