@@ -1375,6 +1375,28 @@ fn lin_ring<'a, 'b>(
     Ok(ring)
 }
 
+/// The size a part of a round of saved chain maps is cut at, below the 4 GiB a stored element can
+/// hold; a single map larger than this has a part to itself.
+const ROUND_PART_BYTES: usize = 1 << 30;
+
+/// Reads into `saved` the chain maps of one part of a round, each a name and its bytes, both
+/// prefixed by their lengths.
+fn read_part(saved: &mut FxHashMap<String, Vec<u8>>, mut r: &[u8]) -> anyhow::Result<()> {
+    while !r.is_empty() {
+        let mut chunk = || -> anyhow::Result<Vec<u8>> {
+            let (len, rest) = r.split_at(4);
+            let len = u32::from_le_bytes(len.try_into()?) as usize;
+            let (chunk, rest) = rest.split_at(len);
+            r = rest;
+            Ok(chunk.to_vec())
+        };
+        let name = String::from_utf8(chunk()?)?;
+        let map = chunk()?;
+        saved.insert(name, map);
+    }
+    Ok(())
+}
+
 /// $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ as an algebra for [`Lin`], graded by stem, filtration
 /// and weight: its basis in a degree is the elements of $E_1$ there, which share their filtration,
 /// weight and level; the products by the $h_j$ are read off the tower export, and the chain maps
@@ -1394,9 +1416,11 @@ struct CtauProducts<'a, 'b> {
     maps: Vec<CtauMap>,
     /// The number of times a map was lifted over a larger corner.
     extended: usize,
-    /// Where the maps are saved: [`SaveKind::ChainMap`] at the bidegree `(round, 0)` holds the maps
-    /// lifted further in that round of [`YonedaProducts::lift`], each written whole, so that the
-    /// last round holding a map has all of it. A store is written by one run at a time.
+    /// Where the maps are saved: [`SaveKind::ChainMap`] at the bidegrees `(round, part)` holds the
+    /// maps lifted further in that round of [`YonedaProducts::lift`], each written whole into one
+    /// part, so that the last round holding a map has all of it. A round is cut into parts of about
+    /// [`ROUND_PART_BYTES`], since a stored element holds less than 4 GiB. A store is written by
+    /// one run at a time.
     store: Option<ZarrSaveStore>,
     /// The rounds written, the maps found in them by name, and the number of maps read.
     rounds: i32,
@@ -1428,19 +1452,12 @@ impl<'a, 'b> CtauProducts<'a, 'b> {
         let Some(store) = &self.store else {
             return Ok(());
         };
-        while let Some(data) = store.read(SaveKind::ChainMap, Bidegree::n_s(self.rounds, 0))? {
-            let mut r = &data[..];
-            while !r.is_empty() {
-                let mut chunk = || -> anyhow::Result<Vec<u8>> {
-                    let (len, rest) = r.split_at(4);
-                    let len = u32::from_le_bytes(len.try_into()?) as usize;
-                    let (chunk, rest) = rest.split_at(len);
-                    r = rest;
-                    Ok(chunk.to_vec())
-                };
-                let name = String::from_utf8(chunk()?)?;
-                let map = chunk()?;
-                self.saved.insert(name, map);
+        let part = |round, part| store.read(SaveKind::ChainMap, Bidegree::n_s(round, part));
+        while part(self.rounds, 0)?.is_some() {
+            let mut parts = 0;
+            while let Some(data) = part(self.rounds, parts)? {
+                parts += 1;
+                read_part(&mut self.saved, &data)?;
             }
             self.rounds += 1;
         }
@@ -1657,17 +1674,29 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
         .collect();
         let done = done?;
         self.loaded += done.iter().filter(|d| d.0).count();
-        let mut round = Vec::new();
+        let mut parts = vec![Vec::new()];
         for (name, bytes) in done.into_iter().filter_map(|d| d.1) {
+            let part = parts.last_mut().unwrap();
+            if !part.is_empty() && part.len() + name.len() + bytes.len() + 8 > ROUND_PART_BYTES {
+                parts.push(Vec::new());
+            }
+            let part = parts.last_mut().unwrap();
             for chunk in [name.as_bytes(), &bytes] {
-                round.extend((chunk.len() as u32).to_le_bytes());
-                round.extend(chunk);
+                let len = u32::try_from(chunk.len()).context("a chain map of 4 GiB or more")?;
+                part.extend(len.to_le_bytes());
+                part.extend(chunk);
             }
         }
         if let Some(store) = &self.store
-            && !round.is_empty()
+            && !parts[0].is_empty()
         {
-            store.write(SaveKind::ChainMap, Bidegree::n_s(self.rounds, 0), &round)?;
+            for (i, part) in parts.iter().enumerate() {
+                store.write(
+                    SaveKind::ChainMap,
+                    Bidegree::n_s(self.rounds, i as i32),
+                    part,
+                )?;
+            }
             self.rounds += 1;
         }
         Ok(())
