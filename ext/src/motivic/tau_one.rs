@@ -176,6 +176,16 @@ enum Over {
 /// A change of $\psi$ on some cells.
 type Change = Vec<(Gen, FpVector)>;
 
+/// A free change of $\psi$ carried up from lower levels: a sum of changes, each shared by the
+/// changes summing it, on every level; its own change on the top level, the last of them; and how
+/// many levels it has been carried.
+#[derive(Clone)]
+struct Carried {
+    whole: Arc<[Arc<Change>]>,
+    top: Arc<Change>,
+    age: u32,
+}
+
 /// The basis of $(X \otimes F_s)_t$: where each generator's block starts and its degree in $X$.
 struct Space {
     blocks: FxHashMap<(i32, u32), (usize, i32)>,
@@ -259,7 +269,7 @@ pub struct TauOne<'a, F, T: ?Sized> {
     pub carried_used: usize,
     /// The changes left free below the last level corrected, each on every level and on its top
     /// level.
-    carried: Vec<(Change, Change, u32)>,
+    carried: Vec<Carried>,
     /// The most levels a free change is carried up: more cancels more classes and costs a lift
     /// per change and level.
     pub depth: u32,
@@ -532,6 +542,29 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         out
     }
 
+    /// The approximate sizes in GB of the largest stores: sections, classes, psi, carried, Theta.
+    pub fn sizes(&self) -> [f64; 5] {
+        let v = |x: &FpVector| (x.len() / 8 + 24) as f64;
+        let red = |r: &Reduction| r.rows.iter().map(|(a, b)| v(a) + v(b)).sum::<f64>();
+        let change = |c: &Change| c.iter().map(|(_, x)| v(x) + 40.0).sum::<f64>();
+        let mut seen = FxHashSet::default();
+        let gb = 1e-9;
+        [
+            self.sections.values().map(red).sum::<f64>() * gb,
+            self.classes.values().map(|c| red(&c.0)).sum::<f64>() * gb,
+            self.psi.values().map(|x| v(x) + 40.0).sum::<f64>() * gb,
+            (self.carried.iter().flat_map(|c| c.whole.iter()))
+                .filter(|p| seen.insert(Arc::as_ptr(p)))
+                .map(|p| change(p))
+                .sum::<f64>()
+                * gb,
+            (self.theta_memo.values())
+                .map(|t| (t.len() * std::mem::size_of::<(PackedXi, Gen)>()) as f64)
+                .sum::<f64>()
+                * gb,
+        ]
+    }
+
     /// [`Self::koszul`], computed once.
     fn koszul_cells(&mut self, s: i32, t: i32) -> Arc<[QMono]> {
         let ks = self
@@ -656,7 +689,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         // the last replay: first and last level, and the cells whose cycles it carried
         let mut last_window: Option<(usize, usize, FxHashSet<Gen>)> = None;
         // what was carried into each level of the replays, for a replay starting there
-        let mut carried_at: FxHashMap<usize, Vec<(Change, Change, u32)>> = FxHashMap::default();
+        let mut carried_at: FxHashMap<usize, Vec<Carried>> = FxHashMap::default();
         self.carried.clear();
         let mut s = 0;
         while s < by_level.len() {
@@ -688,6 +721,24 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 let widen = self.stuck && carry_until.is_some() && self.allowed.is_some();
                 if self.stuck && (carry_until.is_none() || widen) {
                     logs[s] = std::mem::take(&mut self.undo);
+                    if std::env::var_os("TAU_ONE_SIZES").is_some() {
+                        let logs_gb: f64 = (logs.iter().flatten())
+                            .map(|(_, x)| x.as_ref().map_or(0, |x| x.len() / 8 + 64) as f64)
+                            .sum::<f64>()
+                            * 1e-9;
+                        let mut seen = FxHashSet::default();
+                        let at_gb: f64 = (carried_at.values().flatten())
+                            .flat_map(|c| c.whole.iter())
+                            .filter(|p| seen.insert(Arc::as_ptr(p)))
+                            .flat_map(|p| p.iter())
+                            .map(|(_, x)| (x.len() / 8 + 64) as f64)
+                            .sum::<f64>()
+                            * 1e-9;
+                        eprintln!(
+                            "level {s} sizes (GB): sections, classes, psi, carried, theta {:.2?}; logs {logs_gb:.2}, carried at {at_gb:.2}",
+                            self.sizes()
+                        );
+                    }
                     if !widen {
                         self.reach = self.depth;
                     }
@@ -816,7 +867,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         s: i32,
         cells: &[Gen],
         cycles: &[(Gen, QMono)],
-        carried: &[Change],
+        carried: &[Arc<Change>],
     ) -> (Vec<(usize, Vec<usize>, bool)>, usize) {
         let width = cycles.len() + carried.len();
         let not_cycles = self.not_cycles;
@@ -862,7 +913,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         s: i32,
         cells: &[Gen],
         cycles: &[(Gen, QMono)],
-        carried: &[Change],
+        carried: &[Arc<Change>],
     ) -> Vec<(FpVector, bool, Gen)> {
         let width = cycles.len() + carried.len();
         let mut koszul_on: FxHashMap<Gen, Vec<(usize, QMono)>> = FxHashMap::default();
@@ -1089,12 +1140,13 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         }
         let u = unknowns.len();
         // each column: its change on level s - 1, and on every level
-        let mut tops: Vec<Change> = (unknowns.iter())
-            .map(|&(c, k)| vec![(c, self.iota(k))])
+        let mut tops: Vec<Arc<Change>> = (unknowns.iter())
+            .map(|&(c, k)| Arc::new(vec![(c, self.iota(k))]))
             .collect();
-        let mut wholes: Vec<Change> = tops.clone();
+        let mut wholes: Vec<Arc<[Arc<Change>]>> =
+            tops.iter().map(|t| Arc::from([Arc::clone(t)])).collect();
         let mut ages = vec![0; u];
-        for (whole, top, age) in carried {
+        for Carried { whole, top, age } in carried {
             tops.push(top);
             wholes.push(whole);
             ages.push(age);
@@ -1138,8 +1190,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             } else {
                 self.carried_used += 1;
             }
-            for (y, v) in wholes[i].clone() {
-                self.add_psi(y, &v);
+            for part in wholes[i].iter() {
+                for (y, v) in part.iter() {
+                    self.add_psi(*y, v);
+                }
             }
         }
         // the free changes, each a free column with the pivots it moves, carried if they move
@@ -1204,12 +1258,16 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 continue;
             }
             counts[4] += 1;
-            let mut whole: Change = columns
-                .iter()
+            let up = Arc::new(up);
+            let mut whole: Vec<Arc<Change>> = (columns.iter())
                 .flat_map(|&i| wholes[i].iter().cloned())
                 .collect();
-            whole.extend(up.iter().cloned());
-            self.carried.push((whole, up, age));
+            whole.push(Arc::clone(&up));
+            self.carried.push(Carried {
+                whole: whole.into(),
+                top: up,
+                age,
+            });
         }
         eprintln!(
             "level {s} carrying: {} free, {} too old, {} not lifted, {} moving nothing, {} carried",
