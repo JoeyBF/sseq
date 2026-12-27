@@ -873,36 +873,51 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         let width = cycles.len() + carried.len();
         let not_cycles = self.not_cycles;
         let rows = self.level_rows(s, cells, cycles, carried);
+        // the changes some equation is on, in order: the others are free and move no pivot
+        let mut used = vec![false; width];
+        for (m, _, _) in &rows {
+            for (l, _) in m.iter_nonzero() {
+                used[l] = true;
+            }
+        }
+        let columns: Vec<usize> = (0..width).filter(|&l| used[l]).collect();
+        let mut local = vec![usize::MAX; width];
+        for (i, &l) in columns.iter().enumerate() {
+            local[l] = i;
+        }
+        let n = columns.len();
         // reduced with the values as a last column, which is a pivot if some equation cannot hold
         let rows: Vec<FpVector> = (rows.into_iter())
+            .filter(|(m, c, _)| *c || !m.is_zero())
             .map(|(m, c, _)| {
-                let mut v = FpVector::new(TWO, width + 1);
+                let mut v = FpVector::new(TWO, n + 1);
                 for (l, _) in m.iter_nonzero() {
-                    v.add_basis_element(l, 1);
+                    v.add_basis_element(local[l], 1);
                 }
                 if c {
-                    v.add_basis_element(width, 1);
+                    v.add_basis_element(n, 1);
                 }
                 v
             })
             .collect();
-        let mut matrix = Matrix::from_rows(TWO, rows, width + 1);
+        let mut matrix = Matrix::from_rows(TWO, rows, n + 1);
         matrix.row_reduce();
-        if matrix.pivots()[width] >= 0 {
+        if matrix.pivots()[n] >= 0 {
             drop(matrix);
             self.not_cycles = not_cycles;
             let rows = self.level_rows(s, cells, cycles, carried);
             return self.eliminate_tracked(rows);
         }
         self.stuck_cells.clear();
-        let pivots = (0..width)
+        let pivots = (0..n)
             .filter_map(|p| {
                 let r = usize::try_from(matrix.pivots()[p]).ok()?;
                 let row = matrix.row(r);
                 let rest = (row.iter_nonzero())
                     .map(|(l, _)| l)
-                    .filter(|&l| l != p && l < width);
-                Some((p, rest.collect(), row.entry(width) != 0))
+                    .filter(|&l| l != p && l < n)
+                    .map(|l| columns[l]);
+                Some((columns[p], rest.collect(), row.entry(n) != 0))
             })
             .collect();
         (pivots, 0)
