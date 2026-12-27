@@ -3,8 +3,9 @@
 use std::{io::Write, path::PathBuf};
 
 use ext::{
+    ctau::pack,
     ctau::unpack,
-    koszul_lift::{Build, KoszulLift},
+    koszul_lift::{Build, D1Source, KoszulLift},
     motivic_products::Ktilde,
     motivic_sphere::{SavedBackbone, TauExt},
     tau_lift::Backbone,
@@ -37,10 +38,8 @@ fn main() -> anyhow::Result<()> {
     let (box_n, max_h) = (max_n + 3, max_n + 2);
     let max_t = box_n + max_h + 1;
     let max_s = max_n + 1;
-    let lean = {
-        let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
-        KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean()
-    };
+    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
+    let lean = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean();
     let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
     let file = |name: &str| -> anyhow::Result<_> {
         Ok(std::io::BufWriter::new(std::fs::File::create(
@@ -189,6 +188,102 @@ fn main() -> anyhow::Result<()> {
         }
     }
     f.flush()?;
+    // D with no Q_i on x (x) gamma_K against its untwisting from D(x (x) 1): each term
+    // tau^e P(R) (x' (x) gamma_L) gives P(R_1) (x' (x) gamma_L gamma_K') for each split
+    // R = R_1 + R_2 and each gamma_K' in chi(P(R_2)) gamma_K
+    let source = D1Source::new(&bb, max_h, max_t);
+    let q_free = |g: usize| -> Vec<(Vec<u32>, u32, u8)> {
+        let t = lean.deg[g];
+        let mut v: Vec<(Vec<u32>, u32, u8)> = (lean.d[g].iter().flatten().chain(&lean.d0[g]))
+            .filter_map(|&(y, c, e)| {
+                let m = k.ac.basis_element(t - lean.deg[y as usize], u32::from(c));
+                if m.q_part != 0 {
+                    return None;
+                }
+                let mut r: Vec<u32> = (0..m.p_part.len()).map(|i| m.p_part.get(i)).collect();
+                while r.last() == Some(&0) {
+                    r.pop();
+                }
+                Some((r, y, e))
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup_by(|a, b| a == b);
+        v
+    };
+    let (mut same, mut differ, mut missing) = (0, 0, 0);
+    for g in 0..lean.gens.len() {
+        let (a, x, kk) = lean.gens[g];
+        if kk.iter().all(|&x| x == 0) {
+            continue;
+        }
+        let Some(&g0) = lean.id.get(&(a, x, Default::default())) else {
+            missing += 1;
+            continue;
+        };
+        let mut predicted: std::collections::BTreeMap<(Vec<u32>, u32, u8), u8> = Default::default();
+        let mut complete = true;
+        for (r, y, e) in q_free(g0 as usize) {
+            let (ya, yx, l) = lean.gens[y as usize];
+            // every R_1 <= R entrywise
+            let mut r1 = vec![0u32; r.len()];
+            loop {
+                let r2: Vec<u32> = r.iter().zip(&r1).map(|(a, b)| a - b).collect();
+                for k2 in source.act(pack(r2.iter().copied()), kk).iter() {
+                    let mut m = l;
+                    let mut odd = true;
+                    for j in 0..m.len() {
+                        odd &= m[j] & k2[j] == 0;
+                        m[j] += k2[j];
+                    }
+                    if !odd {
+                        continue;
+                    }
+                    let Some(&y2) = lean.id.get(&(ya, yx, m)) else {
+                        complete = false;
+                        continue;
+                    };
+                    let mut key = r1.clone();
+                    while key.last() == Some(&0) {
+                        key.pop();
+                    }
+                    *predicted.entry((key, y2, e)).or_default() ^= 1;
+                }
+                // next R_1
+                let mut i = 0;
+                while i < r1.len() && r1[i] == r[i] {
+                    r1[i] = 0;
+                    i += 1;
+                }
+                if i == r1.len() {
+                    break;
+                }
+                r1[i] += 1;
+            }
+        }
+        let predicted: Vec<_> = predicted
+            .into_iter()
+            .filter(|x| x.1 == 1)
+            .map(|x| x.0)
+            .collect();
+        if !complete {
+            missing += 1;
+        } else if predicted == q_free(g) {
+            same += 1;
+        } else {
+            differ += 1;
+            if differ <= 3 {
+                eprintln!(
+                    "cell {g} {:?}: predicted {predicted:?}, actual {:?}",
+                    lean.gens[g],
+                    q_free(g)
+                );
+            }
+        }
+    }
+    eprintln!(
+        "untwisted D with no Q_i: {same} cells agree, {differ} differ, {missing} reach past the box"
+    );
     // the terms of D_m, and those with no Q_i, by m
     let mut stats: Vec<(usize, usize)> = Vec::new();
     for g in 0..lean.gens.len() {
