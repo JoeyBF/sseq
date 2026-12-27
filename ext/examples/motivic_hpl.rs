@@ -408,8 +408,10 @@ fn main() -> anyhow::Result<()> {
                         &options, &elements, &complex, &homology, &need, &products, &chosen,
                         &mut table,
                     )?;
-                    table.finish(&options.out)?;
-                    free_products(&options, &complex, &homology, &products, &chosen, &elements)?;
+                    free_products(
+                        &options, &complex, &homology, &products, &chosen, &elements, &mut table,
+                    )?;
+                    table.finish(&options)?;
                     eprintln!(
                         "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
                         factors.len(),
@@ -458,8 +460,10 @@ fn main() -> anyhow::Result<()> {
                     bockstein_products(
                         &options, &elements, &complex, &homology, &need, &mul, &chosen, &mut table,
                     )?;
-                    table.finish(&options.out)?;
-                    free_products(&options, &complex, &homology, &mul, &chosen, &elements)?;
+                    free_products(
+                        &options, &complex, &homology, &mul, &chosen, &elements, &mut table,
+                    )?;
+                    table.finish(&options)?;
                     let (bytes, terms) = (mul.chains.values())
                         .map(|m| m.footprint())
                         .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
@@ -1068,6 +1072,11 @@ const STORE_VERSION: u32 = 1;
 
 /// The highest stem and filtration of the differentials in [`resolution_fingerprint`].
 const FINGERPRINT_STEM: i32 = 20;
+
+/// The filtration beyond the stem that [`ProductTable`] stores: every stem but 0 has nothing
+/// beyond it, and the tower of $h_0$ in stem 0, which reaches as far as the run, is cut where every
+/// store reaches, a store being through stem [`FINGERPRINT_STEM`] at least.
+const STORE_EXCESS: i32 = FINGERPRINT_STEM + 2;
 const FINGERPRINT_S: i32 = 4;
 
 /// The sources of the method the products store is made by, which [`code_fingerprint`] hashes.
@@ -1222,6 +1231,19 @@ fn write_maps(options: &Options, ring: &Lin<3, CtauProducts>) -> anyhow::Result<
 /// The ring $\mathrm{Ext}$ over $A_\mathbb{C}/\tau$ by Lin's method through the stem past those
 /// of `options`, checked against [`Multiplier`] on the products by the generators that are not read
 /// off, for the elements of up to `HPL_LIN_CHECK` degrees each.
+/// Where the products are kept: HPL_STORE, by default `products.zarr` in the output directory;
+/// none with HPL_LIN=0, whose [`Multiplier`] keeps nothing.
+fn products_store(options: &Options) -> Option<PathBuf> {
+    if std::env::var("HPL_LIN").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    Some(
+        std::env::var("HPL_STORE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| options.out.join("products.zarr")),
+    )
+}
+
 fn lin_ring<'a, 'b>(
     options: &Options,
     (elements, ext, q, bb): (
@@ -1236,10 +1258,7 @@ fn lin_ring<'a, 'b>(
     h: &'a [FxHashMap<Tower, Vec<Tower>>],
 ) -> anyhow::Result<Lin<3, CtauProducts<'a, 'b>>> {
     let begin = Instant::now();
-    // the maps are kept in HPL_STORE, by default products.zarr in the output directory
-    let path = std::env::var("HPL_STORE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| options.out.join("products.zarr"));
+    let path = products_store(options).context("Lin's ring keeps a store")?;
     let store = ZarrSaveStore::create(&path)?;
     bind_store(options, sections, &store)?;
     let mut products = CtauProducts::new(
@@ -1774,6 +1793,17 @@ struct ProductTable {
     complement: BTreeMap<(i32, i32, i32), BTreeSet<usize>>,
     /// `products.csv`.
     out: std::io::BufWriter<std::fs::File>,
+    /// Each class as `(n, s, w, i)`, the `i`-th class of its tridegree by number, which names it
+    /// the same in every run.
+    names: Vec<(i32, i32, i32, u32)>,
+    /// The stems stored: through the stem of the run.
+    max_n: i32,
+    /// The lines of the table by the stem they are about, for the store: `c,s,w,i,order` for a
+    /// class, `t,s,w,index,source` for the basis, `i,s,w,index` for
+    /// `h1_indecomposables.csv`, `p,factor,n,s,w,index,product` for a product on the kernel of
+    /// $\tau$ and `f,factor,class,exact,product` for one of [`free_products`], each with the
+    /// classes named as `n.s.w.i`, a product under the stem it lands in.
+    lines: BTreeMap<i32, Vec<String>>,
 }
 
 impl ProductTable {
@@ -1789,6 +1819,9 @@ impl ProductTable {
                 options.out.join(name),
             )?))
         };
+        let mut lines: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        let mut count: FxHashMap<(i32, i32, i32), u32> = FxHashMap::default();
+        let mut names = Vec::with_capacity(homology.classes.len());
         let mut w = file("classes.csv")?;
         writeln!(w, "id,n,s,w,order,cell")?;
         for (id, c) in homology.classes.iter().enumerate() {
@@ -1798,6 +1831,12 @@ impl ProductTable {
                 (None, p) => format!(">{p}"),
             };
             writeln!(w, "{id},{},{},{},{order},{}", c.n(), c.h, c.w, c.cell)?;
+            let i = count.entry((c.n(), c.h, c.w)).or_default();
+            names.push((c.n(), c.h, c.w, *i));
+            if Self::stored(options.max_n, c.n(), c.h) {
+                (lines.entry(c.n()).or_default()).push(format!("c,{},{},{i},{order}", c.h, c.w));
+            }
+            *i += 1;
         }
         w.flush()?;
         let mut basis = torsion_basis(complex, homology, need);
@@ -1812,16 +1851,98 @@ impl ProductTable {
         w.flush()?;
         let mut out = file("products.csv")?;
         writeln!(out, "factor,n,s,w,index,product")?;
-        Ok(Self {
+        let mut table = Self {
             basis,
             h1: FxHashMap::default(),
             complement: BTreeMap::new(),
             out,
-        })
+            names,
+            max_n: options.max_n,
+            lines,
+        };
+        let basis: Vec<_> = (table.basis.iter())
+            .flat_map(|(&(n, s, w), vs)| {
+                vs.iter()
+                    .enumerate()
+                    .map(move |(i, v)| ((n, s, w), i, v.clone()))
+            })
+            .collect();
+        for ((n, s, w), i, v) in basis {
+            let v = table.named(&v);
+            table.line(n, s, format!("t,{s},{w},{i},{v}"));
+        }
+        Ok(table)
     }
 
-    /// Flushes `products.csv` and writes `h1_indecomposables.csv` into the directory `out`.
-    fn finish(mut self, out: &Path) -> anyhow::Result<()> {
+    /// Whether the tridegrees of stem `n` and filtration `s` are stored by a run through stem
+    /// `max_n`.
+    fn stored(max_n: i32, n: i32, s: i32) -> bool {
+        n <= max_n && s <= n + STORE_EXCESS
+    }
+
+    /// Keeps `line` for the store under stem `n`, if stem `n` and filtration `s` are stored.
+    fn line(&mut self, n: i32, s: i32, line: String) {
+        if Self::stored(self.max_n, n, s) {
+            self.lines.entry(n).or_default().push(line);
+        }
+    }
+
+    /// A vector with its classes named as `n.s.w.i`.
+    fn named(&self, v: &TauVector) -> String {
+        let terms: Vec<String> = (v.iter())
+            .map(|&(c, e)| {
+                let (n, s, w, i) = self.names[c as usize];
+                format!("{n}.{s}.{w}.{i}^{e}")
+            })
+            .collect();
+        terms.join(" ")
+    }
+
+    /// The name of class `c` as `n.s.w.i`.
+    fn name(&self, c: u32) -> String {
+        let (n, s, w, i) = self.names[c as usize];
+        format!("{n}.{s}.{w}.{i}")
+    }
+
+    /// The stem and filtration a nonzero vector lies in.
+    fn target(&self, v: &TauVector) -> (i32, i32) {
+        let (n, s, _, _) = self.names[v[0].0 as usize];
+        (n, s)
+    }
+
+    /// Writes the table of each stem stored to `store` as [`SaveKind::MotivicTable`], its lines
+    /// sorted; a stem already there must be as this run found it, which makes extending a store
+    /// check every stem it recomputes.
+    fn store(&self, store: &ZarrSaveStore) -> anyhow::Result<(usize, usize)> {
+        let (mut written, mut checked) = (0, 0);
+        for n in 0..=self.max_n {
+            let mut lines = self.lines.get(&n).cloned().unwrap_or_default();
+            lines.sort_unstable();
+            let mut data = lines.join("\n").into_bytes();
+            data.push(b'\n');
+            let at = Bidegree::n_s(n, 0);
+            match store.read(SaveKind::MotivicTable, at)? {
+                Some(old) => {
+                    anyhow::ensure!(
+                        old == data,
+                        "stem {n} of the motivic table in {:?} differs from this run's",
+                        store.path()
+                    );
+                    checked += 1;
+                }
+                None => {
+                    store.write(SaveKind::MotivicTable, at, &data)?;
+                    written += 1;
+                }
+            }
+        }
+        Ok((written, checked))
+    }
+
+    /// Flushes `products.csv`, writes `h1_indecomposables.csv` into the output directory, and the
+    /// table to the store of the products.
+    fn finish(mut self, options: &Options) -> anyhow::Result<()> {
+        let out = &options.out;
         self.out.flush()?;
         let tris: Vec<_> = self.basis.keys().copied().collect();
         let mut w =
@@ -1830,9 +1951,19 @@ impl ProductTable {
         for (n, s, wt) in tris {
             for i in self.complement((n, s, wt)) {
                 writeln!(w, "{n},{s},{wt},{i}")?;
+                self.line(n, s, format!("i,{s},{wt},{i}"));
             }
         }
         w.flush()?;
+        // the store of the products, if the run keeps one
+        if let Some(path) = products_store(options) {
+            let store = ZarrSaveStore::create(&path)?.subgroup("motivic")?;
+            let (written, checked) = self.store(&store)?;
+            eprintln!(
+                "motivic table: {written} stems written to the store, {checked} found there as \
+                 this run has them"
+            );
+        }
         Ok(())
     }
 
@@ -1905,6 +2036,18 @@ impl ProductTable {
                 "{factor},{n},{s},{w},{index},{}",
                 Self::show(product)
             )?;
+            let factor = match factor.strip_prefix('#') {
+                Some(c) => self.name(c.parse()?),
+                None => factor.to_string(),
+            };
+            let index = if same {
+                i.to_string()
+            } else {
+                format!("-1 {}", self.named(source))
+            };
+            let (tn, ts) = self.target(product);
+            let line = format!("p,{factor},{n},{s},{w},{index},{}", self.named(product));
+            self.line(tn, ts, line);
         }
         Ok(())
     }
@@ -2041,6 +2184,7 @@ fn free_products(
     mul: &impl Products,
     factors: &[&Factor],
     elements: &Elements,
+    table: &mut ProductTable,
 ) -> anyhow::Result<()> {
     use maybe_rayon::prelude::*;
     let is_free = |c: &TauClass| c.order.is_none() && c.known == u32::MAX;
@@ -2113,6 +2257,15 @@ fn free_products(
         }
         nonzero += 1;
         writeln!(w, "{g},{y},{},{}", u8::from(e), ProductTable::show(&v))?;
+        let (tn, ts) = table.target(&v);
+        let line = format!(
+            "f,{},{},{},{}",
+            table.name(g),
+            table.name(y),
+            u8::from(e),
+            table.named(&v)
+        );
+        table.line(tn, ts, line);
     }
     w.flush()?;
     eprintln!(

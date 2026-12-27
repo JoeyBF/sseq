@@ -1522,6 +1522,8 @@ pub enum SaveKind {
     NassauQi,
     /// A window of stems decided by [`crate::ext_algebra::lin::Lin`], at `(window, 0)`.
     LinWindow,
+    /// The motivic products landing in one stem, at `(stem, 0)`.
+    MotivicTable,
 }
 
 impl SaveKind {
@@ -1539,6 +1541,7 @@ impl SaveKind {
             Self::NassauDifferential => "nassau_differential",
             Self::NassauQi => "nassau_qi",
             Self::LinWindow => "lin_window",
+            Self::MotivicTable => "motivic_table",
         }
     }
 
