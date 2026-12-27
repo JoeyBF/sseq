@@ -408,7 +408,7 @@ fn main() -> anyhow::Result<()> {
                         &options, &elements, &complex, &homology, &need, &products, &chosen,
                         &mut table,
                     )?;
-                    table.finish()?;
+                    table.finish(&options.out)?;
                     eprintln!(
                         "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
                         factors.len(),
@@ -457,7 +457,7 @@ fn main() -> anyhow::Result<()> {
                     bockstein_products(
                         &options, &elements, &complex, &homology, &need, &mul, &chosen, &mut table,
                     )?;
-                    table.finish()?;
+                    table.finish(&options.out)?;
                     let (bytes, terms) = (mul.chains.values())
                         .map(|m| m.footprint())
                         .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
@@ -1756,9 +1756,20 @@ fn torsion_basis(
 /// the source, its index in the basis, or `-1` with the source written in place of the index
 /// where the elements read for this factor reduce to another basis, and the product; products
 /// that vanish are not written. A vector is written as `c^e` separated by spaces.
+///
+/// Most of the kernel of $\tau$ is in the image of $h_1$, so the table is written modulo it:
+/// `h1` is written on the whole basis, and every other factor $g$ only on the indices of
+/// `h1_indecomposables.csv` (`n,s,w,index`), those basis vectors that span a complement of the
+/// image of $h_1$; the rest follow from $g \cdot h_1 y = h_1 \cdot g y$, the kernel of $\tau$
+/// being an ideal.
 struct ProductTable {
     /// The basis of the kernel of $\tau$ by tridegree.
     basis: BTreeMap<(i32, i32, i32), Vec<TauVector>>,
+    /// The products by $h_1$ written, by the tridegree they land in.
+    h1: FxHashMap<(i32, i32, i32), Vec<TauVector>>,
+    /// The indices of the basis spanning a complement of the image of $h_1$, by tridegree, as
+    /// they are asked for, which is once every product by $h_1$ landing there is written.
+    complement: BTreeMap<(i32, i32, i32), BTreeSet<usize>>,
     /// `products.csv`.
     out: std::io::BufWriter<std::fs::File>,
 }
@@ -1799,13 +1810,60 @@ impl ProductTable {
         w.flush()?;
         let mut out = file("products.csv")?;
         writeln!(out, "factor,n,s,w,index,product")?;
-        Ok(Self { basis, out })
+        Ok(Self {
+            basis,
+            h1: FxHashMap::default(),
+            complement: BTreeMap::new(),
+            out,
+        })
     }
 
-    /// Flushes `products.csv`.
-    fn finish(mut self) -> anyhow::Result<()> {
+    /// Flushes `products.csv` and writes `h1_indecomposables.csv` into the directory `out`.
+    fn finish(mut self, out: &Path) -> anyhow::Result<()> {
         self.out.flush()?;
+        let tris: Vec<_> = self.basis.keys().copied().collect();
+        let mut w =
+            std::io::BufWriter::new(std::fs::File::create(out.join("h1_indecomposables.csv"))?);
+        writeln!(w, "n,s,w,index")?;
+        for (n, s, wt) in tris {
+            for i in self.complement((n, s, wt)) {
+                writeln!(w, "{n},{s},{wt},{i}")?;
+            }
+        }
+        w.flush()?;
         Ok(())
+    }
+
+    /// The indices of the basis vectors in `tri` outside the span of the image of $h_1$ and of
+    /// the vectors before them.
+    fn complement(&mut self, tri: (i32, i32, i32)) -> BTreeSet<usize> {
+        if let Some(c) = self.complement.get(&tri) {
+            return c.clone();
+        }
+        let mut pivots: Vec<BTreeSet<(u32, u32)>> = Vec::new();
+        let mut reduce = |v: &TauVector| -> bool {
+            let mut v: BTreeSet<(u32, u32)> = v.iter().copied().collect();
+            for p in &pivots {
+                if v.contains(p.last().unwrap()) {
+                    v = v.symmetric_difference(p).copied().collect();
+                }
+            }
+            let new = !v.is_empty();
+            if new {
+                pivots.push(v);
+            }
+            new
+        };
+        for v in self.h1.get(&tri).into_iter().flatten() {
+            reduce(v);
+        }
+        let c: BTreeSet<usize> = (self.basis.get(&tri).into_iter().flatten())
+            .enumerate()
+            .filter(|(_, v)| reduce(v))
+            .map(|(i, _)| i)
+            .collect();
+        self.complement.insert(tri, c.clone());
+        c
     }
 
     /// A vector as `c^e` separated by spaces.
@@ -1825,8 +1883,14 @@ impl ProductTable {
         let basis = self.basis.get(&(n, s, w));
         let same = basis.is_some_and(|b| b.len() == pivots.len())
             && pivots.iter().zip(basis.unwrap()).all(|(p, b)| &p.0 == b);
+        let is_h1 = factor == "h1";
+        if is_h1 {
+            let to = self.h1.entry((n + 1, s + 1, w + 1)).or_default();
+            to.extend(pivots.iter().map(|p| p.1.clone()).filter(|v| !v.is_empty()));
+        }
+        let keep = (same && !is_h1).then(|| self.complement((n, s, w)));
         for (i, (source, product)) in pivots.iter().enumerate() {
-            if product.is_empty() {
+            if product.is_empty() || keep.as_ref().is_some_and(|k| !k.contains(&i)) {
                 continue;
             }
             let index = if same {
