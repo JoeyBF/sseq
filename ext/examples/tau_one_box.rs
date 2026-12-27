@@ -3,8 +3,12 @@
 use std::{path::PathBuf, time::Instant};
 
 use ext::{
+    koszul_lift::D1Source,
     koszul_lift::{Build, KoszulLift, LeanLift},
-    motivic::tau_one::{TauOne, ThetaSource, pack_exponents},
+    motivic::{
+        tau_one::{Lazy, TauOne, ThetaSource, pack_exponents},
+        tensored::theta::Thetas,
+    },
     motivic_products::Ktilde,
     motivic_sphere::SavedBackbone,
     tau_lift::Gen,
@@ -45,7 +49,8 @@ impl ThetaSource for Boxed<'_> {
     }
 }
 
-/// Usage: `tau_one_box <save copy> <box stem> <checked stem>`.
+/// Usage: `tau_one_box <save copy> <box stem> <checked stem> [lazy]`: with `lazy`, $\Theta$ is the
+/// transfer's ([`Lazy`]), compared with the box's first.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -59,9 +64,32 @@ fn main() -> anyhow::Result<()> {
     let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
     let classical = SavedBackbone::read(&dir, max_s + 1, |a| max_n + a + 1)?;
     let maps = k.from_classical(&classical, max_n, max_s);
-    let source = Boxed { lean: &lean, k: &k };
+    let boxed = Boxed { lean: &lean, k: &k };
+    let d1 = D1Source::new(&bb, max_h, max_t);
+    let thetas = Thetas::new(&d1, &bb, max_t / 2, box_n);
+    let lazy_mode = args.get(4).is_some_and(|a| a == "lazy");
+    let max_p = (max_h / 2) as u32;
+    if lazy_mode {
+        thetas.prepare(max_p);
+    }
+    let lazy = Lazy::new(&d1, &thetas, max_p);
+    if lazy_mode {
+        let (mut same, mut differ) = (0, 0);
+        for (i, g) in lean.gens.iter().enumerate() {
+            if lean.deg[i] - k.level[i] > check_n + 4 {
+                continue;
+            }
+            if boxed.theta(*g) == lazy.theta(*g) {
+                same += 1;
+            } else {
+                differ += 1;
+            }
+        }
+        println!("Theta of the transfer against the box's: {same} cells agree, {differ} differ");
+    }
+    let source: &dyn ThetaSource = if lazy_mode { &lazy } else { &boxed };
     let begin = Instant::now();
-    let mut tau_one = TauOne::new(&classical, &source, max_t);
+    let mut tau_one = TauOne::new(&classical, source, max_t);
     let mut seeds = Vec::new();
     for (s, level) in maps.iter().enumerate().take(max_s as usize) {
         for (&(t, _), cells) in level {

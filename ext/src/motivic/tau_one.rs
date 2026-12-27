@@ -4,9 +4,10 @@ use algebra::{Algebra, MilnorAlgebra};
 use fp::{prime::TWO, vector::FpVector};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::tensored::theta::Thetas;
 use crate::{
-    algebraic_novikov::{PackedXi, QDOWN_VARS, QMono, pack, qmono_len},
-    koszul_lift::gen_degree,
+    algebraic_novikov::{PackedXi, QDOWN_VARS, QMono, pack, qmono_len, unpack},
+    koszul_lift::{D1Source, gen_degree},
     tau_lift::{Backbone, Gen},
 };
 
@@ -15,6 +16,76 @@ use crate::{
 pub trait ThetaSource {
     /// $\Theta g$, each term once (the terms of $D$ at different powers of $\tau$ added).
     fn theta(&self, g: Gen) -> Vec<(PackedXi, Gen)>;
+}
+
+/// $\Theta$ as the transfer computes it: on $x \otimes 1$, the classical differential and the
+/// $\theta_p$ of [`Thetas`]; on $x \otimes \gamma_K$, untwisted from there, each term
+/// $P(R) (x' \otimes \gamma_L)$ giving $P(R_1) (x' \otimes \gamma_L \gamma_{K'})$ for each split
+/// $R = R_1 + R_2$ and each $\gamma_{K'}$ in $\chi(P(R_2)) \gamma_K$.
+pub struct Lazy<'a, B> {
+    source: &'a D1Source<'a, B>,
+    thetas: &'a Thetas<'a, B>,
+    /// The largest $p$ that [`Thetas::prepare`] readied.
+    max_p: u32,
+}
+
+impl<'a, B: Backbone + Sync> Lazy<'a, B> {
+    /// From `thetas` readied through `max_p`.
+    pub fn new(source: &'a D1Source<'a, B>, thetas: &'a Thetas<'a, B>, max_p: u32) -> Self {
+        Self {
+            source,
+            thetas,
+            max_p,
+        }
+    }
+}
+
+impl<B: Backbone + Sync> ThetaSource for Lazy<'_, B> {
+    fn theta(&self, g: Gen) -> Vec<(PackedXi, Gen)> {
+        let x = (g.0, g.1);
+        if g.0 == 0 {
+            return Vec::new();
+        }
+        let pow = (((g.0 - 1) / 2) as u32).min(self.max_p);
+        let classical = self.source.classical(x);
+        let lifted = self.thetas.prepared(x, pow);
+        let mut terms: Vec<(PackedXi, Gen)> = Vec::new();
+        for (r, y, _) in classical.terms().chain(lifted.terms()) {
+            let whole = unpack(r);
+            let mut r1 = vec![0u32; whole.len()];
+            loop {
+                let r2: Vec<u32> = whole.iter().zip(&r1).map(|(a, b)| a - b).collect();
+                for k2 in self.source.act(pack(&r2), g.2).iter() {
+                    let mut k = y.2;
+                    let mut odd = true;
+                    for j in 0..k.len() {
+                        odd &= k[j] & k2[j] == 0;
+                        k[j] += k2[j];
+                    }
+                    if odd {
+                        terms.push((pack(&r1), (y.0, y.1, k)));
+                    }
+                }
+                let mut i = 0;
+                while i < r1.len() && r1[i] == whole[i] {
+                    r1[i] = 0;
+                    i += 1;
+                }
+                if i == r1.len() {
+                    break;
+                }
+                r1[i] += 1;
+            }
+        }
+        terms.sort_unstable();
+        let mut out = Vec::new();
+        for run in terms.chunk_by(|a, b| a == b) {
+            if run.len() % 2 == 1 {
+                out.push(run[0]);
+            }
+        }
+        out
+    }
 }
 
 /// The cohomological degree of a cell $x \otimes \gamma_K$ of $\tilde K$: $a + |K|$.
@@ -138,7 +209,7 @@ impl Reduction {
 /// the other cells it is lifted level by level along $F$: the class in $\Gamma$ of
 /// $\psi(\Theta g)$ is cancelled by adding to $\psi$ on the level below the cycles
 /// $B \otimes \phi(\gamma)$, as the action of $B$ on $\Gamma$ requires.
-pub struct TauOne<'a, F, T> {
+pub struct TauOne<'a, F, T: ?Sized> {
     f: &'a F,
     theta: &'a T,
     milnor: Milnor,
@@ -153,7 +224,7 @@ pub struct TauOne<'a, F, T> {
     pub left: usize,
 }
 
-impl<'a, F: Backbone, T: ThetaSource> TauOne<'a, F, T> {
+impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
     /// For cells of degree at most `max_t`.
     pub fn new(f: &'a F, theta: &'a T, max_t: i32) -> Self {
         Self {

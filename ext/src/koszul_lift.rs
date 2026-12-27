@@ -59,6 +59,11 @@ impl Prepared {
         Self::by_exponents(by_r)
     }
 
+    /// The terms $\tau^p P(R) g$, as $(R, g, p)$.
+    pub fn terms(&self) -> impl Iterator<Item = (PackedXi, Gen, u32)> + '_ {
+        (self.by_r.iter()).flat_map(|(r, gs)| gs.iter().map(move |&(g, p)| (*r, g, p)))
+    }
+
     /// The terms by their $R$.
     fn by_exponents(by_r: FxHashMap<PackedXi, Vec<(Gen, u32)>>) -> Self {
         let mut by_r: Vec<_> = by_r.into_iter().collect();
