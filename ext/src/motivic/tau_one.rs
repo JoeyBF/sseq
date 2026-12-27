@@ -99,7 +99,37 @@ pub fn level(g: &Gen) -> i32 {
 struct Milnor {
     algebra: MilnorAlgebra,
     labels: FxHashMap<PackedXi, (i32, usize)>,
-    products: FxHashMap<(i32, usize, i32, usize), Arc<[usize]>>,
+    /// By left factor, then by the degree and index of the right factor.
+    products: FxHashMap<(i32, usize), Products>,
+}
+
+/// The products $Sq(R) Sq(S)$ for one $R$, by the degree and index of $S$.
+#[derive(Default)]
+struct Products(Vec<Vec<Option<Arc<[usize]>>>>);
+
+impl Products {
+    /// The basis elements of $Sq(R) Sq(S)$, $R$ the `i`-th of degree `dr` for which these are
+    /// the products, $S$ the `j`-th of degree `ds`.
+    fn get(
+        &mut self,
+        algebra: &MilnorAlgebra,
+        (dr, i): (i32, usize),
+        (ds, j): (i32, usize),
+    ) -> &Arc<[usize]> {
+        let d = ds as usize;
+        if self.0.len() <= d {
+            self.0.resize_with(d + 1, Vec::new);
+        }
+        let row = &mut self.0[d];
+        if row.is_empty() {
+            row.resize(algebra.dimension(ds), None);
+        }
+        row[j].get_or_insert_with(|| {
+            let mut v = FpVector::new(TWO, algebra.dimension(dr + ds));
+            algebra.multiply_basis_elements(v.as_slice_mut(), 1, dr, i, ds, j);
+            v.iter_nonzero().map(|(l, _)| l).collect()
+        })
+    }
 }
 
 impl Milnor {
@@ -128,14 +158,9 @@ impl Milnor {
 
     /// The basis elements of $Sq(R) Sq(S)$, for the `i`-th $R$ of degree `dr` and the `j`-th $S$
     /// of degree `ds`.
-    fn product(&mut self, (dr, i): (i32, usize), (ds, j): (i32, usize)) -> Arc<[usize]> {
-        let algebra = &self.algebra;
-        let p = self.products.entry((dr, i, ds, j)).or_insert_with(|| {
-            let mut v = FpVector::new(TWO, algebra.dimension(dr + ds));
-            algebra.multiply_basis_elements(v.as_slice_mut(), 1, dr, i, ds, j);
-            v.iter_nonzero().map(|(l, _)| l).collect()
-        });
-        Arc::clone(p)
+    fn product(&mut self, r: (i32, usize), c: (i32, usize)) -> Arc<[usize]> {
+        let table = self.products.entry(r).or_default();
+        Arc::clone(table.get(&self.algebra, r, c))
     }
 }
 
@@ -249,6 +274,8 @@ pub struct TauOne<'a, F, T: ?Sized> {
     stuck: bool,
     /// The old values of $\psi$ changed at the level being lifted.
     undo: Vec<(Gen, Option<FpVector>)>,
+    /// [`Self::koszul`] by level and degree.
+    koszuls: FxHashMap<(i32, i32), Arc<[QMono]>>,
     /// The cells of the equations that could not hold at the last level corrected.
     stuck_cells: Vec<Gen>,
     /// While correcting again, the cells whose cycles are carried: those below the cells that
@@ -297,6 +324,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             backtracks: 0,
             reach: 2,
             stuck_cells: Vec::new(),
+            koszuls: FxHashMap::default(),
             allowed: None,
             depth: 2,
             classes: FxHashMap::default(),
@@ -348,6 +376,10 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
     ) {
         let tt = t + if over == Over::A { dr } else { 2 * dr };
         let (from, to) = (self.space(over, s, t), self.space(over, s, tt));
+        let Milnor {
+            algebra, products, ..
+        } = &mut self.milnor;
+        let table = products.entry((dr, i)).or_default();
         let mut block = (usize::MAX, 0);
         for (l, _) in v.iter_nonzero() {
             let at = from.order.partition_point(|x| x.0 <= l) - 1;
@@ -355,7 +387,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 block = (at, to.blocks[&from.order[at].1].0);
             }
             let (start, _, d) = from.order[at];
-            for &m in self.milnor.product((dr, i), (d, l - start)).iter() {
+            for &m in table.get(algebra, (dr, i), (d, l - start)).iter() {
                 out.add_basis_element(block.1 + m, 1);
             }
         }
@@ -498,6 +530,15 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             }
         }
         out
+    }
+
+    /// [`Self::koszul`], computed once.
+    fn koszul_cells(&mut self, s: i32, t: i32) -> Arc<[QMono]> {
+        let ks = self
+            .koszuls
+            .entry((s, t))
+            .or_insert_with(|| Self::koszul(s, t).into());
+        Arc::clone(ks)
     }
 
     /// The Koszul monomials $\gamma_K$ with $|K| = s$ in degree `t`.
@@ -733,7 +774,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
     /// `None` if `v` is not a cycle.
     fn class_of(&mut self, l: i32, t: i32, v: &FpVector) -> Option<Vec<QMono>> {
         if !self.classes.contains_key(&(l, t)) {
-            let ks = Self::koszul(l, t);
+            let ks = self.koszul_cells(l, t).to_vec();
             let extra: Vec<FpVector> = ks.iter().map(|&k| self.iota(k)).collect();
             let n = self.space(Over::B, l + 1, t).dim;
             let red = self.reduction(Over::B, l + 1, t, &extra);
@@ -981,7 +1022,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         let carried = std::mem::take(&mut self.carried);
         let mut unknowns: Vec<(Gen, QMono)> = Vec::new();
         for &c in below.iter().filter(|c| c.0 != 0) {
-            for k in Self::koszul(s - 1, gen_degree(&c)) {
+            for &k in self.koszul_cells(s - 1, gen_degree(&c)).iter() {
                 unknowns.push((c, k));
             }
         }
