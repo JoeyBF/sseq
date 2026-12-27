@@ -809,15 +809,15 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
 
     /// The equations on the `changes` of $\psi$ on level `s - 1` (each a sum of cycles, or of
     /// what cycles further down force there) for the classes of $\psi(\Theta g)$ to vanish on the
-    /// `cells` of level `s`, reduced: the pivot rows, as (pivot, row, value), and the number of
-    /// equations that cannot hold.
+    /// `cells` of level `s`, reduced: the pivot rows, as (pivot, the other columns in the row,
+    /// value), and the number of equations that cannot hold.
     fn solve_level(
         &mut self,
         s: i32,
         cells: &[Gen],
         cycles: &[(Gen, QMono)],
         carried: &[Change],
-    ) -> (Vec<(usize, FpVector, bool)>, usize) {
+    ) -> (Vec<(usize, Vec<usize>, bool)>, usize) {
         let width = cycles.len() + carried.len();
         let mut koszul_on: FxHashMap<Gen, Vec<(usize, QMono)>> = FxHashMap::default();
         for (i, &(y, k)) in cycles.iter().enumerate() {
@@ -883,36 +883,42 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             }
             rows.extend(eq.into_values().map(|(m, c)| (m, c, g)));
         }
-        let (mut pivots, mut inconsistent) = (Vec::<(usize, FpVector, bool)>::new(), 0);
+        self.stuck_cells.clear();
+        let (mut pivots, mut inconsistent) = (Vec::new(), 0);
+        let mut reduced: Vec<(usize, FpVector, bool)> = Vec::new();
         // the cell of the equation each pivot row was made from
         let mut pivot_cell: Vec<Gen> = Vec::new();
-        self.stuck_cells.clear();
         for (mut m, mut c, g) in rows {
             let mut used = Vec::new();
-            for (i, (p, pm, pc)) in pivots.iter().enumerate() {
+            for (i, (p, pm, pc)) in reduced.iter().enumerate() {
                 if m.entry(*p) != 0 {
                     m.add(pm, 1);
                     c ^= *pc;
                     used.push(pivot_cell[i]);
                 }
             }
-            if m.is_zero() && c {
-                self.stuck_cells.push(g);
-                self.stuck_cells.extend(used);
-            }
             match m.first_nonzero() {
                 Some((p, _)) => {
-                    for (_, pm, pc) in &mut pivots {
+                    for (_, pm, pc) in &mut reduced {
                         if pm.entry(p) != 0 {
                             pm.add(&m, 1);
                             *pc ^= c;
                         }
                     }
-                    pivots.push((p, m, c));
+                    reduced.push((p, m, c));
                     pivot_cell.push(g);
                 }
-                None => inconsistent += usize::from(c),
+                None if c => {
+                    inconsistent += 1;
+                    self.stuck_cells.push(g);
+                    self.stuck_cells.extend(used);
+                }
+                None => {}
             }
+        }
+        for (p, m, c) in reduced {
+            let rest = (m.iter_nonzero()).filter(|&(l, _)| l != p).map(|(l, _)| l);
+            pivots.push((p, rest.collect(), c));
         }
         (pivots, inconsistent)
     }
@@ -1066,12 +1072,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         }
         let mut values: Vec<usize> = (0..tops.len()).filter(|&f| free[f]).collect();
         for (p, m, c) in &pivots {
-            let moved = m
-                .iter_nonzero()
-                .filter(|&(f, _)| f != *p && free[f])
-                .count()
-                % 2
-                == 1;
+            let moved = m.iter().filter(|&&f| free[f]).count() % 2 == 1;
             if *c ^ moved {
                 values.push(*p);
             }
@@ -1093,6 +1094,13 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         }
         let users = self.users(cells);
         let mut counts = [0usize; 5];
+        // the pivots each free column moves
+        let mut moving: Vec<Vec<usize>> = vec![Vec::new(); tops.len()];
+        for (p, m, _) in &pivots {
+            for &f in m {
+                moving[f].push(*p);
+            }
+        }
         // each column forced up once, the changes carried being sums of columns
         let mut parts: Vec<Option<Change>> = vec![None; tops.len()];
         for f in (0..tops.len()).filter(|f| !is_pivot.contains(f)) {
@@ -1106,7 +1114,7 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                 continue;
             }
             let columns: Vec<usize> = std::iter::once(f)
-                .chain((pivots.iter()).filter(|x| x.1.entry(f) != 0).map(|x| x.0))
+                .chain(moving[f].iter().copied())
                 .collect();
             let age = columns.iter().map(|&i| ages[i]).max().unwrap_or(0) + 1;
             if age > self.reach {
