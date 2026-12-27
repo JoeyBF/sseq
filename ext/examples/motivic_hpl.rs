@@ -360,6 +360,7 @@ fn main() -> anyhow::Result<()> {
                 let short = bockstein_powers(&complex, &need).len();
                 eprintln!("{short} elements short of the powers their ∂ needs, left unread");
                 let (homology, need) = (homology, need);
+                let mut table = ProductTable::new(&options, &complex, &homology, &need)?;
                 bockstein_h(
                     &options,
                     &elements,
@@ -367,6 +368,7 @@ fn main() -> anyhow::Result<()> {
                     &homology,
                     &need,
                     &mut transfer,
+                    &mut table,
                 )?;
                 let h = read_h(&options.out.join("ctau_export"))?;
                 let mut factors = factors(&elements, &complex, &homology, options.factor_n);
@@ -404,7 +406,9 @@ fn main() -> anyhow::Result<()> {
                     write_factors(&options, &homology, &factors, &chosen)?;
                     bockstein_products(
                         &options, &elements, &complex, &homology, &need, &products, &chosen,
+                        &mut table,
                     )?;
+                    table.finish()?;
                     eprintln!(
                         "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
                         factors.len(),
@@ -451,8 +455,9 @@ fn main() -> anyhow::Result<()> {
                     );
                     write_factors(&options, &homology, &factors, &chosen)?;
                     bockstein_products(
-                        &options, &elements, &complex, &homology, &need, &mul, &chosen,
+                        &options, &elements, &complex, &homology, &need, &mul, &chosen, &mut table,
                     )?;
+                    table.finish()?;
                     let (bytes, terms) = (mul.chains.values())
                         .map(|m| m.footprint())
                         .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
@@ -593,6 +598,7 @@ fn bockstein_h(
     homology: &TauExt,
     need: &FxHashMap<(i32, i32), u32>,
     transfer: &mut Transfer<'_, SavedBackbone>,
+    table: &mut ProductTable,
 ) -> anyhow::Result<()> {
     let h = read_h(&options.out.join("ctau_export"))?;
     let boundary = |xs: &[u32]| boundary(complex, homology, need, xs);
@@ -633,41 +639,13 @@ fn bockstein_h(
     writeln!(f, "n,s,w,j,kernel,rank,inconsistent")?;
     let (mut total_rank, mut total_bad) = (0usize, 0usize);
     for ((n, s, w, j), list) in pairs {
-        // Eliminate on ∂u carrying ∂(h_j u) along; a zero ∂u left with a nonzero product is an
-        // inconsistency, and the products left on pivots span the image.
-        let mut pivots: Vec<(BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>)> = Vec::new();
-        let mut bad = 0;
-        for (dx, dhx) in list {
-            let mut l: BTreeSet<(u32, u32)> = dx.into_iter().collect();
-            let mut r: BTreeSet<(u32, u32)> = dhx.into_iter().collect();
-            for (pl, pr) in &pivots {
-                if l.contains(pl.last().unwrap()) {
-                    l = l.symmetric_difference(pl).copied().collect();
-                    r = r.symmetric_difference(pr).copied().collect();
-                }
-            }
-            if l.is_empty() {
-                bad += usize::from(!r.is_empty());
-            } else {
-                pivots.push((l, r));
-            }
+        let (pivots, bad) = eliminate(list);
+        let rank = rank(pivots.iter().map(|p| p.1.clone()));
+        if !pivots.is_empty() && n <= options.max_n {
+            writeln!(f, "{n},{s},{w},{j},{},{rank},{bad}", pivots.len())?;
+            table.write(&format!("h{j}"), (n, s, w), &pivots)?;
         }
-        let kernel = pivots.len();
-        let mut image: Vec<BTreeSet<(u32, u32)>> = Vec::new();
-        for (_, mut r) in pivots {
-            for p in &image {
-                if r.contains(p.last().unwrap()) {
-                    r = r.symmetric_difference(p).copied().collect();
-                }
-            }
-            if !r.is_empty() {
-                image.push(r);
-            }
-        }
-        if kernel > 0 && n <= options.max_n {
-            writeln!(f, "{n},{s},{w},{j},{kernel},{},{bad}", image.len())?;
-        }
-        total_rank += image.len();
+        total_rank += rank;
         total_bad += bad;
     }
     f.flush()?;
@@ -1711,14 +1689,17 @@ fn cochain(
     g
 }
 
-/// Eliminates pairs $(\partial u, \partial(\beta u))$ on $\partial u$: the dimension of the
-/// span of the $\partial u$, the products left on its pivots, which span the image of the
-/// product on it, and the pairs whose $\partial u$ reduces to zero while the product does not,
-/// which the module identity forbids.
-#[allow(clippy::type_complexity)]
-fn eliminate(
-    pairs: Vec<(Vec<(u32, u32)>, Vec<(u32, u32)>)>,
-) -> (usize, Vec<Vec<(u32, u32)>>, usize) {
+/// A sum of $\tau^e c$ over classes $c$ of a [`TauExt`], as sorted pairs `(c, e)`.
+type TauVector = Vec<(u32, u32)>;
+
+/// Eliminates pairs $(\partial u, \partial(\beta u))$ on $\partial u$: the pivots, each a
+/// reduced $\partial u$ with the product carried along, which together give the product on the
+/// span of the $\partial u$, and the pairs whose $\partial u$ reduces to zero while the product
+/// does not, which the module identity forbids.
+///
+/// The pivots depend on the $\partial u$ alone and their order, so lists of pairs over the same
+/// $\partial u$ reduce them to the same [`torsion_basis`].
+fn eliminate(pairs: Vec<(TauVector, TauVector)>) -> (Vec<(TauVector, TauVector)>, usize) {
     let mut pivots: Vec<(BTreeSet<(u32, u32)>, BTreeSet<(u32, u32)>)> = Vec::new();
     let mut bad = 0;
     for (dx, dbx) in pairs {
@@ -1736,12 +1717,131 @@ fn eliminate(
             pivots.push((l, r));
         }
     }
-    let kernel = pivots.len();
-    let image = pivots
-        .into_iter()
-        .map(|(_, r)| r.into_iter().collect())
+    let pivots = (pivots.into_iter())
+        .map(|(l, r)| (l.into_iter().collect(), r.into_iter().collect()))
         .collect();
-    (kernel, image, bad)
+    (pivots, bad)
+}
+
+/// The basis of the kernel of $\tau$ in each tridegree `(n, s, w)` of the products: the
+/// $\partial x$ of the elements readable, in order, reduced by [`eliminate`].
+fn torsion_basis(
+    complex: &PartialComplex,
+    homology: &TauExt,
+    need: &FxHashMap<(i32, i32), u32>,
+) -> BTreeMap<(i32, i32, i32), Vec<TauVector>> {
+    let mut dxs: BTreeMap<(i32, i32, i32), Vec<(TauVector, TauVector)>> = BTreeMap::new();
+    for x in 0..complex.deg.len() as u32 {
+        if let Some(dx) = boundary(complex, homology, need, &[x]) {
+            let (t, s, w) = (
+                complex.deg[x as usize],
+                complex.hdeg[x as usize] + 1,
+                complex.weight[x as usize] + 1,
+            );
+            dxs.entry((t - s, s, w)).or_default().push((dx, Vec::new()));
+        }
+    }
+    (dxs.into_iter())
+        .map(|(tri, list)| (tri, eliminate(list).0.into_iter().map(|p| p.0).collect()))
+        .collect()
+}
+
+/// The products of the motivic ring on the kernel of $\tau$, written as they are found to
+/// `classes.csv`, `torsion.csv` and `products.csv` in the output directory.
+///
+/// `classes.csv` is `id,n,s,w,order,cell`, each class of the [`TauExt`] the vectors refer to by
+/// its number, with its order as in `generators.csv` and the cell it is born at. `torsion.csv`
+/// is `n,s,w,index,source`, the [`torsion_basis`]. `products.csv` is
+/// `factor,n,s,w,index,product`: the factor (`h<j>`, or `#<id>` for a class), the tridegree of
+/// the source, its index in the basis, or `-1` with the source written in place of the index
+/// where the elements read for this factor reduce to another basis, and the product; products
+/// that vanish are not written. A vector is written as `c^e` separated by spaces.
+struct ProductTable {
+    /// The basis of the kernel of $\tau$ by tridegree.
+    basis: BTreeMap<(i32, i32, i32), Vec<TauVector>>,
+    /// `products.csv`.
+    out: std::io::BufWriter<std::fs::File>,
+}
+
+impl ProductTable {
+    /// Writes `classes.csv` and `torsion.csv` through stem `max_n`, and opens `products.csv`.
+    fn new(
+        options: &Options,
+        complex: &PartialComplex,
+        homology: &TauExt,
+        need: &FxHashMap<(i32, i32), u32>,
+    ) -> anyhow::Result<Self> {
+        let file = |name: &str| -> anyhow::Result<_> {
+            Ok(std::io::BufWriter::new(std::fs::File::create(
+                options.out.join(name),
+            )?))
+        };
+        let mut w = file("classes.csv")?;
+        writeln!(w, "id,n,s,w,order,cell")?;
+        for (id, c) in homology.classes.iter().enumerate() {
+            let order = match (c.order, c.known) {
+                (Some(o), _) => o.to_string(),
+                (None, u32::MAX) => "free".to_string(),
+                (None, p) => format!(">{p}"),
+            };
+            writeln!(w, "{id},{},{},{},{order},{}", c.n(), c.h, c.w, c.cell)?;
+        }
+        w.flush()?;
+        let mut basis = torsion_basis(complex, homology, need);
+        basis.retain(|tri, _| tri.0 <= options.max_n);
+        let mut w = file("torsion.csv")?;
+        writeln!(w, "n,s,w,index,source")?;
+        for (&(n, s, wt), vs) in &basis {
+            for (i, v) in vs.iter().enumerate() {
+                writeln!(w, "{n},{s},{wt},{i},{}", Self::show(v))?;
+            }
+        }
+        w.flush()?;
+        let mut out = file("products.csv")?;
+        writeln!(out, "factor,n,s,w,index,product")?;
+        Ok(Self { basis, out })
+    }
+
+    /// Flushes `products.csv`.
+    fn finish(mut self) -> anyhow::Result<()> {
+        self.out.flush()?;
+        Ok(())
+    }
+
+    /// A vector as `c^e` separated by spaces.
+    fn show(v: &TauVector) -> String {
+        let terms: Vec<String> = v.iter().map(|(c, e)| format!("{c}^{e}")).collect();
+        terms.join(" ")
+    }
+
+    /// Writes the products by `factor` on the source tridegree `tri`, from the pivots of
+    /// [`eliminate`].
+    fn write(
+        &mut self,
+        factor: &str,
+        (n, s, w): (i32, i32, i32),
+        pivots: &[(TauVector, TauVector)],
+    ) -> anyhow::Result<()> {
+        let basis = self.basis.get(&(n, s, w));
+        let same = basis.is_some_and(|b| b.len() == pivots.len())
+            && pivots.iter().zip(basis.unwrap()).all(|(p, b)| &p.0 == b);
+        for (i, (source, product)) in pivots.iter().enumerate() {
+            if product.is_empty() {
+                continue;
+            }
+            let index = if same {
+                i.to_string()
+            } else {
+                format!("-1 {}", Self::show(source))
+            };
+            writeln!(
+                self.out,
+                "{factor},{n},{s},{w},{index},{}",
+                Self::show(product)
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// The products by every generator of `factors` on the kernel of $\tau$, by
@@ -1759,6 +1859,7 @@ fn bockstein_products(
     need: &FxHashMap<(i32, i32), u32>,
     mul: &impl Products,
     factors: &[&Factor],
+    table: &mut ProductTable,
 ) -> anyhow::Result<()> {
     type Tri3 = (i32, i32, i32);
     // By factor tridegree and source tridegree: the images, and the inconsistent pairs.
@@ -1770,7 +1871,7 @@ fn bockstein_products(
     #[allow(clippy::type_complexity)]
     let by_factor: Vec<(
         Tri3,
-        Vec<(Tri3, usize, Vec<Vec<(u32, u32)>>, usize)>,
+        Vec<(Tri3, Vec<(TauVector, TauVector)>, usize)>,
         Vec<(u32, String, String)>,
     )> = factors
         .iter()
@@ -1814,21 +1915,24 @@ fn bockstein_products(
             }
             let images = (pairs.into_iter())
                 .map(|(ts, list)| {
-                    let (kernel, image, bad) = eliminate(list);
-                    (ts, kernel, image, bad)
+                    let (pivots, bad) = eliminate(list);
+                    (ts, pivots, bad)
                 })
-                .filter(|x| x.1 > 0)
+                .filter(|x| !x.1.is_empty())
                 .collect();
             (tf, images, unread)
         })
         .collect();
     let mut images: BTreeMap<(Tri3, Tri3), (usize, Vec<Vec<(u32, u32)>>, usize)> = BTreeMap::new();
     let mut unread: Vec<(u32, String, String)> = Vec::new();
-    for (tf, list, u) in by_factor {
+    for ((tf, list, u), f) in by_factor.into_iter().zip(factors) {
         unread.extend(u);
-        for (ts, kernel, image, bad) in list {
-            let slot = images.entry((tf, ts)).or_insert((kernel, Vec::new(), 0));
-            slot.1.extend(image);
+        for (ts, pivots, bad) in list {
+            table.write(&format!("#{}", f.class), ts, &pivots)?;
+            let slot = images
+                .entry((tf, ts))
+                .or_insert((pivots.len(), Vec::new(), 0));
+            slot.1.extend(pivots.into_iter().map(|p| p.1));
             slot.2 += bad;
         }
     }
