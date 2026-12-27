@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use algebra::{Algebra, MilnorAlgebra};
-use fp::{prime::TWO, vector::FpVector};
+use fp::{matrix::Matrix, prime::TWO, vector::FpVector};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::tensored::theta::Thetas;
@@ -819,6 +819,52 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         carried: &[Change],
     ) -> (Vec<(usize, Vec<usize>, bool)>, usize) {
         let width = cycles.len() + carried.len();
+        let not_cycles = self.not_cycles;
+        let rows = self.level_rows(s, cells, cycles, carried);
+        // reduced with the values as a last column, which is a pivot if some equation cannot hold
+        let rows: Vec<FpVector> = (rows.into_iter())
+            .map(|(m, c, _)| {
+                let mut v = FpVector::new(TWO, width + 1);
+                for (l, _) in m.iter_nonzero() {
+                    v.add_basis_element(l, 1);
+                }
+                if c {
+                    v.add_basis_element(width, 1);
+                }
+                v
+            })
+            .collect();
+        let mut matrix = Matrix::from_rows(TWO, rows, width + 1);
+        matrix.row_reduce();
+        if matrix.pivots()[width] >= 0 {
+            drop(matrix);
+            self.not_cycles = not_cycles;
+            let rows = self.level_rows(s, cells, cycles, carried);
+            return self.eliminate_tracked(rows);
+        }
+        self.stuck_cells.clear();
+        let pivots = (0..width)
+            .filter_map(|p| {
+                let r = usize::try_from(matrix.pivots()[p]).ok()?;
+                let row = matrix.row(r);
+                let rest = (row.iter_nonzero())
+                    .map(|(l, _)| l)
+                    .filter(|&l| l != p && l < width);
+                Some((p, rest.collect(), row.entry(width) != 0))
+            })
+            .collect();
+        (pivots, 0)
+    }
+
+    /// The rows of the equations of [`Self::solve_level`], as (changes, value, cell), unreduced.
+    fn level_rows(
+        &mut self,
+        s: i32,
+        cells: &[Gen],
+        cycles: &[(Gen, QMono)],
+        carried: &[Change],
+    ) -> Vec<(FpVector, bool, Gen)> {
+        let width = cycles.len() + carried.len();
         let mut koszul_on: FxHashMap<Gen, Vec<(usize, QMono)>> = FxHashMap::default();
         for (i, &(y, k)) in cycles.iter().enumerate() {
             koszul_on.entry(y).or_default().push((i, k));
@@ -883,6 +929,15 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             }
             rows.extend(eq.into_values().map(|(m, c)| (m, c, g)));
         }
+        rows
+    }
+
+    /// [`Self::solve_level`] on the `rows` of [`Self::level_rows`], keeping in
+    /// [`Self::stuck_cells`] the cells of the rows combined into each equation that cannot hold.
+    fn eliminate_tracked(
+        &mut self,
+        rows: Vec<(FpVector, bool, Gen)>,
+    ) -> (Vec<(usize, Vec<usize>, bool)>, usize) {
         self.stuck_cells.clear();
         let (mut pivots, mut inconsistent) = (Vec::new(), 0);
         let mut reduced: Vec<(usize, FpVector, bool)> = Vec::new();
