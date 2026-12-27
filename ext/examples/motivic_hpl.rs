@@ -24,7 +24,7 @@ use ext::{
         tensored::theta::Thetas,
         transfer::{Element, Elements, Transfer},
     },
-    motivic_sphere::{SavedBackbone, TauExt},
+    motivic_sphere::{SavedBackbone, TauClass, TauExt},
     save::{SaveKind, ZarrSaveStore},
 };
 use fp::{matrix::Matrix, prime::ValidPrime, vector::FpVector};
@@ -409,6 +409,7 @@ fn main() -> anyhow::Result<()> {
                         &mut table,
                     )?;
                     table.finish(&options.out)?;
+                    free_products(&options, &complex, &homology, &products, &chosen, &elements)?;
                     eprintln!(
                         "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
                         factors.len(),
@@ -458,6 +459,7 @@ fn main() -> anyhow::Result<()> {
                         &options, &elements, &complex, &homology, &need, &mul, &chosen, &mut table,
                     )?;
                     table.finish(&options.out)?;
+                    free_products(&options, &complex, &homology, &mul, &chosen, &elements)?;
                     let (bytes, terms) = (mul.chains.values())
                         .map(|m| m.footprint())
                         .fold((0, 0), |x, y| (x.0 + y.0, x.1 + y.1));
@@ -2017,6 +2019,105 @@ fn bockstein_products(
          {} unread",
         factors.len(),
         unread.len()
+    );
+    Ok(())
+}
+
+/// The products of the $\tau$-free classes among `factors` with every $\tau$-free class, read
+/// modulo $\tau$: $r(g y) = r(g) r(y)$ is a product over $A_\mathbb{C}/\tau$ of `mul`, and
+/// reduction is injective on $\mathrm{Ext}/\tau$, so it gives $g y$ modulo $\tau$-multiples, and
+/// $g y$ itself where the target has none. Classes whose order is not decided are left out.
+///
+/// Writes `free_products.csv` as `factor,class,exact,product`: the factor and the class by
+/// number, whether the target has no $\tau$-multiples, and the classes of $g y$ modulo
+/// $\tau$-multiples, written as in [`ProductTable`] (all of power 0); products that vanish are not
+/// written. A factor not chosen agrees with its decomposition by the chosen ones only modulo
+/// $\tau$-multiples, which act on $\tau$-free classes, so these products generate the rest only
+/// up to those.
+fn free_products(
+    options: &Options,
+    complex: &PartialComplex,
+    homology: &TauExt,
+    mul: &impl Products,
+    factors: &[&Factor],
+    elements: &Elements,
+) -> anyhow::Result<()> {
+    use maybe_rayon::prelude::*;
+    let is_free = |c: &TauClass| c.order.is_none() && c.known == u32::MAX;
+    // by (n, s): the weight and order of each class, for the τ-multiples of a target
+    let mut by_ns: FxHashMap<(i32, i32), Vec<(i32, Option<u32>)>> = FxHashMap::default();
+    for c in &homology.classes {
+        by_ns.entry((c.n(), c.h)).or_default().push((c.w, c.order));
+    }
+    let has_tau_multiples = |n: i32, s: i32, w: i32| {
+        (by_ns.get(&(n, s)).into_iter().flatten()).any(|&(wc, order)| match order {
+            None => wc > w,
+            Some(o) => wc > w && ((wc - w) as u32) < o,
+        })
+    };
+    let free: Vec<u32> = (0..homology.classes.len() as u32)
+        .filter(|&y| {
+            let c = &homology.classes[y as usize];
+            is_free(c) && c.h >= 1 && c.n() <= options.max_n
+        })
+        .collect();
+    let undecided = (homology.classes.iter())
+        .filter(|c| c.order.is_none() && !is_free(c) && c.n() <= options.max_n)
+        .count();
+    let reduction = |c: &TauClass| -> Vec<u32> {
+        (c.rep.iter())
+            .filter(|&&x| complex.weight[x as usize] == c.w)
+            .copied()
+            .collect()
+    };
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<Vec<(u32, u32, bool, TauVector)>> = (factors.iter())
+        .filter(|f| is_free(&homology.classes[f.class as usize]))
+        .collect::<Vec<_>>()
+        .into_maybe_par_iter()
+        .map(|f| {
+            let g = &homology.classes[f.class as usize];
+            let rg: Vec<u32> = (f.reduction.iter())
+                .map(|e| elements.index(e).unwrap())
+                .collect();
+            let mut out = Vec::new();
+            for &y in &free {
+                let c = &homology.classes[y as usize];
+                let (n, s, w) = (g.n() + c.n(), g.h + c.h, g.w + c.w);
+                if n > options.max_n {
+                    continue;
+                }
+                let product = odd(reduction(c)
+                    .into_iter()
+                    .flat_map(|x| mul.times(x, &rg))
+                    .collect());
+                let Some(mut v) = homology.classify_below(&product, w, 1) else {
+                    continue;
+                };
+                v.sort_unstable();
+                out.push((f.class, y, !has_tau_multiples(n, s, w), v));
+            }
+            out
+        })
+        .collect();
+    let mut w = std::io::BufWriter::new(std::fs::File::create(
+        options.out.join("free_products.csv"),
+    )?);
+    writeln!(w, "factor,class,exact,product")?;
+    let (mut pairs, mut exact, mut nonzero) = (0usize, 0usize, 0usize);
+    for (g, y, e, v) in rows.into_iter().flatten() {
+        pairs += 1;
+        exact += usize::from(e);
+        if v.is_empty() {
+            continue;
+        }
+        nonzero += 1;
+        writeln!(w, "{g},{y},{},{}", u8::from(e), ProductTable::show(&v))?;
+    }
+    w.flush()?;
+    eprintln!(
+        "tau-free products: {pairs} pairs, {exact} exact, {nonzero} nonzero; {undecided} classes \
+         of undecided order left out"
     );
     Ok(())
 }
