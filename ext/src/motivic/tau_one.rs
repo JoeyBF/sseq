@@ -858,16 +858,17 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         class
     }
 
-    /// The equations on the `changes` of $\psi$ on level `s - 1` (each a sum of cycles, or of
-    /// what cycles further down force there) for the classes of $\psi(\Theta g)$ to vanish on the
-    /// `cells` of level `s`, reduced: the pivot rows, as (pivot, the other columns in the row,
-    /// value), and the number of equations that cannot hold.
+    /// The equations on the changes of $\psi$ on level `s - 1`, the `cycles` and the changes
+    /// carried from further down, for the classes of $\psi(\Theta g)$ to vanish on the `cells` of
+    /// level `s`, reduced: the pivot rows, as (pivot, the other columns in the row, value), and the
+    /// number of equations that cannot hold. A carried change is given by what it forces on the
+    /// cells ([`Self::forced`]), whose classes are what it moves them by.
     fn solve_level(
         &mut self,
         s: i32,
         cells: &[Gen],
         cycles: &[(Gen, QMono)],
-        carried: &[Arc<Change>],
+        carried: &[Change],
     ) -> (Vec<(usize, Vec<usize>, bool)>, usize) {
         let width = cycles.len() + carried.len();
         let not_cycles = self.not_cycles;
@@ -913,18 +914,24 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         s: i32,
         cells: &[Gen],
         cycles: &[(Gen, QMono)],
-        carried: &[Arc<Change>],
+        carried: &[Change],
     ) -> Vec<(FpVector, bool, Gen)> {
         let width = cycles.len() + carried.len();
         let mut koszul_on: FxHashMap<Gen, Vec<(usize, QMono)>> = FxHashMap::default();
         for (i, &(y, k)) in cycles.iter().enumerate() {
             koszul_on.entry(y).or_default().push((i, k));
         }
-        let mut by_cell: FxHashMap<Gen, Vec<(usize, usize)>> = FxHashMap::default();
-        for (i, change) in carried.iter().enumerate() {
-            let i = cycles.len() + i;
-            for (j, (y, _)) in change.iter().enumerate() {
-                by_cell.entry(*y).or_default().push((i, j));
+        // the classes each carried change moves psi(Theta g) by, read off what it forces on g
+        let mut moves: FxHashMap<Gen, Vec<(usize, QMono)>> = FxHashMap::default();
+        for (i, forced) in carried.iter().enumerate() {
+            for (g, v) in forced {
+                let (_, ks, n) = &self.classes[&(s - 1, gen_degree(g))];
+                for (l, _) in v.iter_nonzero().filter(|&(l, _)| l >= *n) {
+                    moves
+                        .entry(*g)
+                        .or_default()
+                        .push((cycles.len() + i, ks[l - n]));
+                }
             }
         }
         let mut rows: Vec<(FpVector, bool, Gen)> = Vec::new();
@@ -955,28 +962,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
                     }
                 }
             }
-            // what each carried change moves psi(Theta g) by, a cycle only as a whole
-            let mut moved: FxHashMap<usize, FpVector> = FxHashMap::default();
-            let dim = self.space(Over::B, s - 1, t).dim;
-            for &(r, y) in self.theta_of(g).iter() {
-                let Some(hits) = by_cell.get(&y) else {
-                    continue;
-                };
-                let c = self.milnor.labels[&r];
-                for &(i, j) in hits {
-                    let v = carried[i - cycles.len()][j].1.clone();
-                    let mut out = moved.remove(&i).unwrap_or_else(|| FpVector::new(TWO, dim));
-                    self.multiply(Over::B, s - 1, gen_degree(&y), c, &v, &mut out);
-                    moved.insert(i, out);
-                }
-            }
-            for (i, v) in moved {
-                for k2 in self
-                    .class_of(s - 1, t, &v)
-                    .expect("a change of psi by a chain map")
-                {
-                    eq.entry(k2).or_insert_with(fresh).0.add_basis_element(i, 1);
-                }
+            for &(i, k2) in moves.get(&g).map_or(&[][..], |v| &v[..]) {
+                eq.entry(k2).or_insert_with(fresh).0.add_basis_element(i, 1);
             }
             rows.extend(eq.into_values().map(|(m, c)| (m, c, g)));
         }
@@ -1151,8 +1138,18 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             wholes.push(whole);
             ages.push(age);
         }
+        // what each carried change forces on the cells of level s, which gives its equations
+        let users = self.users(cells);
         let begin = std::time::Instant::now();
-        let (pivots, inconsistent) = self.solve_level(s, cells, &unknowns, &tops[u..]);
+        let carried_parts: Vec<Change> = (tops[u..].iter())
+            .map(|top| {
+                self.forced(&users, top)
+                    .expect("a change of psi by a chain map")
+            })
+            .collect();
+        self.seconds[2] += begin.elapsed().as_secs_f64();
+        let begin = std::time::Instant::now();
+        let (pivots, inconsistent) = self.solve_level(s, cells, &unknowns, &carried_parts);
         self.seconds[3] += begin.elapsed().as_secs_f64();
         self.stuck |= inconsistent > 0;
         if inconsistent > 0 && !self.carrying {
@@ -1201,7 +1198,6 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
         if !self.carrying {
             return;
         }
-        let users = self.users(cells);
         let mut counts = [0usize; 5];
         // the pivots each free column moves
         let mut moving: Vec<Vec<usize>> = vec![Vec::new(); tops.len()];
@@ -1211,7 +1207,8 @@ impl<'a, F: Backbone, T: ThetaSource + ?Sized> TauOne<'a, F, T> {
             }
         }
         // each column forced up once, the changes carried being sums of columns
-        let mut parts: Vec<Option<Change>> = vec![None; tops.len()];
+        let mut parts: Vec<Option<Change>> = vec![None; u];
+        parts.extend(carried_parts.into_iter().map(Some));
         for f in (0..tops.len()).filter(|f| !is_pivot.contains(f)) {
             counts[0] += 1;
             if f < u
