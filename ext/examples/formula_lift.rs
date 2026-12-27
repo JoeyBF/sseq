@@ -2,7 +2,7 @@
 //!
 //! Usage: `formula_lift <save copy> <max stem>`.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Instant};
 
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
@@ -1222,6 +1222,12 @@ fn main() -> anyhow::Result<()> {
         c.mu.len(),
         start.elapsed()
     );
+    // SAVE_LIFT=<file>: write the lift for `LOAD_LIFT` in the exports and stop.
+    if let Ok(path) = std::env::var("SAVE_LIFT") {
+        ext::motivic_sphere::save_lift(&formula, Path::new(&path))?;
+        eprintln!("saved to {path}, {:.1?}", start.elapsed());
+        return Ok(());
+    }
     eprintln!(
         "paths {}, mu terms applied {}",
         PATHS.load(std::sync::atomic::Ordering::Relaxed),
