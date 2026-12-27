@@ -22,7 +22,9 @@ use ext::{
 ///   $\tilde K$ at $\tau = 1$ (its constant terms);
 /// - `phi_b.txt`: `s t z g r_1,r_2,..` for each term $P(R) g$ of that comparison with no $Q_i$;
 /// - `classes.txt`: `h t w order g_1 g_2 ..` for each class of $\mathrm{Ext}_{A_\mathbb{C}}$, with
-///   the generators of its cocycle (`free` for a $\tau$-free class).
+///   the generators of its cocycle (`free` for a $\tau$-free class);
+/// - `hj.txt`: `i j c:e ..` for each $\tau$-free class $i$ (its line in `classes.txt`) and each
+///   $h_j$ in range, with $h_j \cdot i = \sum \tau^e c$ (classes $c$ by line).
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -112,6 +114,58 @@ fn main() -> anyhow::Result<()> {
         writeln!(f, "{} {} {} {order} {}", c.h, c.t, c.w, rep.join(" "))?;
     }
     f.flush()?;
+    // h_j y on the cochains: the terms of D whose coefficient is the indecomposable of h_j, which
+    // is Q_0 for j = 0 and P(2^{j - 1}) otherwise
+    let mut by_degree: std::collections::HashMap<(i32, i32), Vec<usize>> = Default::default();
+    for g in 0..lean.gens.len() {
+        by_degree
+            .entry((k.level[g], lean.deg[g]))
+            .or_default()
+            .push(g);
+    }
+    let is_h = |j: u32, d: i32, c: u16| {
+        let m = k.ac.basis_element(d, u32::from(c));
+        let p: Vec<u32> = (0..m.p_part.len()).map(|i| m.p_part.get(i)).collect();
+        let p = &p[..p.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1)];
+        if j == 0 {
+            m.q_part == 1 && p.is_empty()
+        } else {
+            m.q_part == 0 && p == [1 << (j - 1)]
+        }
+    };
+    let mut f = file("hj.txt")?;
+    for (i, c) in ext.classes.iter().enumerate() {
+        if c.order.is_some() {
+            continue;
+        }
+        let rep: std::collections::HashSet<u32> = c.rep.iter().copied().collect();
+        for j in 0..8u32 {
+            let (t, w) = (c.t + (1 << j), c.w + if j == 0 { 0 } else { 1 << (j - 1) });
+            if t - c.h - 1 > max_n {
+                break;
+            }
+            let mut cells = Vec::new();
+            for &g in by_degree.get(&(c.h + 1, t)).into_iter().flatten() {
+                let odd = (lean.d[g].iter().flatten().chain(&lean.d0[g]))
+                    .filter(|&&(y, cf, _)| {
+                        rep.contains(&y) && is_h(j, t - lean.deg[y as usize], cf)
+                    })
+                    .count()
+                    % 2
+                    == 1;
+                if odd {
+                    cells.push(g as u32);
+                }
+            }
+            let Some(classes) = ext.classify(&cells, w) else {
+                writeln!(f, "{i} {j} ?")?;
+                continue;
+            };
+            let terms: Vec<String> = classes.iter().map(|(c, e)| format!("{c}:{e}")).collect();
+            writeln!(f, "{i} {j} {}", terms.join(" "))?;
+        }
+    }
+    f.flush()?;
     // the terms of D_m, and those with no Q_i, by m
     let mut stats: Vec<(usize, usize)> = Vec::new();
     for g in 0..lean.gens.len() {
@@ -121,7 +175,9 @@ fn main() -> anyhow::Result<()> {
                 stats.resize(m + 1, (0, 0));
             }
             for &(y, c, _) in dm {
-                let q = k.ac.basis_element(t - lean.deg[y as usize], u32::from(c)).q_part;
+                let q =
+                    k.ac.basis_element(t - lean.deg[y as usize], u32::from(c))
+                        .q_part;
                 stats[m].0 += 1;
                 stats[m].1 += usize::from(q == 0);
             }
