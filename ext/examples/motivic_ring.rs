@@ -39,7 +39,10 @@ fn rss() -> f64 {
 /// * `generator_products.csv`: `stem_1,..,index_1,stem_2,..,index_2,product` for every product
 ///   with an indecomposable factor, each unordered pair once; `product` lists the terms
 ///   `weight:index:power` of the product, `τ^power` times the generator of that weight and
-///   index in the product's stem and filtration, separated by spaces.
+///   index in the product's stem and filtration, separated by spaces;
+/// * `classical.csv`: `stem,filtration,weight,index,classical`, the image of each generator in
+///   classical Ext at τ = 1 as the generators of the saved resolution whose duals it is the sum
+///   of.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -186,6 +189,20 @@ fn main() -> anyhow::Result<()> {
     }
     drop(f);
     reduction(&dir, &out, max_n, &lean, &ext, &name)?;
+    drop(ring);
+    drop(k);
+    // The images at tau = 1, through the comparison from the classical resolution.
+    let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
+    let classical = SavedBackbone::read(&dir, max_n + 2, |a| max_n + a + 1)?;
+    let images = k.classical_images(&ext, &k.from_classical(&classical, max_n, max_n + 1));
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("classical.csv"))?);
+    writeln!(f, "stem,filtration,weight,index,classical")?;
+    for ((n, s, w, j), i) in &sorted {
+        let image: Vec<String> = images[*i as usize].iter().map(u32::to_string).collect();
+        writeln!(f, "{n},{s},{w},{j},{}", image.join(" "))?;
+    }
+    drop(f);
+    eprintln!("images at tau = 1: {:.1?}", start.elapsed());
     eprintln!("total {:.1?}", start.elapsed());
     Ok(())
 }

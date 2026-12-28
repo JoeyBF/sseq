@@ -845,6 +845,35 @@ impl<'a> Ktilde<'a> {
         maps
     }
 
+    /// The image at $\tau = 1$ of each class of `ext`, through the comparison `maps` from
+    /// [`Self::from_classical`]: the generators of the classical resolution in its stem and
+    /// filtration whose duals it is the sum of, by class number (empty for a $\tau$-torsion class
+    /// and outside the range of `maps`).
+    pub fn classical_images(
+        &self,
+        ext: &TauExt,
+        maps: &[BTreeMap<(i32, u32), Vec<Cell>>],
+    ) -> Vec<Vec<u32>> {
+        let deg = &self.lift.deg;
+        ext.classes
+            .iter()
+            .map(|c| {
+                let Some(level) = maps.get(c.h as usize) else {
+                    return Vec::new();
+                };
+                let rep: FxHashSet<u32> = c.rep.iter().copied().collect();
+                level
+                    .range((c.t, 0)..(c.t + 1, 0))
+                    .filter(|(_, v)| {
+                        let hits = |&&(g, _): &&Cell| deg[g as usize] == c.t && rep.contains(&g);
+                        v.iter().filter(hits).count() % 2 == 1
+                    })
+                    .map(|(&(_, z), _)| z)
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The cells of a cocycle of $h_0$ for `j` zero and of $h_j$ otherwise times that with cells
     /// `rep`: those with an odd number of terms $Q_0 z$, or $P^{2^{j-1}} z$, of $z$ in `rep` in their
     /// differential.

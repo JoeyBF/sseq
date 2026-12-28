@@ -1,7 +1,7 @@
 //! The images of the generators of $\mathrm{Ext}_{A_\mathbb{C}}$ in classical $\mathrm{Ext}$ at $\tau = 1$.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
     time::Instant,
@@ -53,21 +53,14 @@ fn main() -> anyhow::Result<()> {
 
     let mut f = std::io::BufWriter::new(std::fs::File::create(&args[3])?);
     writeln!(f, "stem,filtration,weight,index,classical")?;
+    let images = k.classical_images(&ext, &maps);
     let mut count: BTreeMap<(i32, i32, i32), usize> = BTreeMap::new();
-    for c in &ext.classes {
+    for (c, image) in ext.classes.iter().zip(&images) {
         if c.n() > max_n || c.h > max_s {
             continue;
         }
         let index = count.entry((c.n(), c.h, c.w)).or_default();
-        let rep: HashSet<u32> = c.rep.iter().copied().collect();
-        let image: Vec<String> = maps[c.h as usize]
-            .range((c.t, 0)..(c.t + 1, 0))
-            .filter(|(_, v)| {
-                let hits = |&&(g, _): &&(u32, u32)| lean.deg[g as usize] == c.t && rep.contains(&g);
-                v.iter().filter(hits).count() % 2 == 1
-            })
-            .map(|((_, z), _)| z.to_string())
-            .collect();
+        let image: Vec<String> = image.iter().map(u32::to_string).collect();
         writeln!(f, "{},{},{},{index},{}", c.n(), c.h, c.w, image.join(" "))?;
         *index += 1;
     }
