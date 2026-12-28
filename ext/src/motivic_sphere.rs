@@ -603,16 +603,42 @@ pub fn save_lift(lift: &LeanLift, path: &Path) -> anyhow::Result<()> {
 }
 
 /// Writes a lift as [`save_lift`] does, one generator at a time in order, so that it need never
-/// be held whole.
+/// be held whole; [`Self::finish`] adds its index (see [`index_path`]).
 pub struct LiftWriter {
     f: std::io::BufWriter<std::fs::File>,
+    index: std::path::PathBuf,
+    /// The bytes written.
+    at: u64,
+    /// The degree of each generator.
+    deg: Vec<i32>,
+    /// Where the terms of each generator pushed start.
+    offsets: Vec<u64>,
+    /// The constant terms of $D$ pushed, as [`LeanLift::delta`].
+    delta: Vec<(u32, u32, u8)>,
+}
+
+/// The index of the lift at `path`: where the terms of each generator start, the constant terms
+/// of $D$, and the length of the lift, so that [`PagedLift::open`] need not read the lift.
+pub fn index_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".index");
+    name.into()
 }
 
 impl LiftWriter {
-    /// Starts the file at `path` with the generators `gens`.
+    /// Starts the file at `path` with the generators `gens`, removing any index of a lift there.
     pub fn create(path: &Path, gens: &[Gen]) -> anyhow::Result<Self> {
+        let index = index_path(path);
+        if index.exists() {
+            std::fs::remove_file(&index)?;
+        }
         let mut w = Self {
             f: std::io::BufWriter::with_capacity(1 << 24, std::fs::File::create(path)?),
+            index,
+            at: 0,
+            deg: gens.iter().map(koszul_lift::gen_degree).collect(),
+            offsets: Vec::with_capacity(gens.len()),
+            delta: Vec::new(),
         };
         w.put(gens.len() as u32)?;
         for g in gens {
@@ -620,25 +646,31 @@ impl LiftWriter {
             w.put(g.1.0 as u32)?;
             w.put(g.1.1)?;
             for &e in &g.2 {
-                std::io::Write::write_all(&mut w.f, &e.to_le_bytes())?;
+                w.bytes(&e.to_le_bytes())?;
             }
         }
         Ok(w)
     }
 
+    /// Raw bytes.
+    fn bytes(&mut self, b: &[u8]) -> anyhow::Result<()> {
+        std::io::Write::write_all(&mut self.f, b)?;
+        self.at += b.len() as u64;
+        Ok(())
+    }
+
     /// A word.
     fn put(&mut self, x: u32) -> anyhow::Result<()> {
-        std::io::Write::write_all(&mut self.f, &x.to_le_bytes())?;
-        Ok(())
+        self.bytes(&x.to_le_bytes())
     }
 
     /// One list of terms.
     fn terms(&mut self, v: &[koszul_lift::Term]) -> anyhow::Result<()> {
         self.put(v.len() as u32)?;
         for &(g, i, e) in v {
-            std::io::Write::write_all(&mut self.f, &g.to_le_bytes())?;
-            std::io::Write::write_all(&mut self.f, &i.to_le_bytes())?;
-            std::io::Write::write_all(&mut self.f, &[e])?;
+            self.bytes(&g.to_le_bytes())?;
+            self.bytes(&i.to_le_bytes())?;
+            self.bytes(&[e])?;
         }
         Ok(())
     }
@@ -649,6 +681,14 @@ impl LiftWriter {
         d0: &[koszul_lift::Term],
         d: &[Vec<koszul_lift::Term>],
     ) -> anyhow::Result<()> {
+        let g = self.offsets.len();
+        self.offsets.push(self.at);
+        for &(g2, idx, e) in d.iter().flatten() {
+            if self.deg[g2 as usize] == self.deg[g] {
+                debug_assert_eq!(idx, 0);
+                self.delta.push((g as u32, g2, e));
+            }
+        }
         self.terms(d0)?;
         self.put(d.len() as u32)?;
         for dm in d {
@@ -657,9 +697,26 @@ impl LiftWriter {
         Ok(())
     }
 
-    /// Flushes the file.
+    /// Flushes the file and writes its index.
     pub fn finish(mut self) -> anyhow::Result<()> {
-        std::io::Write::flush(&mut self.f)?;
+        use std::io::Write;
+        anyhow::ensure!(
+            self.offsets.len() == self.deg.len(),
+            "not every generator pushed"
+        );
+        self.f.flush()?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&self.index)?);
+        f.write_all(&self.at.to_le_bytes())?;
+        for &o in &self.offsets {
+            f.write_all(&o.to_le_bytes())?;
+        }
+        f.write_all(&(self.delta.len() as u64).to_le_bytes())?;
+        for &(g, g2, e) in &self.delta {
+            f.write_all(&g.to_le_bytes())?;
+            f.write_all(&g2.to_le_bytes())?;
+            f.write_all(&[e])?;
+        }
+        f.flush()?;
         Ok(())
     }
 }
@@ -770,24 +827,18 @@ pub struct PagedLift {
 
 impl PagedLift {
     /// The lift at `path` with no terms held, a way to read its levels, and its constant terms
-    /// (as [`LeanLift::delta`]), read in one pass over the file.
+    /// (as [`LeanLift::delta`]): from its index if it has one, else in one pass over the file.
     pub fn open(path: &Path) -> anyhow::Result<(LeanLift, Self, Vec<(u32, u32, u8)>)> {
         let mut f = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(path)?);
-        let (gens, mut at) = lift_file::gens(&mut f)?;
+        let (gens, at) = lift_file::gens(&mut f)?;
         let lift = skeleton(gens);
-        let mut offsets = Vec::with_capacity(lift.gens.len());
+        let len = std::fs::metadata(path)?.len();
+        let (offsets, delta) = match Self::read_index(path, lift.gens.len(), len)? {
+            Some(index) => index,
+            None => Self::scan(&mut f, &lift, at)?,
+        };
         let mut runs: Vec<Vec<std::ops::Range<u32>>> = Vec::new();
-        let mut delta = Vec::new();
         for g in 0..lift.gens.len() {
-            offsets.push(at);
-            let (_, d, bytes) = lift_file::record(&mut f)?;
-            at += bytes;
-            for &(g2, idx, e) in d.iter().flatten() {
-                if lift.deg[g2 as usize] == lift.deg[g] {
-                    debug_assert_eq!(idx, 0);
-                    delta.push((g as u32, g2, e));
-                }
-            }
             let h = gen_h(&lift.gens[g]) as usize;
             if runs.len() <= h {
                 runs.resize(h + 1, Vec::new());
@@ -803,6 +854,68 @@ impl PagedLift {
             runs,
         };
         Ok((lift, paged, delta))
+    }
+
+    /// The offsets and constant terms from the index of the lift at `path`, if it has one for
+    /// `n` generators and `len` bytes.
+    fn read_index(
+        path: &Path,
+        n: usize,
+        len: u64,
+    ) -> anyhow::Result<Option<(Vec<u64>, Vec<(u32, u32, u8)>)>> {
+        use std::io::Read;
+        let Ok(file) = std::fs::File::open(index_path(path)) else {
+            return Ok(None);
+        };
+        let mut f = std::io::BufReader::with_capacity(1 << 24, file);
+        let mut long = || -> anyhow::Result<u64> {
+            let mut b = [0u8; 8];
+            f.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b))
+        };
+        if long()? != len {
+            return Ok(None);
+        }
+        let offsets = (0..n)
+            .map(|_| long())
+            .collect::<anyhow::Result<Vec<u64>>>()?;
+        let m = long()? as usize;
+        let mut raw = vec![0u8; m * 9];
+        f.read_exact(&mut raw)?;
+        let delta = raw
+            .chunks_exact(9)
+            .map(|c| {
+                (
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    c[8],
+                )
+            })
+            .collect();
+        Ok(Some((offsets, delta)))
+    }
+
+    /// The offsets and constant terms of `lift`'s generators, reading `f` from the end of the
+    /// generators, `at` bytes in.
+    fn scan(
+        f: &mut impl std::io::Read,
+        lift: &LeanLift,
+        mut at: u64,
+    ) -> anyhow::Result<(Vec<u64>, Vec<(u32, u32, u8)>)> {
+        let mut offsets = Vec::with_capacity(lift.gens.len());
+        let mut delta = Vec::new();
+        for g in 0..lift.gens.len() {
+            offsets.push(at);
+            let (_, d, bytes) = lift_file::record(f)?;
+            at += bytes;
+            for &(g2, idx, e) in d.iter().flatten() {
+                if lift.deg[g2 as usize] == lift.deg[g] {
+                    debug_assert_eq!(idx, 0);
+                    delta.push((g as u32, g2, e));
+                }
+            }
+        }
+        Ok((offsets, delta))
     }
 
     /// Holds in `lift` the terms of the generators of the levels in `levels` and of no others.

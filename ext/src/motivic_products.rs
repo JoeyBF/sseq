@@ -1287,20 +1287,26 @@ mod tests {
         let lean = KoszulLift::new_box(&classical, max_h, max_t, box_n, Build::Lean).lean();
         let path = std::env::temp_dir().join(format!("paged_lift_{}.bin", std::process::id()));
         crate::motivic_sphere::save_lift(&lean, &path).unwrap();
-        let (skeleton, paged, delta) = PagedLift::open(&path).unwrap();
         let mut delta_held = lean.delta();
-        let mut delta_paged = delta;
         delta_held.sort_unstable();
-        delta_paged.sort_unstable();
-        assert_eq!(delta_held, delta_paged);
         let want = Ktilde::new(&lean, max_t, box_n - 2)
             .with_koszul()
             .from_classical(&classical, MAX_N, MAX_N);
-        let got = Ktilde::paged(skeleton, paged, max_t, box_n - 2)
-            .with_koszul()
-            .from_classical(&classical, MAX_N, MAX_N);
+        // From the index, then from a scan of the lift once the index is gone.
+        let index = crate::motivic_sphere::index_path(&path);
+        for read in ["index", "scan"] {
+            if read == "scan" {
+                std::fs::remove_file(&index).unwrap();
+            }
+            let (skeleton, paged, mut delta) = PagedLift::open(&path).unwrap();
+            delta.sort_unstable();
+            assert_eq!(delta_held, delta, "{read}");
+            let got = Ktilde::paged(skeleton, paged, max_t, box_n - 2)
+                .with_koszul()
+                .from_classical(&classical, MAX_N, MAX_N);
+            assert_eq!(want, got, "{read}");
+        }
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(want, got);
     }
 
     /// At $\tau = 1$ the classes that some power of $\tau$ kills are zero, and the others are a
