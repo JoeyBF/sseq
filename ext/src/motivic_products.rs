@@ -246,21 +246,27 @@ impl<'a> Ktilde<'a> {
         }
         let unit = by_level[0][0];
         // w(g) = w(g') + e + sign · w(c) on every term τ^e c g' of D g.
-        let mut fits = [0usize; 2];
-        let mut total = 0;
-        for (g, dg) in lift.d.iter().enumerate() {
-            for &(g2, c, e) in dg.iter().flatten().chain(&lift.d0[g]) {
-                let cd = lift.deg[g] - lift.deg[g2 as usize];
-                if cd > max_t {
-                    continue;
+        let (fits, total) = (0..lift.d.len())
+            .into_maybe_par_iter()
+            .map(|g| {
+                let (mut fits, mut total) = ([0usize; 2], 0usize);
+                for &(g2, c, e) in lift.d[g].iter().flatten().chain(&lift.d0[g]) {
+                    let cd = lift.deg[g] - lift.deg[g2 as usize];
+                    if cd > max_t {
+                        continue;
+                    }
+                    let wc = ac.weight(cd, u32::from(c));
+                    let lhs = weight[g] - weight[g2 as usize] - e as i32;
+                    total += 1;
+                    fits[0] += usize::from(lhs == wc);
+                    fits[1] += usize::from(lhs == -wc);
                 }
-                let wc = ac.weight(cd, u32::from(c));
-                let lhs = weight[g] - weight[g2 as usize] - e as i32;
-                total += 1;
-                fits[0] += usize::from(lhs == wc);
-                fits[1] += usize::from(lhs == -wc);
-            }
-        }
+                (fits, total)
+            })
+            .reduce(
+                || ([0, 0], 0),
+                |(a, s), (b, t)| ([a[0] + b[0], a[1] + b[1]], s + t),
+            );
         let sign = if fits[0] == total {
             1
         } else if fits[1] == total {
