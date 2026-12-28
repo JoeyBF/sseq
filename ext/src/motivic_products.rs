@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use algebra::{
     MotivicMilnorAlgebra,
     milnor_algebra::PPart,
-    motivic::milnor::{Bigraded, Dual, Monomial, multiply_closed},
+    motivic::milnor::{Bigraded, Dual, Monomial, product_via_classical},
 };
 use dashmap::DashMap;
 use fp::{
@@ -113,8 +113,8 @@ impl AcMul {
                 *self.engine.basis_element(d2, i2 as usize),
                 *self.engine.basis_element(d1, i1 as usize),
             );
-            (multiply_closed(x, y).into_iter())
-                .map(|z| {
+            (product_via_classical(y.0, x.0).into_iter())
+                .map(|(z, _)| {
                     let i = self.engine.index_of(d1 + d2, &z);
                     i.expect("product landed outside the basis") as u32
                 })
