@@ -8,7 +8,7 @@ use std::{
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
     milnor_algebra::{MilnorBasisElement, PPart},
-    motivic::milnor::{Bigraded, multiply_closed},
+    motivic::milnor::{Bigraded, product_via_classical},
 };
 use fp::{prime::TWO, vector::FpVector};
 use rustc_hash::FxHashMap;
@@ -1473,9 +1473,9 @@ impl KoszulLift {
                     *engine.basis_element(d2, i2 as usize),
                     *engine.basis_element(d1, i1 as usize),
                 );
-                multiply_closed(x, y)
+                product_via_classical(y.0, x.0)
                     .into_iter()
-                    .map(|z| {
+                    .map(|(z, _)| {
                         let idx = engine.index_of(d1 + d2, &z);
                         let idx = idx.expect("product landed outside the basis");
                         u16::try_from(idx).expect("Milnor index past u16")
