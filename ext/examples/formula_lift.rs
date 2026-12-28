@@ -1985,7 +1985,7 @@ impl<'a, 'k, B: Backbone + Sync> Lifter<'a, 'k, B> {
 
     /// H on an element of degree `d`.
     fn h(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
-        let lift = self.k.lift;
+        let lift: &LeanLift = &self.k.lift;
         let mut out = Vec::new();
         for &(g, b) in x {
             let (a, y, l) = lift.gens[g as usize];
@@ -2013,7 +2013,7 @@ impl<'a, 'k, B: Backbone + Sync> Lifter<'a, 'k, B> {
 
     /// delta = D minus its Koszul part, on an element of degree `d`.
     fn delta(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
-        let lift = self.k.lift;
+        let lift: &LeanLift = &self.k.lift;
         let mut out = Vec::new();
         for &(g, b) in x {
             let bd = self.bd(d, g);
@@ -2027,7 +2027,7 @@ impl<'a, 'k, B: Backbone + Sync> Lifter<'a, 'k, B> {
 
     /// i s_C p on a cycle of degree `d`: the classical part solved one filtration up.
     fn isp(&self, x: &[motivic_products::Cell], d: i32) -> Elt {
-        let lift = self.k.lift;
+        let lift: &LeanLift = &self.k.lift;
         let mut rhs: Vec<(R, (i32, u32))> = Vec::new();
         let mut a0 = None;
         for &(g, b) in x {
@@ -2097,7 +2097,7 @@ impl<'a, 'k, B: Backbone + Sync> Lifter<'a, 'k, B> {
         depth: i32,
         reach: i32,
     ) -> motivic_products::ChainMap {
-        let lift = self.k.lift;
+        let lift: &LeanLift = &self.k.lift;
         let unit = self.k.unit;
         let mut levels: Vec<FxHashMap<u32, Vec<motivic_products::Cell>>> = vec![
             rep.iter()
