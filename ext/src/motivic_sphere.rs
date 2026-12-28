@@ -595,37 +595,73 @@ impl TauExt {
 /// Writes `lift` to `path`: the generators, then $D_0$ and each $D_m$ of each, as little-endian
 /// words.
 pub fn save_lift(lift: &LeanLift, path: &Path) -> anyhow::Result<()> {
-    use std::io::Write;
-    type W = std::io::BufWriter<std::fs::File>;
-    let mut f: W = std::io::BufWriter::with_capacity(1 << 24, std::fs::File::create(path)?);
-    let put = |f: &mut W, x: u32| f.write_all(&x.to_le_bytes());
-    put(&mut f, lift.gens.len() as u32)?;
-    for g in &lift.gens {
-        put(&mut f, g.0 as u32)?;
-        put(&mut f, g.1.0 as u32)?;
-        put(&mut f, g.1.1)?;
-        for &e in &g.2 {
-            f.write_all(&e.to_le_bytes())?;
-        }
+    let mut w = LiftWriter::create(path, &lift.gens)?;
+    for (g, dg) in lift.d.iter().enumerate() {
+        w.push(&lift.d0[g], dg)?;
     }
-    let terms = |f: &mut W, v: &[koszul_lift::Term]| -> anyhow::Result<()> {
-        put(f, v.len() as u32)?;
+    w.finish()
+}
+
+/// Writes a lift as [`save_lift`] does, one generator at a time in order, so that it need never
+/// be held whole.
+pub struct LiftWriter {
+    f: std::io::BufWriter<std::fs::File>,
+}
+
+impl LiftWriter {
+    /// Starts the file at `path` with the generators `gens`.
+    pub fn create(path: &Path, gens: &[Gen]) -> anyhow::Result<Self> {
+        let mut w = Self {
+            f: std::io::BufWriter::with_capacity(1 << 24, std::fs::File::create(path)?),
+        };
+        w.put(gens.len() as u32)?;
+        for g in gens {
+            w.put(g.0 as u32)?;
+            w.put(g.1.0 as u32)?;
+            w.put(g.1.1)?;
+            for &e in &g.2 {
+                std::io::Write::write_all(&mut w.f, &e.to_le_bytes())?;
+            }
+        }
+        Ok(w)
+    }
+
+    /// A word.
+    fn put(&mut self, x: u32) -> anyhow::Result<()> {
+        std::io::Write::write_all(&mut self.f, &x.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// One list of terms.
+    fn terms(&mut self, v: &[koszul_lift::Term]) -> anyhow::Result<()> {
+        self.put(v.len() as u32)?;
         for &(g, i, e) in v {
-            f.write_all(&g.to_le_bytes())?;
-            f.write_all(&i.to_le_bytes())?;
-            f.write_all(&[e])?;
+            std::io::Write::write_all(&mut self.f, &g.to_le_bytes())?;
+            std::io::Write::write_all(&mut self.f, &i.to_le_bytes())?;
+            std::io::Write::write_all(&mut self.f, &[e])?;
         }
         Ok(())
-    };
-    for (g, dg) in lift.d.iter().enumerate() {
-        terms(&mut f, &lift.d0[g])?;
-        put(&mut f, dg.len() as u32)?;
-        for dm in dg {
-            terms(&mut f, dm)?;
-        }
     }
-    f.flush()?;
-    Ok(())
+
+    /// The $D_0$ and the $D_m$ of the next generator.
+    pub fn push(
+        &mut self,
+        d0: &[koszul_lift::Term],
+        d: &[Vec<koszul_lift::Term>],
+    ) -> anyhow::Result<()> {
+        self.terms(d0)?;
+        self.put(d.len() as u32)?;
+        for dm in d {
+            self.terms(dm)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the file.
+    pub fn finish(mut self) -> anyhow::Result<()> {
+        std::io::Write::flush(&mut self.f)?;
+        Ok(())
+    }
 }
 
 /// Little-endian words of a lift written by [`save_lift`].

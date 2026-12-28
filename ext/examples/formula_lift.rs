@@ -2,7 +2,12 @@
 //!
 //! Usage: `formula_lift <save copy> <max stem>`.
 
-use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use algebra::{
     Algebra, MilnorAlgebra, MotivicMilnorAlgebra,
@@ -608,6 +613,10 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
     v
 }
 
+/// The ranges of generators `SAVE_LIFT` builds and writes one at a time: more hold less at once,
+/// against less sharing of the action tables between generators of one $K$.
+const SAVE_CHUNKS: usize = 64;
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -865,7 +874,12 @@ fn main() -> anyhow::Result<()> {
                 .collect()
         })
         .collect();
-    let build = || -> Vec<Vec<Vec<(u32, u16, u8)>>> {
+    // Tags the entries of the per-thread action tables with the task that filled them, across
+    // every build.
+    let stamp = std::sync::atomic::AtomicU32::new(1);
+    // The operations of each classical generator, grouped by what a cell does with them, and
+    // the number of distinct (b2, l).
+    let prepare = || -> (FxHashMap<X, Ops>, usize) {
         let mut xs: Vec<(i32, (i32, u32))> = lean.gens.iter().map(|g| (g.0, g.1)).collect();
         xs.sort_unstable();
         xs.dedup();
@@ -1050,18 +1064,24 @@ fn main() -> anyhow::Result<()> {
                 .collect();
         }
         let n_ops = op_number.len();
-        let stamp = std::sync::atomic::AtomicU32::new(1);
         eprintln!(
             "  group {:.2?}, {} groups",
             t.elapsed(),
             grouped.values().map(|o| o.groups.len()).sum::<usize>()
         );
+        (grouped, n_ops)
+    };
+    // D on the generators `gens`, by the formula, from what `prepare` gives.
+    let cells = |grouped: &FxHashMap<X, Ops>,
+                 n_ops: usize,
+                 gens: &[usize]|
+     -> Vec<(usize, Vec<(u32, u16, u8)>)> {
         let t = Instant::now();
         // The cells of each gamma_K together, so that the action on gamma_K gamma_l is shared
         // by every generator and stays in a small table.
         let mut by_k: FxHashMap<L, Vec<usize>> = FxHashMap::default();
-        for (gi, g) in lean.gens.iter().enumerate() {
-            by_k.entry(g.2).or_default().push(gi);
+        for &gi in gens {
+            by_k.entry(lean.gens[gi].2).or_default().push(gi);
         }
         let mut tasks: Vec<(L, Vec<usize>)> = by_k.into_iter().collect();
         // The largest first, for the balance.
@@ -1167,10 +1187,8 @@ fn main() -> anyhow::Result<()> {
                 r
             })
             .collect();
-        let mut out: Vec<Vec<Vec<(u32, u16, u8)>>> = vec![Vec::new(); lean.gens.len()];
-        for (gi, v) in done.into_iter().flatten() {
-            out[gi] = vec![v];
-        }
+        let mut done: Vec<(usize, Vec<(u32, u16, u8)>)> = done.into_iter().flatten().collect();
+        done.sort_unstable_by_key(|e| e.0);
         eprintln!(
             "  act cache (misses since clear, clears): {:?}",
             source.act_stats()
@@ -1191,8 +1209,40 @@ fn main() -> anyhow::Result<()> {
             ld(&TARGETS)
         );
         eprintln!("  finds that hit a cell: {}", ld(&HITS));
+        done
+    };
+    // D on every generator.
+    let build = || -> Vec<Vec<Vec<(u32, u16, u8)>>> {
+        let (grouped, n_ops) = prepare();
+        let all: Vec<usize> = (0..lean.gens.len()).collect();
+        let mut out: Vec<Vec<Vec<(u32, u16, u8)>>> = vec![Vec::new(); lean.gens.len()];
+        for (gi, v) in cells(&grouped, n_ops, &all) {
+            out[gi] = vec![v];
+        }
         out
     };
+    // SAVE_LIFT=<file>: write the lift for `LOAD_LIFT` in the exports and stop, a range of
+    // generators at a time, so that it is never held whole.
+    if let Ok(path) = std::env::var("SAVE_LIFT") {
+        let (grouped, n_ops) = prepare();
+        let n = lean.gens.len();
+        let mut w = ext::motivic_sphere::LiftWriter::create(Path::new(&path), &lean.gens)?;
+        let mut terms = 0usize;
+        for start in (0..n).step_by(n.div_ceil(SAVE_CHUNKS)) {
+            let range: Vec<usize> = (start..(start + n.div_ceil(SAVE_CHUNKS)).min(n)).collect();
+            for (gi, v) in cells(&grouped, n_ops, &range) {
+                terms += v.len();
+                w.push(&lean.d0[gi], &[v])?;
+            }
+        }
+        w.finish()?;
+        eprintln!(
+            "formula: {terms} terms, {} with a negative power of tau; saved to {path}, {:.1?}",
+            negative.load(std::sync::atomic::Ordering::Relaxed),
+            start.elapsed()
+        );
+        return Ok(());
+    }
     let t0 = Instant::now();
     let d = build();
     let first = t0.elapsed();
@@ -1222,12 +1272,6 @@ fn main() -> anyhow::Result<()> {
         c.mu.len(),
         start.elapsed()
     );
-    // SAVE_LIFT=<file>: write the lift for `LOAD_LIFT` in the exports and stop.
-    if let Ok(path) = std::env::var("SAVE_LIFT") {
-        ext::motivic_sphere::save_lift(&formula, Path::new(&path))?;
-        eprintln!("saved to {path}, {:.1?}", start.elapsed());
-        return Ok(());
-    }
     eprintln!(
         "paths {}, mu terms applied {}",
         PATHS.load(std::sync::atomic::Ordering::Relaxed),
