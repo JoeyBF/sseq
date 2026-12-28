@@ -258,7 +258,7 @@ impl TauExt {
         delta: impl IntoIterator<Item = (u32, u32, u32)>,
         max_h: i32,
     ) -> Self {
-        Self::from_complex_truncated(weight, hdeg, deg, delta, max_h, &|_| u32::MAX)
+        Self::reduce(weight, hdeg, deg, delta, max_h, None)
     }
 
     /// [`Self::from_complex`] with $\delta$ of each cell `c` known only modulo $\tau^{P + 1}$
@@ -279,7 +279,21 @@ impl TauExt {
         max_h: i32,
         max_pow: &(dyn Fn(u32) -> u32 + Sync),
     ) -> Self {
+        Self::reduce(weight, hdeg, deg, delta, max_h, Some(max_pow))
+    }
+
+    /// [`Self::from_complex_truncated`], with $\delta$ known in full if `max_pow` is `None`: no
+    /// class is then known only to a power, and [`TauClass::touched`] is left empty.
+    fn reduce(
+        weight: Vec<i32>,
+        hdeg: Vec<i32>,
+        deg: Vec<i32>,
+        delta: impl IntoIterator<Item = (u32, u32, u32)>,
+        max_h: i32,
+        truncation: Option<&(dyn Fn(u32) -> u32 + Sync)>,
+    ) -> Self {
         use maybe_rayon::prelude::*;
+        let max_pow = |c: u32| truncation.map_or(u32::MAX, |f| f(c));
         let n = weight.len();
         // δ on cochains: the column of cell g' lists the cells g with τ^e g' in D g.
         let mut cols: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -368,7 +382,9 @@ impl TauExt {
                     let mut touched = vec![i as u32];
                     for s in added {
                         v = xor_sorted(&v, &sources_of[&s]);
-                        touched.extend_from_slice(&touched_of[&s]);
+                        if truncation.is_some() {
+                            touched.extend_from_slice(&touched_of[&s]);
+                        }
                     }
                     touched.sort_unstable();
                     touched.dedup();
@@ -377,7 +393,9 @@ impl TauExt {
                             out.pairs.push((low, i as u32, col.clone()));
                             pivots.insert(low, (col, i as u32, first));
                             sources_of.insert(i as u32, v);
-                            touched_of.insert(i as u32, touched);
+                            if truncation.is_some() {
+                                touched_of.insert(i as u32, touched);
+                            }
                         }
                         None => {
                             // Known through the weight below the first position not known.
@@ -473,7 +491,7 @@ impl TauExt {
                     },
                     cell: c,
                     rep,
-                    touched: if order == u32::MAX {
+                    touched: if order == u32::MAX && truncation.is_some() {
                         touched.iter().map(|&p| b.cells[p as usize]).collect()
                     } else {
                         Vec::new()
