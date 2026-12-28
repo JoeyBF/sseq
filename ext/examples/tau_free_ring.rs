@@ -269,12 +269,14 @@ impl Filtration {
 /// A basis element of the $\tau$-free part: its weight and its image at $\tau = 1$.
 type Generator = (i32, V);
 
-/// The basis of each bidegree: each weight's elements are first the products of earlier
-/// generators by those of `factor_order`, in that order, that are new modulo the higher weights
-/// and the elements already chosen, then the rows of the echelon form of `F_w`.
+/// The basis of each bidegree: with `seed`, each weight's elements are first the products of
+/// earlier generators by h_0, h_1, .. and then by those of every bidegree by filtration and stem,
+/// that are new modulo the higher weights and the elements already chosen; then the rows of the
+/// echelon form of `F_w`. Without `seed`, a bidegree's basis depends on its own filtration only.
 fn seeded_basis(
     filtrations: &BTreeMap<Ns, Filtration>,
     classical: &mut Classical,
+    seed: bool,
 ) -> BTreeMap<Ns, Vec<Generator>> {
     let mut order: Vec<Ns> = (0..8).map(|j| ((1 << j) - 1, 1)).collect();
     let mut rest: Vec<Ns> = filtrations
@@ -284,6 +286,9 @@ fn seeded_basis(
         .collect();
     rest.sort_by_key(|&(n, s)| (s, n));
     order.extend(rest);
+    if !seed {
+        order.clear();
+    }
     let mut by_s: Vec<Ns> = filtrations.keys().copied().collect();
     by_s.sort_by_key(|&(n, s)| (s, n));
     let mut basis: BTreeMap<Ns, Vec<Generator>> = BTreeMap::new();
@@ -348,6 +353,11 @@ fn seeded_basis(
 /// $\tau = 1$, as the indices of the duals it is the sum of), and `products.csv`,
 /// `n1,s1,i1,w1,n2,s2,i2,w2,n,s,product`, each unordered pair of generators with a non-zero
 /// product once, `product` listing `i:k` for $\tau^k$ times generator `i`.
+///
+/// `UNKNOWN=<csv>` lists the bidegrees `stem,filtration` whose filtration is not known (the images
+/// then need only span the right filtration elsewhere): products landing there are written to
+/// `unknown_products.csv` instead, those of generators there are absent, and the basis is not
+/// seeded, since seeding would draw on them.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let ring = PathBuf::from(&args[1]);
@@ -390,7 +400,19 @@ fn main() -> anyhow::Result<()> {
             (ns, Filtration(steps))
         })
         .collect();
-    let basis = seeded_basis(&filtrations, &mut classical);
+    let unknown: Option<std::collections::HashSet<Ns>> = match std::env::var("UNKNOWN") {
+        Ok(path) => {
+            let mut set = std::collections::HashSet::new();
+            for l in BufReader::new(std::fs::File::open(path)?).lines().skip(1) {
+                let l = l?;
+                let (n, s) = l.split_once(',').ok_or_else(|| anyhow::anyhow!("{l}"))?;
+                set.insert((n.parse()?, s.parse()?));
+            }
+            Some(set)
+        }
+        Err(_) => None,
+    };
+    let basis = seeded_basis(&filtrations, &mut classical, unknown.is_none());
 
     let mut f = BufWriter::new(std::fs::File::create(out.join("basis.csv"))?);
     writeln!(f, "n,s,i,w,image")?;
@@ -416,7 +438,9 @@ fn main() -> anyhow::Result<()> {
         .collect();
     let mut f = BufWriter::new(std::fs::File::create(out.join("products.csv"))?);
     writeln!(f, "n1,s1,i1,w1,n2,s2,i2,w2,n,s,product")?;
-    let (mut nonzero, mut jumps, mut mixed) = (0usize, 0usize, 0usize);
+    let mut lost = BufWriter::new(std::fs::File::create(out.join("unknown_products.csv"))?);
+    writeln!(lost, "n1,s1,i1,n2,s2,i2,n,s")?;
+    let (mut nonzero, mut jumps, mut mixed, mut unread) = (0usize, 0usize, 0usize, 0usize);
     for (a, &(x, i)) in gens.iter().enumerate() {
         for &(y, j) in &gens[a..] {
             let ns = (x.0 + y.0, x.1 + y.1);
@@ -427,7 +451,18 @@ fn main() -> anyhow::Result<()> {
             let Some(p) = classical.product(x, u, y, v).filter(|&p| p != 0) else {
                 continue;
             };
-            let target = &basis[&ns];
+            if unknown.as_ref().is_some_and(|u| u.contains(&ns)) {
+                unread += 1;
+                writeln!(
+                    lost,
+                    "{},{},{i},{},{},{j},{},{}",
+                    x.0, x.1, y.0, y.1, ns.0, ns.1
+                )?;
+                continue;
+            }
+            let target = basis
+                .get(&ns)
+                .ok_or_else(|| anyhow::anyhow!("{x:?}*{y:?} lands where nothing is free"))?;
             let rows: Vec<V> = target.iter().map(|g| g.1).collect();
             let terms = solve(&rows, p).ok_or_else(|| anyhow::anyhow!("{x:?}*{y:?} not in F"))?;
             let powers: Vec<i32> = terms.iter().map(|&k| target[k].0 - w1 - w2).collect();
@@ -463,7 +498,7 @@ fn main() -> anyhow::Result<()> {
     }
     eprintln!(
         "{} generators, {nonzero} non-zero products: {jumps} by a single power of tau, {mixed} with \
-         several",
+         several; {unread} landing where the filtration is not known",
         gens.len()
     );
     Ok(())
