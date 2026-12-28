@@ -10,11 +10,12 @@ use std::{
 use ext::{
     koszul_lift::{Build, KoszulLift},
     motivic_products::Ktilde,
-    motivic_sphere::{SavedBackbone, TauExt, load_lift},
+    motivic_sphere::{PagedLift, SavedBackbone, TauExt},
 };
 
 /// Usage: `motivic_to_classical <save copy> <max stem> <out file>`, with `LOAD_LIFT=<file>` to
-/// read the lifted differential saved for the same range instead of lifting.
+/// read the lifted differential saved for the same range instead of lifting, a few levels at a
+/// time.
 ///
 /// Writes `stem,filtration,weight,index,classical` for each generator, named as by `motivic_ring`:
 /// `classical` lists the generators of the saved resolution in that stem and filtration whose
@@ -27,17 +28,24 @@ fn main() -> anyhow::Result<()> {
     let max_t = box_n + max_h + 1;
     let max_s = max_n + 1;
     let start = Instant::now();
-    let lean = match std::env::var("LOAD_LIFT") {
-        Ok(path) => load_lift(Path::new(&path))?,
+    let (ext, k) = match std::env::var("LOAD_LIFT") {
+        Ok(path) => {
+            let (lift, paged, delta) = PagedLift::open(Path::new(&path))?;
+            eprintln!("D: {:.1?}", start.elapsed());
+            let ext = TauExt::with_delta(&lift, delta, max_h);
+            eprintln!("Ext: {:.1?}", start.elapsed());
+            (ext, Ktilde::paged(lift, paged, max_t, box_n - 2))
+        }
         Err(_) => {
             let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
-            KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean()
+            let lean = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean();
+            eprintln!("D: {:.1?}", start.elapsed());
+            let ext = TauExt::new(&lean, max_h);
+            eprintln!("Ext: {:.1?}", start.elapsed());
+            (ext, Ktilde::owning(lean, max_t, box_n - 2))
         }
     };
-    eprintln!("D: {:.1?}", start.elapsed());
-    let ext = TauExt::new(&lean, max_h);
-    eprintln!("Ext: {:.1?}", start.elapsed());
-    let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
+    let mut k = k.with_koszul();
     eprintln!("{} generators, {:.1?}", ext.classes.len(), start.elapsed());
     let classical = SavedBackbone::read(&dir, max_s + 1, |a| max_n + a + 1)?;
     let maps = k.from_classical(&classical, max_n, max_s);

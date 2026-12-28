@@ -228,9 +228,19 @@ impl TauExt {
     ///
     /// If a term of $\delta$ is not homogeneous in weight.
     pub fn new(lift: &LeanLift, max_h: i32) -> Self {
+        Self::with_delta(lift, lift.delta(), max_h)
+    }
+
+    /// As [`Self::new`], with the constant terms of $D$ given (as [`LeanLift::delta`]), so that
+    /// `lift` need hold only its generators.
+    ///
+    /// # Panics
+    ///
+    /// If a term of $\delta$ is not homogeneous in weight.
+    pub fn with_delta(lift: &LeanLift, delta: Vec<(u32, u32, u8)>, max_h: i32) -> Self {
         let weight: Vec<i32> = lift.gens.iter().map(gen_weight).collect();
         let hdeg: Vec<i32> = lift.gens.iter().map(gen_h).collect();
-        let delta = lift.delta().into_iter().map(|(g, g2, e)| (g, g2, e as u32));
+        let delta = delta.into_iter().map(|(g, g2, e)| (g, g2, e as u32));
         Self::from_complex(weight, hdeg, lift.deg.clone(), delta, max_h)
     }
 
@@ -600,36 +610,48 @@ pub fn save_lift(lift: &LeanLift, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads what [`save_lift`] wrote.
-pub fn load_lift(path: &Path) -> anyhow::Result<LeanLift> {
+/// Little-endian words of a lift written by [`save_lift`].
+mod lift_file {
     use std::io::Read;
-    type R = std::io::BufReader<std::fs::File>;
-    let mut f: R = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(path)?);
-    let word = |f: &mut R| -> anyhow::Result<u32> {
+
+    use crate::{algebraic_novikov::QDOWN_VARS, koszul_lift::Term, tau_lift::Gen};
+
+    /// The bytes of one term.
+    const TERM: usize = 7;
+
+    /// A word.
+    pub(super) fn word(f: &mut impl Read) -> anyhow::Result<u32> {
         let mut b = [0u8; 4];
         f.read_exact(&mut b)?;
         Ok(u32::from_le_bytes(b))
-    };
-    let n = word(&mut f)? as usize;
-    let mut gens = Vec::with_capacity(n);
-    for _ in 0..n {
-        let a = word(&mut f)? as i32;
-        let t = word(&mut f)? as i32;
-        let i = word(&mut f)?;
-        let mut k = [0u16; crate::algebraic_novikov::QDOWN_VARS];
-        for e in &mut k {
-            let mut b = [0u8; 2];
-            f.read_exact(&mut b)?;
-            *e = u16::from_le_bytes(b);
-        }
-        gens.push((a, (t, i), k));
     }
-    let terms = |f: &mut R| -> anyhow::Result<Vec<koszul_lift::Term>> {
+
+    /// The generators that open the file, and the number of bytes they take.
+    pub(super) fn gens(f: &mut impl Read) -> anyhow::Result<(Vec<Gen>, u64)> {
+        let n = word(f)? as usize;
+        let mut gens = Vec::with_capacity(n);
+        for _ in 0..n {
+            let a = word(f)? as i32;
+            let t = word(f)? as i32;
+            let i = word(f)?;
+            let mut k = [0u16; QDOWN_VARS];
+            for e in &mut k {
+                let mut b = [0u8; 2];
+                f.read_exact(&mut b)?;
+                *e = u16::from_le_bytes(b);
+            }
+            gens.push((a, (t, i), k));
+        }
+        Ok((gens, 4 + n as u64 * (12 + 2 * QDOWN_VARS as u64)))
+    }
+
+    /// One list of terms, and the number of bytes it takes.
+    fn terms(f: &mut impl Read) -> anyhow::Result<(Vec<Term>, u64)> {
         let len = word(f)? as usize;
-        let mut raw = vec![0u8; len * 7];
+        let mut raw = vec![0u8; len * TERM];
         f.read_exact(&mut raw)?;
-        Ok(raw
-            .chunks_exact(7)
+        let terms = raw
+            .chunks_exact(TERM)
             .map(|c| {
                 (
                     u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
@@ -637,30 +659,127 @@ pub fn load_lift(path: &Path) -> anyhow::Result<LeanLift> {
                     c[6],
                 )
             })
-            .collect())
-    };
-    let mut d = Vec::with_capacity(n);
-    let mut d0 = Vec::with_capacity(n);
-    for _ in 0..n {
-        d0.push(terms(&mut f)?);
-        let m = word(&mut f)? as usize;
-        let mut dg = Vec::with_capacity(m);
-        for _ in 0..m {
-            dg.push(terms(&mut f)?);
-        }
-        d.push(dg);
+            .collect();
+        Ok((terms, 4 + (len * TERM) as u64))
     }
-    let id = gens
-        .iter()
-        .enumerate()
+
+    /// The $D_0$ and the $D_m$ of one generator, and the number of bytes they take.
+    pub(super) fn record(f: &mut impl Read) -> anyhow::Result<(Vec<Term>, Vec<Vec<Term>>, u64)> {
+        let (d0, mut bytes) = terms(f)?;
+        let m = word(f)? as usize;
+        bytes += 4;
+        let mut d = Vec::with_capacity(m);
+        for _ in 0..m {
+            let (dm, b) = terms(f)?;
+            d.push(dm);
+            bytes += b;
+        }
+        Ok((d0, d, bytes))
+    }
+}
+
+/// The lift with its generators and no terms.
+fn skeleton(gens: Vec<Gen>) -> LeanLift {
+    let n = gens.len();
+    let id = (gens.iter().enumerate())
         .map(|(i, g)| (*g, i as u32))
         .collect();
     let deg = gens.iter().map(koszul_lift::gen_degree).collect();
-    Ok(LeanLift {
+    LeanLift {
         gens,
         id,
         deg,
-        d,
-        d0,
-    })
+        d: vec![Vec::new(); n],
+        d0: vec![Vec::new(); n],
+    }
+}
+
+/// Reads what [`save_lift`] wrote.
+pub fn load_lift(path: &Path) -> anyhow::Result<LeanLift> {
+    let mut f = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(path)?);
+    let mut lift = skeleton(lift_file::gens(&mut f)?.0);
+    for g in 0..lift.gens.len() {
+        (lift.d0[g], lift.d[g], _) = lift_file::record(&mut f)?;
+    }
+    Ok(lift)
+}
+
+/// A lift written by [`save_lift`], read a few levels $a + |K|$ at a time: the terms of $D$ on
+/// the generators of a level are read only when it is asked for.
+pub struct PagedLift {
+    path: std::path::PathBuf,
+    /// Where the terms of each generator start in the file.
+    offsets: Vec<u64>,
+    /// The generators of each level, as ranges of consecutive numbers.
+    runs: Vec<Vec<std::ops::Range<u32>>>,
+}
+
+impl PagedLift {
+    /// The lift at `path` with no terms held, a way to read its levels, and its constant terms
+    /// (as [`LeanLift::delta`]), read in one pass over the file.
+    pub fn open(path: &Path) -> anyhow::Result<(LeanLift, Self, Vec<(u32, u32, u8)>)> {
+        let mut f = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(path)?);
+        let (gens, mut at) = lift_file::gens(&mut f)?;
+        let lift = skeleton(gens);
+        let mut offsets = Vec::with_capacity(lift.gens.len());
+        let mut runs: Vec<Vec<std::ops::Range<u32>>> = Vec::new();
+        let mut delta = Vec::new();
+        for g in 0..lift.gens.len() {
+            offsets.push(at);
+            let (_, d, bytes) = lift_file::record(&mut f)?;
+            at += bytes;
+            for &(g2, idx, e) in d.iter().flatten() {
+                if lift.deg[g2 as usize] == lift.deg[g] {
+                    debug_assert_eq!(idx, 0);
+                    delta.push((g as u32, g2, e));
+                }
+            }
+            let h = gen_h(&lift.gens[g]) as usize;
+            if runs.len() <= h {
+                runs.resize(h + 1, Vec::new());
+            }
+            match runs[h].last_mut() {
+                Some(r) if r.end == g as u32 => r.end += 1,
+                _ => runs[h].push(g as u32..g as u32 + 1),
+            }
+        }
+        let paged = Self {
+            path: path.to_path_buf(),
+            offsets,
+            runs,
+        };
+        Ok((lift, paged, delta))
+    }
+
+    /// Holds in `lift` the terms of the generators of the levels in `levels` and of no others.
+    pub fn load(
+        &self,
+        lift: &mut LeanLift,
+        levels: std::ops::RangeInclusive<i32>,
+    ) -> anyhow::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        for (h, runs) in self.runs.iter().enumerate() {
+            if levels.contains(&(h as i32)) {
+                continue;
+            }
+            for g in runs.iter().flat_map(Clone::clone) {
+                lift.d[g as usize] = Vec::new();
+                lift.d0[g as usize] = Vec::new();
+            }
+        }
+        let mut f = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(&self.path)?);
+        for h in levels {
+            for run in self.runs.get(h.max(0) as usize).into_iter().flatten() {
+                if !lift.d[run.start as usize].is_empty() || !lift.d0[run.start as usize].is_empty()
+                {
+                    continue;
+                }
+                f.seek(SeekFrom::Start(self.offsets[run.start as usize]))?;
+                for g in run.clone() {
+                    (lift.d0[g as usize], lift.d[g as usize], _) = lift_file::record(&mut f)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }

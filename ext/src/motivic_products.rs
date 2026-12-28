@@ -21,7 +21,7 @@ use crate::{
     algebraic_novikov::unpack,
     ext_algebra::lin::{LinRange, YonedaProducts},
     koszul_lift::{LeanLift, Slots, gen_weight, ones},
-    motivic_sphere::{TauExt, gen_h, xor_sorted},
+    motivic_sphere::{PagedLift, TauExt, gen_h, xor_sorted},
     tau_lift::Backbone,
 };
 
@@ -204,18 +204,89 @@ impl<'k, 'a> Sum<'k, 'a> {
     }
 }
 
+/// The lift a [`Ktilde`] reads: one it borrows whole, or one it holds a few levels of at a time.
+pub enum Held<'a> {
+    Borrowed(&'a LeanLift),
+    Owned(LeanLift),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = LeanLift;
+
+    /// The lift, whichever way it is held.
+    fn deref(&self) -> &LeanLift {
+        match self {
+            Held::Borrowed(lift) => lift,
+            Held::Owned(lift) => lift,
+        }
+    }
+}
+
+/// The sign relating the engine's weights to those of the generators, from the terms of $D$ on
+/// `gens` in degrees through `max_t`: `w(g) = w(g') + e + sign · w(c)` on every term
+/// $\tau^e c g'$ of $D g$. `None` if the terms fit both, as when there are none.
+///
+/// # Panics
+///
+/// If the weights fit neither sign.
+fn weight_sign(
+    lift: &LeanLift,
+    ac: &AcMul,
+    weight: &[i32],
+    max_t: i32,
+    gens: &[u32],
+) -> Option<i32> {
+    let (fits, total) = gens
+        .into_maybe_par_iter()
+        .map(|&g| {
+            let g = g as usize;
+            let (mut fits, mut total) = ([0usize; 2], 0usize);
+            for &(g2, c, e) in lift.d[g].iter().flatten().chain(&lift.d0[g]) {
+                let cd = lift.deg[g] - lift.deg[g2 as usize];
+                if cd > max_t {
+                    continue;
+                }
+                let wc = ac.weight(cd, u32::from(c));
+                let lhs = weight[g] - weight[g2 as usize] - e as i32;
+                total += 1;
+                fits[0] += usize::from(lhs == wc);
+                fits[1] += usize::from(lhs == -wc);
+            }
+            (fits, total)
+        })
+        .reduce(
+            || ([0, 0], 0),
+            |(a, s), (b, t)| ([a[0] + b[0], a[1] + b[1]], s + t),
+        );
+    match (fits[0] == total, fits[1] == total) {
+        (true, true) => None,
+        (true, false) => Some(1),
+        (false, true) => Some(-1),
+        (false, false) => {
+            panic!("weights fit neither sign: {fits:?} of {total}")
+        }
+    }
+}
+
 /// The lifted resolution $\tilde K$ as a complex of free $A_\mathbb{C}$-modules, with a
 /// contracting homotopy computed per $(h, d)$ when asked for.
 pub struct Ktilde<'a> {
-    pub lift: &'a LeanLift,
+    pub lift: Held<'a>,
+    /// The levels whose terms of $D$ are held, and the file to read others from, if paged.
+    window: std::ops::RangeInclusive<i32>,
+    paged: Option<PagedLift>,
     pub ac: AcMul,
     /// The weight and the level $a + |K|$ of each generator.
     pub weight: Vec<i32>,
     pub level: Vec<i32>,
     /// The generators of each level, by degree.
     by_level: Vec<Vec<u32>>,
-    /// The sign relating the engine's weights to those of the generators.
+    /// The sign relating the engine's weights to those of the generators, once a term of $D$
+    /// has shown it.
     sign: i32,
+    sign_known: bool,
+    /// The degree the algebra is computed through.
+    max_t: i32,
     /// The generator of level zero.
     pub unit: u32,
     /// The largest stem at which $D$ is complete: generators above it lose the terms of $D$ that
@@ -233,6 +304,23 @@ impl<'a> Ktilde<'a> {
     ///
     /// If the weights of the terms of $D$ fit neither sign of the engine's weights.
     pub fn new(lift: &'a LeanLift, max_t: i32, max_stem: i32) -> Self {
+        Self::build(Held::Borrowed(lift), None, max_t, max_stem)
+    }
+
+    /// The complex of `lift`, held whole and owned.
+    pub fn owning(lift: LeanLift, max_t: i32, max_stem: i32) -> Self {
+        Self::build(Held::Owned(lift), None, max_t, max_stem)
+    }
+
+    /// The complex of the lift `paged` reads, `lift` holding its generators, through degree
+    /// `max_t`: the terms of $D$ are read a few levels at a time, as [`Self::page`] asks.
+    pub fn paged(lift: LeanLift, paged: PagedLift, max_t: i32, max_stem: i32) -> Self {
+        Self::build(Held::Owned(lift), Some(paged), max_t, max_stem)
+    }
+
+    /// The complex of `held`, read through `paged` if given.
+    fn build(held: Held<'a>, paged: Option<PagedLift>, max_t: i32, max_stem: i32) -> Self {
+        let lift: &LeanLift = &held;
         let ac = AcMul::new(max_t);
         let weight: Vec<i32> = lift.gens.iter().map(gen_weight).collect();
         let level: Vec<i32> = lift.gens.iter().map(gen_h).collect();
@@ -246,41 +334,24 @@ impl<'a> Ktilde<'a> {
         }
         let unit = by_level[0][0];
         // w(g) = w(g') + e + sign · w(c) on every term τ^e c g' of D g.
-        let (fits, total) = (0..lift.d.len())
-            .into_maybe_par_iter()
-            .map(|g| {
-                let (mut fits, mut total) = ([0usize; 2], 0usize);
-                for &(g2, c, e) in lift.d[g].iter().flatten().chain(&lift.d0[g]) {
-                    let cd = lift.deg[g] - lift.deg[g2 as usize];
-                    if cd > max_t {
-                        continue;
-                    }
-                    let wc = ac.weight(cd, u32::from(c));
-                    let lhs = weight[g] - weight[g2 as usize] - e as i32;
-                    total += 1;
-                    fits[0] += usize::from(lhs == wc);
-                    fits[1] += usize::from(lhs == -wc);
-                }
-                (fits, total)
-            })
-            .reduce(
-                || ([0, 0], 0),
-                |(a, s), (b, t)| ([a[0] + b[0], a[1] + b[1]], s + t),
-            );
-        let sign = if fits[0] == total {
-            1
-        } else if fits[1] == total {
-            -1
+        let all: Vec<u32> = (0..lift.gens.len() as u32).collect();
+        let found = weight_sign(lift, &ac, &weight, max_t, &all);
+        let window = if paged.is_some() {
+            1..=0
         } else {
-            panic!("weights fit neither sign: {fits:?} of {total}")
+            0..=max_level
         };
         Self {
-            lift,
+            lift: held,
+            window,
+            paged,
             ac,
             weight,
             level,
             by_level,
-            sign,
+            sign: found.unwrap_or(1),
+            sign_known: found.is_some(),
+            max_t,
             unit,
             max_stem,
             blocks: DashMap::default(),
@@ -293,6 +364,44 @@ impl<'a> Ktilde<'a> {
     pub fn with_koszul(mut self) -> Self {
         self.koszul = Some(Koszul::default());
         self
+    }
+
+    /// Holds the terms of $D$ on the levels in `levels`, and on no others, if the lift is paged;
+    /// the weight sign is decided, or checked, on those newly read.
+    ///
+    /// # Panics
+    ///
+    /// If the file cannot be read, or the weights of the new terms fit neither sign or not the
+    /// one already decided.
+    pub fn page(&mut self, levels: std::ops::RangeInclusive<i32>) {
+        let (Some(paged), Held::Owned(lift)) = (&self.paged, &mut self.lift) else {
+            return;
+        };
+        paged.load(lift, levels.clone()).expect("reading the lift");
+        let new: Vec<u32> = levels
+            .clone()
+            .filter(|h| !self.window.contains(h))
+            .flat_map(|h| self.by_level.get(h.max(0) as usize).into_iter().flatten())
+            .copied()
+            .collect();
+        if let Some(sign) = weight_sign(lift, &self.ac, &self.weight, self.max_t, &new) {
+            assert!(
+                !self.sign_known || sign == self.sign,
+                "weights fit the other sign"
+            );
+            (self.sign, self.sign_known) = (sign, true);
+        }
+        self.window = levels;
+    }
+
+    /// Asserts that the terms of $D$ on `g` are held.
+    fn held(&self, g: u32) {
+        assert!(
+            self.window.contains(&self.level[g as usize]),
+            "D on level {} read outside the levels held, {:?}",
+            self.level[g as usize],
+            self.window
+        );
     }
 
     /// $P(R) Q^E$ mod $\tau$ in the Milnor basis, for the label `l` in degree `d`.
@@ -392,6 +501,7 @@ impl<'a> Ktilde<'a> {
         let mut out = Vec::new();
         for &(g, b) in x {
             let bd = d - deg[g as usize];
+            self.held(g);
             for &(g2, c, e) in self.lift.d[g as usize].iter().flatten() {
                 if e > 0 {
                     continue;
@@ -528,11 +638,16 @@ impl<'a> Ktilde<'a> {
 
     /// The weight of a term in degree `d`.
     pub fn term_weight(&self, (g, b): Cell, d: i32) -> i32 {
+        debug_assert!(
+            self.sign_known,
+            "no term of D has shown the weight sign yet"
+        );
         self.weight[g as usize] + self.sign * self.ac.weight(d - self.lift.deg[g as usize], b)
     }
 
     /// The terms of $D g$ as `(g', degree of c, index of c)`, $D_0$ included.
     fn d_of(&self, g: u32) -> impl Iterator<Item = (u32, i32, u32)> + '_ {
+        self.held(g);
         let deg = &self.lift.deg;
         let t = deg[g as usize];
         self.lift.d[g as usize]
@@ -822,7 +937,7 @@ impl<'a> Ktilde<'a> {
     /// At $\tau = 1$ an element of any weights is one of a single weight above them all, so that
     /// [`Self::homotopy`] solves for it as it does for homogeneous ones.
     pub fn from_classical(
-        &self,
+        &mut self,
         classical: &(impl Backbone + Sync),
         max_n: i32,
         max_s: i32,
@@ -830,20 +945,22 @@ impl<'a> Ktilde<'a> {
         assert!(max_n <= self.max_stem);
         let mut maps = vec![BTreeMap::from([((0, 0), vec![(self.unit, 0)])])];
         for s in 1..=max_s {
+            self.page(s - 1..=s);
+            let this = &*self;
             let prev = &maps[s as usize - 1];
             let gens: Vec<(i32, u32)> = (s..=max_n + s)
                 .flat_map(|t| (0..classical.num_gens(s, t) as u32).map(move |z| (t, z)))
                 .collect();
             let value = |&(t, z): &(i32, u32)| {
-                let mut x = Sum::new(self, t);
+                let mut x = Sum::new(this, t);
                 for (r, y) in classical.terms(s, t, z) {
-                    let (d, c) = (t - y.0, self.ac.at_one(&unpack(r)));
+                    let (d, c) = (t - y.0, this.ac.at_one(&unpack(r)));
                     for &(g, b) in &prev[&y] {
-                        let bd = y.0 - self.lift.deg[g as usize];
-                        x.add(g, self.ac.mul(d, c, bd, b));
+                        let bd = y.0 - this.lift.deg[g as usize];
+                        x.add(g, this.ac.mul(d, c, bd, b));
                     }
                 }
-                ((t, z), self.homotopy(s, t, i32::MAX, &x.cells()))
+                ((t, z), this.homotopy(s, t, i32::MAX, &x.cells()))
             };
             let level: Vec<_> = gens.as_slice().into_maybe_par_iter().map(value).collect();
             maps.push(level.into_iter().collect());
@@ -1135,7 +1252,7 @@ mod tests {
     /// resolution it is made from and the largest filtration.
     fn with_complex(
         max_n: i32,
-        check: impl FnOnce(&Ktilde<'_>, &TauExt, &Resolved<'_, SmallResolution>, i32),
+        check: impl FnOnce(&mut Ktilde<'_>, &TauExt, &Resolved<'_, SmallResolution>, i32),
     ) {
         let (box_n, max_h) = (max_n + 3, max_n + 2);
         let max_t = box_n + max_h + 1;
@@ -1148,8 +1265,42 @@ mod tests {
         res.compute_through_bidegree(Bidegree::s_t(max_h + 1, max_t));
         let lean = KoszulLift::new_box(&Resolved(&res), max_h, max_t, box_n, Build::Lean).lean();
         let ext = TauExt::new(&lean, max_h);
-        let k = Ktilde::new(&lean, max_t, box_n - 2);
-        check(&k, &ext, &Resolved(&res), max_h);
+        let mut k = Ktilde::new(&lean, max_t, box_n - 2);
+        check(&mut k, &ext, &Resolved(&res), max_h);
+    }
+
+    /// The comparison from the classical resolution is the same with the lift read from a file
+    /// a few levels at a time as with it held whole.
+    #[test]
+    fn paged_matches_held() {
+        const MAX_N: i32 = 14;
+        let (box_n, max_h) = (MAX_N + 3, MAX_N + 2);
+        let max_t = box_n + max_h + 1;
+        let mut unit = BiVec::new(0);
+        unit.push(1);
+        let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
+        let unit = Arc::new(FDModule::new(algebra, "F2".into(), unit));
+        let sphere: FiniteChainComplex<FDModule<MilnorAlgebra>> = FiniteChainComplex::ccdz(unit);
+        let res = Resolution::new(Arc::new(sphere));
+        res.compute_through_bidegree(Bidegree::s_t(max_h + 1, max_t));
+        let classical = Resolved(&res);
+        let lean = KoszulLift::new_box(&classical, max_h, max_t, box_n, Build::Lean).lean();
+        let path = std::env::temp_dir().join(format!("paged_lift_{}.bin", std::process::id()));
+        crate::motivic_sphere::save_lift(&lean, &path).unwrap();
+        let (skeleton, paged, delta) = PagedLift::open(&path).unwrap();
+        let mut delta_held = lean.delta();
+        let mut delta_paged = delta;
+        delta_held.sort_unstable();
+        delta_paged.sort_unstable();
+        assert_eq!(delta_held, delta_paged);
+        let want = Ktilde::new(&lean, max_t, box_n - 2)
+            .with_koszul()
+            .from_classical(&classical, MAX_N, MAX_N);
+        let got = Ktilde::paged(skeleton, paged, max_t, box_n - 2)
+            .with_koszul()
+            .from_classical(&classical, MAX_N, MAX_N);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(want, got);
     }
 
     /// At $\tau = 1$ the classes that some power of $\tau$ kills are zero, and the others are a

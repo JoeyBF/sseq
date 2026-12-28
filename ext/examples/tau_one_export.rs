@@ -40,7 +40,7 @@ fn main() -> anyhow::Result<()> {
     let max_s = max_n + 1;
     let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
     let lean = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean();
-    let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
+    let mut k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
     let file = |name: &str| -> anyhow::Result<_> {
         Ok(std::io::BufWriter::new(std::fs::File::create(
             out.join(name),

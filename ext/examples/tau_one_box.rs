@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
     let max_s = max_n + 1;
     let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
     let lean = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean();
-    let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
+    let mut k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
     let classical = SavedBackbone::read(&dir, max_s + 1, |a| max_n + a + 1)?;
     let maps = k.from_classical(&classical, max_n, max_s);
     let boxed = Boxed { lean: &lean, k: &k };

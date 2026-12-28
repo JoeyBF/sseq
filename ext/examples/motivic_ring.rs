@@ -192,9 +192,10 @@ fn main() -> anyhow::Result<()> {
     drop(ring);
     drop(k);
     // The images at tau = 1, through the comparison from the classical resolution.
-    let k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
+    let mut k = Ktilde::new(&lean, max_t, box_n - 2).with_koszul();
     let classical = SavedBackbone::read(&dir, max_n + 2, |a| max_n + a + 1)?;
-    let images = k.classical_images(&ext, &k.from_classical(&classical, max_n, max_n + 1));
+    let maps = k.from_classical(&classical, max_n, max_n + 1);
+    let images = k.classical_images(&ext, &maps);
     let mut f = std::io::BufWriter::new(std::fs::File::create(out.join("classical.csv"))?);
     writeln!(f, "stem,filtration,weight,index,classical")?;
     for ((n, s, w, j), i) in &sorted {
