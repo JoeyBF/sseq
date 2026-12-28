@@ -1434,7 +1434,8 @@ impl MotivicMilnorAlgebra {
         let dim1 = self.dimension(t1);
         let dim2 = self.dimension(t2);
         // A racing thread may have inserted since the `get`; either block is equally good, so
-        // the loser drops its own and reads the winner's.
+        // the loser drops its own and reads the winner's. The loser's `try_insert` can return
+        // while the winner is still writing, when `get` sees nothing yet, so it waits.
         let _ = self.blocks.try_insert(
             [t1, t2],
             ProductBlock {
@@ -1442,9 +1443,12 @@ impl MotivicMilnorAlgebra {
                 entries: (0..dim1 * dim2).map(|_| OnceLock::new()).collect(),
             },
         );
-        self.blocks
-            .get([t1, t2])
-            .expect("just inserted, and entries are never removed")
+        loop {
+            if let Some(block) = self.blocks.get([t1, t2]) {
+                return block;
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// The closed-form product (Kong–Lin Theorem 5.1) of the two basis elements at
