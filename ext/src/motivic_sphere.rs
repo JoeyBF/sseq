@@ -815,14 +815,21 @@ pub fn load_lift(path: &Path) -> anyhow::Result<LeanLift> {
     Ok(lift)
 }
 
+/// The terms of $D$ on some generators of a lift: $D_0$, then each $D_m$.
+pub type GenTerms = (Vec<koszul_lift::Term>, Vec<Vec<koszul_lift::Term>>);
+
+/// Where the terms of $D$ on a lift come from when it is held a few levels $a + |K|$ at a time.
+pub trait Levels: Sync {
+    /// The terms of $D$ on each of `gens`, in that order.
+    fn terms(&self, gens: &[u32]) -> anyhow::Result<Vec<GenTerms>>;
+}
+
 /// A lift written by [`save_lift`], read a few levels $a + |K|$ at a time: the terms of $D$ on
 /// the generators of a level are read only when it is asked for.
 pub struct PagedLift {
     path: std::path::PathBuf,
     /// Where the terms of each generator start in the file.
     offsets: Vec<u64>,
-    /// The generators of each level, as ranges of consecutive numbers.
-    runs: Vec<Vec<std::ops::Range<u32>>>,
 }
 
 impl PagedLift {
@@ -837,21 +844,9 @@ impl PagedLift {
             Some(index) => index,
             None => Self::scan(&mut f, &lift, at)?,
         };
-        let mut runs: Vec<Vec<std::ops::Range<u32>>> = Vec::new();
-        for g in 0..lift.gens.len() {
-            let h = gen_h(&lift.gens[g]) as usize;
-            if runs.len() <= h {
-                runs.resize(h + 1, Vec::new());
-            }
-            match runs[h].last_mut() {
-                Some(r) if r.end == g as u32 => r.end += 1,
-                _ => runs[h].push(g as u32..g as u32 + 1),
-            }
-        }
         let paged = Self {
             path: path.to_path_buf(),
             offsets,
-            runs,
         };
         Ok((lift, paged, delta))
     }
@@ -917,36 +912,26 @@ impl PagedLift {
         }
         Ok((offsets, delta))
     }
+}
 
-    /// Holds in `lift` the terms of the generators of the levels in `levels` and of no others.
-    pub fn load(
-        &self,
-        lift: &mut LeanLift,
-        levels: std::ops::RangeInclusive<i32>,
-    ) -> anyhow::Result<()> {
+impl Levels for PagedLift {
+    /// Read in the order of the file, seeking only between generators not consecutive in it.
+    fn terms(&self, gens: &[u32]) -> anyhow::Result<Vec<GenTerms>> {
         use std::io::{Seek, SeekFrom};
-        for (h, runs) in self.runs.iter().enumerate() {
-            if levels.contains(&(h as i32)) {
-                continue;
-            }
-            for g in runs.iter().flat_map(Clone::clone) {
-                lift.d[g as usize] = Vec::new();
-                lift.d0[g as usize] = Vec::new();
-            }
-        }
+        let mut order: Vec<usize> = (0..gens.len()).collect();
+        order.sort_unstable_by_key(|&i| gens[i]);
+        let mut out: Vec<GenTerms> = vec![Default::default(); gens.len()];
         let mut f = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(&self.path)?);
-        for h in levels {
-            for run in self.runs.get(h.max(0) as usize).into_iter().flatten() {
-                if !lift.d[run.start as usize].is_empty() || !lift.d0[run.start as usize].is_empty()
-                {
-                    continue;
-                }
-                f.seek(SeekFrom::Start(self.offsets[run.start as usize]))?;
-                for g in run.clone() {
-                    (lift.d0[g as usize], lift.d[g as usize], _) = lift_file::record(&mut f)?;
-                }
+        let mut next = None;
+        for i in order {
+            let g = gens[i];
+            if next != Some(g) {
+                f.seek(SeekFrom::Start(self.offsets[g as usize]))?;
             }
+            let (d0, d, _) = lift_file::record(&mut f)?;
+            out[i] = (d0, d);
+            next = Some(g + 1);
         }
-        Ok(())
+        Ok(out)
     }
 }

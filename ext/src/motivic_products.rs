@@ -21,7 +21,7 @@ use crate::{
     algebraic_novikov::unpack,
     ext_algebra::lin::{LinRange, YonedaProducts},
     koszul_lift::{LeanLift, Slots, gen_weight, ones},
-    motivic_sphere::{PagedLift, TauExt, gen_h, xor_sorted},
+    motivic_sphere::{Levels, TauExt, gen_h, xor_sorted},
     tau_lift::Backbone,
 };
 
@@ -272,9 +272,9 @@ fn weight_sign(
 /// contracting homotopy computed per $(h, d)$ when asked for.
 pub struct Ktilde<'a> {
     pub lift: Held<'a>,
-    /// The levels whose terms of $D$ are held, and the file to read others from, if paged.
+    /// The levels whose terms of $D$ are held, and where to get others from, if paged.
     window: std::ops::RangeInclusive<i32>,
-    paged: Option<PagedLift>,
+    paged: Option<Box<dyn Levels + 'a>>,
     pub ac: AcMul,
     /// The weight and the level $a + |K|$ of each generator.
     pub weight: Vec<i32>,
@@ -312,14 +312,19 @@ impl<'a> Ktilde<'a> {
         Self::build(Held::Owned(lift), None, max_t, max_stem)
     }
 
-    /// The complex of the lift `paged` reads, `lift` holding its generators, through degree
-    /// `max_t`: the terms of $D$ are read a few levels at a time, as [`Self::page`] asks.
-    pub fn paged(lift: LeanLift, paged: PagedLift, max_t: i32, max_stem: i32) -> Self {
-        Self::build(Held::Owned(lift), Some(paged), max_t, max_stem)
+    /// The complex of the lift whose terms `paged` gives, `lift` holding its generators, through
+    /// degree `max_t`: the terms of $D$ are held a few levels at a time, as [`Self::page`] asks.
+    pub fn paged(lift: LeanLift, paged: impl Levels + 'a, max_t: i32, max_stem: i32) -> Self {
+        Self::build(Held::Owned(lift), Some(Box::new(paged)), max_t, max_stem)
     }
 
-    /// The complex of `held`, read through `paged` if given.
-    fn build(held: Held<'a>, paged: Option<PagedLift>, max_t: i32, max_stem: i32) -> Self {
+    /// The complex of `held`, its terms given by `paged` if set.
+    fn build(
+        held: Held<'a>,
+        paged: Option<Box<dyn Levels + 'a>>,
+        max_t: i32,
+        max_stem: i32,
+    ) -> Self {
         let lift: &LeanLift = &held;
         let ac = AcMul::new(max_t);
         let weight: Vec<i32> = lift.gens.iter().map(gen_weight).collect();
@@ -377,13 +382,25 @@ impl<'a> Ktilde<'a> {
         let (Some(paged), Held::Owned(lift)) = (&self.paged, &mut self.lift) else {
             return;
         };
-        paged.load(lift, levels.clone()).expect("reading the lift");
-        let new: Vec<u32> = levels
-            .clone()
-            .filter(|h| !self.window.contains(h))
-            .flat_map(|h| self.by_level.get(h.max(0) as usize).into_iter().flatten())
-            .copied()
+        let on = |h: i32| {
+            self.by_level
+                .get(h.max(0) as usize)
+                .into_iter()
+                .flatten()
+                .copied()
+        };
+        for g in (self.window.clone().filter(|h| !levels.contains(h))).flat_map(on) {
+            lift.d[g as usize] = Vec::new();
+            lift.d0[g as usize] = Vec::new();
+        }
+        let new: Vec<u32> = (levels.clone().filter(|h| !self.window.contains(h)))
+            .flat_map(on)
             .collect();
+        let terms = paged.terms(&new).expect("the terms of D on a level");
+        for (&g, (d0, d)) in new.iter().zip(terms) {
+            lift.d0[g as usize] = d0;
+            lift.d[g as usize] = d;
+        }
         if let Some(sign) = weight_sign(lift, &self.ac, &self.weight, self.max_t, &new) {
             assert!(
                 !self.sign_known || sign == self.sign,
@@ -1298,7 +1315,8 @@ mod tests {
             if read == "scan" {
                 std::fs::remove_file(&index).unwrap();
             }
-            let (skeleton, paged, mut delta) = PagedLift::open(&path).unwrap();
+            let (skeleton, paged, mut delta) =
+                crate::motivic_sphere::PagedLift::open(&path).unwrap();
             delta.sort_unstable();
             assert_eq!(delta_held, delta, "{read}");
             let got = Ktilde::paged(skeleton, paged, max_t, box_n - 2)
