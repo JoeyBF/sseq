@@ -264,7 +264,7 @@ impl KoszulLift {
                     }
                 }
             }
-        } else if build == Build::Lean {
+        } else if matches!(build, Build::Lean | Build::Cells) {
             use maybe_rayon::prelude::*;
             let mut order: Vec<Gen> = gens
                 .iter()
@@ -277,30 +277,34 @@ impl KoszulLift {
                 .map(|(i, g)| (*g, i as u32))
                 .collect();
             let p_index: dashmap::DashMap<PackedXi, u16> = Default::default();
-            let terms: Vec<Vec<(u16, u32)>> = order
-                .as_slice()
-                .into_maybe_par_iter()
-                .map(|&g| {
-                    let mut v: Vec<(u16, u32)> = Vec::new();
-                    terms_of(g, &mut |r1, g1| {
-                        let Some(&target) = id.get(&g1) else { return };
-                        let pi = *p_index.entry(r1).or_insert_with(|| {
-                            let p: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
-                            let mut e = MilnorBasisElement {
-                                q_part: 0,
-                                p_part: PPart::from_slice(&p),
-                                degree: 0,
-                            };
-                            algebra.compute_degree(&mut e);
-                            u16::try_from(algebra.basis_element_to_index(&e))
-                                .expect("Milnor index past u16")
+            let terms: Vec<Vec<(u16, u32)>> = if build == Build::Cells {
+                vec![Vec::new(); order.len()]
+            } else {
+                order
+                    .as_slice()
+                    .into_maybe_par_iter()
+                    .map(|&g| {
+                        let mut v: Vec<(u16, u32)> = Vec::new();
+                        terms_of(g, &mut |r1, g1| {
+                            let Some(&target) = id.get(&g1) else { return };
+                            let pi = *p_index.entry(r1).or_insert_with(|| {
+                                let p: Vec<_> = unpack(r1).into_iter().map(|x| x as _).collect();
+                                let mut e = MilnorBasisElement {
+                                    q_part: 0,
+                                    p_part: PPart::from_slice(&p),
+                                    degree: 0,
+                                };
+                                algebra.compute_degree(&mut e);
+                                u16::try_from(algebra.basis_element_to_index(&e))
+                                    .expect("Milnor index past u16")
+                            });
+                            v.push((pi, target));
                         });
-                        v.push((pi, target));
-                    });
-                    v.shrink_to_fit();
-                    v
-                })
-                .collect();
+                        v.shrink_to_fit();
+                        v
+                    })
+                    .collect()
+            };
             compact = Some(CompactD1 { order, id, terms });
         }
         if std::env::var("KOSZUL_STATS").is_ok() {
@@ -1669,6 +1673,8 @@ pub enum Build {
     Gens,
     /// $D_1$ by number only, for [`KoszulLift::lean`].
     Lean,
+    /// The generators by number only, for [`KoszulLift::lean_cells`], which needs no $D_1$.
+    Cells,
     /// $D_1$ by generator only.
     D1,
     /// $D_1$ by generator, $W$, $D_2$ and $D_3$, for [`KoszulLift::pages`].

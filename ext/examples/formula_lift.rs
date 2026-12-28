@@ -628,7 +628,8 @@ fn main() -> anyhow::Result<()> {
     let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
     // NOREF=1: the cells only, without the recursive lift to compare against.
     let noref = std::env::var("NOREF").is_ok();
-    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean);
+    let build = if noref { Build::Cells } else { Build::Lean };
+    let mut lift = KoszulLift::new_box(&bb, max_h, max_t, box_n, build);
     let lean = if noref {
         lift.lean_cells()
     } else {
