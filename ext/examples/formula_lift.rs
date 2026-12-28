@@ -613,6 +613,32 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
     v
 }
 
+/// The terms of $D$ computed by the formula when asked for, for `TAU_ONE`.
+struct Computed<'a, F> {
+    /// The terms of $D_1$ on some generators, each with its number.
+    cells: F,
+    /// $D_0$ of every generator.
+    d0: &'a [Vec<(u32, u16, u8)>],
+}
+
+impl<F> ext::motivic_sphere::Levels for Computed<'_, F>
+where
+    F: Fn(&[usize]) -> Vec<(usize, Vec<(u32, u16, u8)>)> + Sync,
+{
+    /// Every generator asked for is given its $D_0$, and $D_1$ as computed.
+    fn terms(&self, gens: &[u32]) -> anyhow::Result<Vec<ext::motivic_sphere::GenTerms>> {
+        let idx: Vec<usize> = gens.iter().map(|&g| g as usize).collect();
+        let at: FxHashMap<usize, usize> = idx.iter().enumerate().map(|(i, &g)| (g, i)).collect();
+        let mut out: Vec<ext::motivic_sphere::GenTerms> = (idx.iter())
+            .map(|&g| (self.d0[g].clone(), vec![Vec::new()]))
+            .collect();
+        for (g, v) in (self.cells)(&idx) {
+            out[at[&g]].1 = vec![v];
+        }
+        Ok(out)
+    }
+}
+
 /// The ranges of generators `SAVE_LIFT` builds and writes one at a time: more hold less at once,
 /// against less sharing of the action tables between generators of one $K$.
 const SAVE_CHUNKS: usize = 64;
@@ -1222,6 +1248,41 @@ fn main() -> anyhow::Result<()> {
         }
         out
     };
+    // TAU_ONE=<file>: write the images at tau = 1 of the generators of Ext, as
+    // `motivic_to_classical` does, and stop. The lift is never stored: one pass over its cells
+    // keeps the terms Ext needs, and the comparison then has each level computed as it reaches it.
+    if let Ok(out) = std::env::var("TAU_ONE") {
+        let (grouped, n_ops) = prepare();
+        let n = lean.gens.len();
+        let mut delta = Vec::new();
+        for start in (0..n).step_by(n.div_ceil(SAVE_CHUNKS)) {
+            let range: Vec<usize> = (start..(start + n.div_ceil(SAVE_CHUNKS)).min(n)).collect();
+            for (gi, v) in cells(&grouped, n_ops, &range) {
+                delta.extend(
+                    (v.iter())
+                        .filter(|&&(g2, _, _)| lean.deg[g2 as usize] == lean.deg[gi])
+                        .map(|&(g2, _, e)| (gi as u32, g2, e)),
+                );
+            }
+        }
+        delta.sort_unstable();
+        let skeleton = ext::motivic_sphere::skeleton(lean.gens.clone());
+        eprintln!("delta: {} terms, {:.1?}", delta.len(), start.elapsed());
+        let ext = TauExt::with_delta(&skeleton, delta, max_h);
+        eprintln!(
+            "Ext: {} generators, {:.1?}",
+            ext.classes.len(),
+            start.elapsed()
+        );
+        let source = Computed {
+            cells: |gens: &[usize]| cells(&grouped, n_ops, gens),
+            d0: &lean.d0,
+        };
+        let mut k = Ktilde::paged(skeleton, source, max_t, box_n - 2).with_koszul();
+        k.write_classical_images(&ext, &dir, max_n, Path::new(&out))?;
+        eprintln!("total {:.1?}", start.elapsed());
+        return Ok(());
+    }
     // SAVE_LIFT=<file>: write the lift for `LOAD_LIFT` in the exports and stop, a range of
     // generators at a time, so that it is never held whole.
     if let Ok(path) = std::env::var("SAVE_LIFT") {

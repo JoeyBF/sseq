@@ -790,7 +790,7 @@ mod lift_file {
 }
 
 /// The lift with its generators and no terms.
-fn skeleton(gens: Vec<Gen>) -> LeanLift {
+pub fn skeleton(gens: Vec<Gen>) -> LeanLift {
     let n = gens.len();
     let id = (gens.iter().enumerate())
         .map(|(i, g)| (*g, i as u32))

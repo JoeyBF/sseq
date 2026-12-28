@@ -1,8 +1,6 @@
 //! The images of the generators of $\mathrm{Ext}_{A_\mathbb{C}}$ in classical $\mathrm{Ext}$ at $\tau = 1$.
 
 use std::{
-    collections::BTreeMap,
-    io::Write,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -26,7 +24,6 @@ fn main() -> anyhow::Result<()> {
     let max_n: i32 = args[2].parse()?;
     let (box_n, max_h) = (max_n + 3, max_n + 2);
     let max_t = box_n + max_h + 1;
-    let max_s = max_n + 1;
     let start = Instant::now();
     let (ext, k) = match std::env::var("LOAD_LIFT") {
         Ok(path) => {
@@ -47,31 +44,7 @@ fn main() -> anyhow::Result<()> {
     };
     let mut k = k.with_koszul();
     eprintln!("{} generators, {:.1?}", ext.classes.len(), start.elapsed());
-    let classical = SavedBackbone::read(&dir, max_s + 1, |a| max_n + a + 1)?;
-    let maps = k.from_classical(&classical, max_n, max_s);
-    eprintln!(
-        "equivalence: {} generators, {} terms, {:.1?}",
-        maps.iter().map(BTreeMap::len).sum::<usize>(),
-        maps.iter()
-            .flat_map(BTreeMap::values)
-            .map(Vec::len)
-            .sum::<usize>(),
-        start.elapsed()
-    );
-
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&args[3])?);
-    writeln!(f, "stem,filtration,weight,index,classical")?;
-    let images = k.classical_images(&ext, &maps);
-    let mut count: BTreeMap<(i32, i32, i32), usize> = BTreeMap::new();
-    for (c, image) in ext.classes.iter().zip(&images) {
-        if c.n() > max_n || c.h > max_s {
-            continue;
-        }
-        let index = count.entry((c.n(), c.h, c.w)).or_default();
-        let image: Vec<String> = image.iter().map(u32::to_string).collect();
-        writeln!(f, "{},{},{},{index},{}", c.n(), c.h, c.w, image.join(" "))?;
-        *index += 1;
-    }
+    k.write_classical_images(&ext, &dir, max_n, Path::new(&args[3]))?;
     eprintln!("total {:.1?}", start.elapsed());
     Ok(())
 }

@@ -436,10 +436,17 @@ LOAD_LIFT=lift.bin target/release/examples/motivic_to_classical <save copy> <N> 
 target/release/examples/tau_free_ring <classical ring dir> images.csv <N> <out dir>
 ```
 
+`NOREF=1 ONCE=1 TAU_ONE=images.csv formula_lift <save copy> <N>` writes the same images with no
+lift on disk. One pass over the cells keeps the terms of `D` between generators of one degree,
+which are all Ext needs, and `Ktilde` then asks the formula for each level as `χ_0` reaches it
+(the `Levels` it pages through). Each cell is computed twice, so it costs about twice the
+producer's time.
+
 | stem | lift | `χ_0` and images | τ-free generators | products | mixing powers of τ |
 |-----:|-----:|-----------------:|------------------:|---------:|-------------------:|
-| 80 | 85 s, 3.6 GB (8 threads) | 82 s, 1.8 GB (8 threads) | | | 35 |
+| 80 | 85 s, 3.6 GB (8 threads) | 82 s, 1.8 GB (8 threads); fused, 190 s and 4.5 GB in all | | | 35 |
 | 110 | 2,730 s, 146 GB, 48.7 billion terms, 342 GB on disk (40 threads) | 8,818 s, 25 GB (40 threads; 5,505 s of it reading the lift before the index) | 2,598 | 30,711 | 307, in 89 tridegrees |
+| 120 | 7,403 s, 131 GB, 126.5 billion terms, 887 GB on disk (40 threads) | 5,684 s, 53 GB (40 threads) | 3,296 | 43,827 | 696, in 155 tridegrees |
 
 The stem-110 images are those of a run with the lift held in memory (683 GB), and the tables at
 stems 100 and 110 agree on their 20,922 common products. The images through `motivic_ring`'s

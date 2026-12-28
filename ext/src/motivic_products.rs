@@ -1014,6 +1014,49 @@ impl<'a> Ktilde<'a> {
             .collect()
     }
 
+    /// Writes `stem,filtration,weight,index,classical` for each class of `ext` through stem
+    /// `max_n`, its image at $\tau = 1$ in the classical resolution saved in `dir`, named as by
+    /// `motivic_ring`: `classical` lists the generators of that resolution in its stem and
+    /// filtration whose duals the image is the sum of.
+    pub fn write_classical_images(
+        &mut self,
+        ext: &TauExt,
+        dir: &std::path::Path,
+        max_n: i32,
+        out: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use std::io::Write;
+        let start = std::time::Instant::now();
+        let max_s = max_n + 1;
+        let classical =
+            crate::motivic_sphere::SavedBackbone::read(dir, max_s + 1, |a| max_n + a + 1)?;
+        let maps = self.from_classical(&classical, max_n, max_s);
+        eprintln!(
+            "equivalence: {} generators, {} terms, {:.1?}",
+            maps.iter().map(BTreeMap::len).sum::<usize>(),
+            maps.iter()
+                .flat_map(BTreeMap::values)
+                .map(Vec::len)
+                .sum::<usize>(),
+            start.elapsed()
+        );
+        let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
+        writeln!(f, "stem,filtration,weight,index,classical")?;
+        let images = self.classical_images(ext, &maps);
+        let mut count: BTreeMap<(i32, i32, i32), usize> = BTreeMap::new();
+        for (c, image) in ext.classes.iter().zip(&images) {
+            if c.n() > max_n || c.h > max_s {
+                continue;
+            }
+            let index = count.entry((c.n(), c.h, c.w)).or_default();
+            let image: Vec<String> = image.iter().map(u32::to_string).collect();
+            writeln!(f, "{},{},{},{index},{}", c.n(), c.h, c.w, image.join(" "))?;
+            *index += 1;
+        }
+        f.flush()?;
+        Ok(())
+    }
+
     /// The cells of a cocycle of $h_0$ for `j` zero and of $h_j$ otherwise times that with cells
     /// `rep`: those with an odd number of terms $Q_0 z$, or $P^{2^{j-1}} z$, of $z$ in `rep` in their
     /// differential.
