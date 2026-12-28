@@ -762,6 +762,94 @@ impl ZarrSaveStore {
         }
     }
 
+    /// Copy every `kind` element of `source` that this store lacks, in the shards holding
+    /// `locations`, and return how many were copied.
+    ///
+    /// The sharding codec rewrites a whole shard on every store, so copying element by element
+    /// with [`Self::write`] rewrites a shard once per element. This reads each shard of both stores
+    /// once and writes it at most once. Shards are merged in parallel, each holding two copies of
+    /// one shard in memory.
+    pub fn merge_from<const N: usize, L: SaveCoords<N>>(
+        &self,
+        source: &Self,
+        kind: SaveKind,
+        locations: impl IntoIterator<Item = L>,
+    ) -> anyhow::Result<usize> {
+        use maybe_rayon::prelude::*;
+
+        let Some(source_arr) = source.shard_array(kind, false)? else {
+            return Ok(0);
+        };
+        let shape = [SHARD_N, SHARD_S, SHARD_IDX][..N].to_vec();
+        let mut starts: Vec<Vec<u64>> = locations
+            .into_iter()
+            .filter_map(|l| Self::shard_zarr_coords(l.save_coords()))
+            .map(|c| {
+                c.iter()
+                    .zip(&shape)
+                    .map(|(&c, &len)| c / len * len)
+                    .collect()
+            })
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        Ok(starts
+            .into_maybe_par_iter()
+            .map(|start| self.merge_shard_from(source, &source_arr, kind, start, &shape))
+            .collect::<anyhow::Result<Vec<_>>>()?
+            .into_iter()
+            .sum())
+    }
+
+    /// Copy the elements of `source`'s shard at `start` that this store lacks, for
+    /// [`Self::merge_from`].
+    fn merge_shard_from(
+        &self,
+        source: &Self,
+        source_arr: &ShardArray,
+        kind: SaveKind,
+        start: Vec<u64>,
+        shape: &[u64],
+    ) -> anyhow::Result<usize> {
+        let end: Vec<u64> = start.iter().zip(shape).map(|(s, len)| s + len).collect();
+        // Array shapes are multiples of the shard shape, so a shard is wholly inside or outside.
+        if end.iter().zip(source_arr.shape()).any(|(&e, &len)| e > len) {
+            return Ok(0);
+        }
+        let subset = ArraySubset::new_with_start_shape(start.clone(), shape.to_vec())?;
+        // Sequential codecs, as in `write`.
+        let options = CodecOptions::default().with_concurrent_target(1);
+        let incoming: Vec<Vec<u8>> = {
+            let lock = source.shard_lock(kind, &start);
+            let _guard = lock.read().unwrap();
+            source_arr
+                .retrieve_array_subset_opt(&subset, &options)
+                .map_err(zarr_err)?
+        };
+        if incoming.iter().all(Vec::is_empty) {
+            return Ok(0);
+        }
+        let last: Vec<u64> = end.iter().map(|e| e - 1).collect();
+        let arr = self.shard_array_covering(kind, &last)?;
+        let lock = self.shard_lock(kind, &start);
+        let _guard = lock.write().unwrap();
+        let mut merged: Vec<Vec<u8>> = arr
+            .retrieve_array_subset_opt(&subset, &options)
+            .map_err(zarr_err)?;
+        let mut copied = 0;
+        for (kept, new) in merged.iter_mut().zip(incoming) {
+            if kept.is_empty() && !new.is_empty() {
+                *kept = new;
+                copied += 1;
+            }
+        }
+        if copied > 0 {
+            arr.store_array_subset_opt(&subset, merged, &options)
+                .map_err(zarr_err)?;
+        }
+        Ok(copied)
+    }
+
     /// The first `len` bytes of the `kind` payload at `location` and the payload's full length, or
     /// `None` if none was written.
     ///
