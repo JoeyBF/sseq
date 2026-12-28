@@ -1981,7 +1981,15 @@ impl YonedaProducts<3> for CtauProducts<'_, '_> {
 
     fn add_map(&mut self, d: MultiDegree<3>, class: &FpVector) {
         let xs = self.elements_in(d);
-        let (a, u, _, k) = self.elements.get(xs[0]);
+        // A store extended past this run's range holds windows whose generators lie outside it.
+        let &first = xs.first().unwrap_or_else(|| {
+            panic!(
+                "a chain map at {:?}, where E_1 has nothing in this run: the store reaches past \
+                 this range, so run it at the largest range it was extended to",
+                d.coords()
+            )
+        });
+        let (a, u, _, k) = self.elements.get(first);
         let mut sum: FxHashMap<(i32, u32), std::collections::HashSet<_>> = FxHashMap::default();
         for (i, _) in class.iter_nonzero() {
             let (_, _, tower, _) = self.elements.get(xs[i]);
