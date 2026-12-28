@@ -368,6 +368,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 let short = bockstein_powers(&complex, &need).len();
                 eprintln!("{short} elements short of the powers their ∂ needs, left unread");
+                free_by_count(&options, &mut homology);
                 let (homology, need) = (homology, need);
                 let mut table = ProductTable::new(&options, &complex, &homology, &need)?;
                 bockstein_h(
@@ -684,7 +685,8 @@ fn tau_one_check(
         let e = elements.get(i);
         by_ns.entry((2 * e.1 - e.0, e.0 + e.3)).or_default().push(i);
     }
-    let tau_ext = complex.homology(max_n + 2);
+    let mut tau_ext = complex.homology(max_n + 2);
+    free_by_count(options, &mut tau_ext);
     let mut classes_at: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
     for (i, c) in tau_ext.classes.iter().enumerate() {
         classes_at.entry((c.n(), c.h)).or_default().push(i);
@@ -886,10 +888,40 @@ fn reduce_tagged(rows: &FxHashMap<u32, (Vec<u32>, Vec<u32>)>, mut v: Vec<u32>) -
     Some(tags)
 }
 
+/// Marks free the classes of undecided order at the $(n, s)$ where the classes free or of undecided
+/// order are as many as classical Ext (`RANKS`): inverting $\tau$ takes the free classes to a basis
+/// of classical Ext, so each of them is free there.
+fn free_by_count(options: &Options, homology: &mut TauExt) {
+    let Some(ranks) = &options.ranks else {
+        return;
+    };
+    let max_n = options.max_n;
+    let in_range = |c: &TauClass| c.n() <= max_n && c.h <= max_n + 1 && c.n() >= 0;
+    let mut free: FxHashMap<(i32, i32), usize> = FxHashMap::default();
+    for c in homology
+        .classes
+        .iter()
+        .filter(|c| in_range(c) && c.order.is_none())
+    {
+        *free.entry((c.n(), c.h)).or_default() += 1;
+    }
+    let mut decided = 0;
+    for c in homology.classes.iter_mut().filter(|c| in_range(c)) {
+        let b = (c.n(), c.h);
+        let matches = free.get(&b).copied().unwrap_or(0) == ranks.get(&b).copied().unwrap_or(0);
+        if c.order.is_none() && c.known != u32::MAX && matches {
+            c.known = u32::MAX;
+            decided += 1;
+        }
+    }
+    eprintln!("against classical: {decided} classes of undecided order free by the count");
+}
+
 /// Writes the homology of `complex` to `generators.csv`, as `n,s,w,order,count`: `order` is `free`,
 /// or `>P` where nothing hits the class through $\tau^P$ and more is not known, and `count` is
 /// `matches` where the classes with either are as many as classical Ext, which makes each of them
-/// free. Returns it with the $(n, s)$ where they outnumber classical Ext.
+/// free, and they are returned free. Returns it with the $(n, s)$ where they outnumber classical
+/// Ext.
 ///
 /// Inverting $\tau$ gives classical Ext, so an excess is a differential not computed, and fewer is
 /// an error.
@@ -899,27 +931,28 @@ fn report(
     complex: &PartialComplex,
 ) -> anyhow::Result<(TauExt, Vec<(i32, i32)>)> {
     let max_n = options.max_n;
-    let homology = complex.homology(max_n + 2);
-    let mut orders: BTreeMap<String, usize> = Default::default();
+    let mut homology = complex.homology(max_n + 2);
+    let in_range = |c: &TauClass| c.n() <= max_n && c.h <= max_n + 1 && c.n() >= 0;
     let mut free: FxHashMap<(i32, i32), usize> = FxHashMap::default();
-    let mut rows = Vec::new();
-    for c in &homology.classes {
-        if c.n() > max_n || c.h > max_n + 1 || c.n() < 0 {
-            continue;
+    for c in homology.classes.iter().filter(|c| in_range(c)) {
+        if c.order.is_none() {
+            *free.entry((c.n(), c.h)).or_default() += 1;
         }
+    }
+    let count = |of: &FxHashMap<(i32, i32), usize>, b| of.get(&b).copied().unwrap_or(0);
+    free_by_count(options, &mut homology);
+    let mut orders: BTreeMap<String, usize> = Default::default();
+    let mut rows = Vec::new();
+    for c in homology.classes.iter().filter(|c| in_range(c)) {
         let order = match (c.order, c.known) {
             (Some(o), _) => o.to_string(),
             (None, u32::MAX) => "free".to_string(),
             (None, p) => format!(">{p}"),
         };
-        if c.order.is_none() {
-            *free.entry((c.n(), c.h)).or_default() += 1;
-        }
         *orders.entry(order.clone()).or_default() += 1;
         rows.push((c.n(), c.h, c.w, order));
     }
     eprintln!("generators by order: {orders:?}");
-    let count = |of: &FxHashMap<(i32, i32), usize>, b| of.get(&b).copied().unwrap_or(0);
     let mut excess = Vec::new();
     if let Some(ranks) = &options.ranks {
         for n in 0..=max_n {
