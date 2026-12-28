@@ -398,3 +398,50 @@ With `d_3` from `motivic_d3_ctau`, for stem `N`:
 D3_TWISTED=1 DELTA_OUT=d3.csv target/release/examples/motivic_d3_ctau <save copy> <N + 1> ranks.csv
 HPL_D3=d3.csv RANKS=... target/release/examples/motivic_hpl <save copy> <N> 1 <out dir>
 ```
+
+## 9. τ = 1, and the τ-free products
+
+Inverting τ identifies `A_C` with the classical Steenrod algebra, so setting τ = 1 gives a ring
+map `T: Ext_{A_C} → Ext_A`. It is computed from its definition, not solved for.
+`Ktilde::from_classical` (in `src/motivic_products.rs`) builds the equivalence `χ_0` over the
+identity, from the saved classical minimal resolution to the box complex `K̃` at τ = 1. A class
+`c` then goes to `c ∘ χ_0` (`Ktilde::classical_images`). `T` kills exactly the τ-torsion classes and
+is injective on the τ-free ones. `motivic_ring` writes the images of its generators in the
+basis of its product table (`classical.csv`), and every product it computes is checked to be
+sent to the classical product.
+
+The image of the τ-free classes of weight at least `w` is a subspace `F_w` of classical Ext, and
+these form the weight filtration. It does not depend on the motivic basis. Since `T` is an
+injective ring map on the τ-free part, that part is the classical ring with this filtration.
+Write each product of basis elements, of weights `w_1` and `w_2`, in a basis adapted to `F`. A
+term of weight `ω` carries `τ^{ω - w_1 - w_2}`, and the powers are never negative.
+`examples/tau_free_ring.rs` writes this table from a classical ring export and the images. Its
+basis is seeded: products of earlier generators by `h_0`, `h_1`, `h_2`, …, and then by the other
+bidegrees, come first. In that basis a product mixing powers of τ is left only where it lands in a
+tridegree in which products of exactly one weight meet a higher step of `F`. That is a relation
+no basis can split. Given `UNKNOWN=<csv>` of bidegrees whose `F` is not known, it leaves them out,
+lists the products landing there separately, and uses the echelon basis of each bidegree's own
+filtration.
+
+The lift of the box is held on disk, not in memory. Its terms are spread evenly over the levels
+`a + |K|` (none holds more than 1.4% at stem 80), and `χ_0` at level `s` reads only levels `s - 1`
+and `s`. `formula_lift` with `SAVE_LIFT` writes the lift a range of generators at a time
+(`LiftWriter`), with an index of where each generator starts and of the constant terms of `D`
+(`<lift>.index`). `motivic_to_classical` with `LOAD_LIFT` reads it through `PagedLift`, two
+levels at a time, into `Ktilde::paged`. Reading `D` on a level not held panics.
+
+```
+NOREF=1 ONCE=1 SAVE_LIFT=lift.bin target/release/examples/formula_lift <save copy> <N>
+LOAD_LIFT=lift.bin target/release/examples/motivic_to_classical <save copy> <N> images.csv
+target/release/examples/tau_free_ring <classical ring dir> images.csv <N> <out dir>
+```
+
+| stem | lift | `χ_0` and images | τ-free generators | products | mixing powers of τ |
+|-----:|-----:|-----------------:|------------------:|---------:|-------------------:|
+| 80 | 85 s, 3.6 GB (8 threads) | 82 s, 1.8 GB (8 threads) | | | 35 |
+| 110 | 2,730 s, 146 GB, 48.7 billion terms, 342 GB on disk (40 threads) | 8,818 s, 25 GB (40 threads; 5,505 s of it reading the lift before the index) | 2,598 | 30,711 | 307, in 89 tridegrees |
+
+The stem-110 images are those of a run with the lift held in memory (683 GB), and the tables at
+stems 100 and 110 agree on their 20,922 common products. The images through `motivic_ring`'s
+own basis at stems 90 and 100 satisfy `T(xy) = T(x) T(y)` on all 217,182 and 374,069 products,
+torsion included.
