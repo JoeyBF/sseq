@@ -25,7 +25,7 @@ use std::sync::Arc;
 use algebra::{milnor_algebra::PPart, motivic::milnor::Monomial};
 use dashmap::DashMap;
 use maybe_rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::{
     algebraic_novikov::QMono,
@@ -72,6 +72,14 @@ fn p_degree(t: &[u32]) -> i32 {
     (0..)
         .zip(t)
         .map(|(j, &e)| e as i32 * 2 * ((2 << j) - 1))
+        .sum()
+}
+
+/// The degree of $\gamma_K$: each $\gamma_l$ has that of $Q_l$.
+fn gamma_degree(k: &QMono) -> i32 {
+    (0..)
+        .zip(k)
+        .map(|(l, &e)| i32::from(e) * ((2 << l) - 1))
         .sum()
 }
 
@@ -424,6 +432,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
         }
         let mut by_gdeg: FxHashMap<i32, Vec<QMono>> = FxHashMap::default();
         for (&kk, &d) in &gdeg {
+            assert_eq!(gamma_degree(&kk), d, "the degree of gamma_{kk:?}");
             by_gdeg.entry(d).or_default().push(kk);
         }
         Self {
@@ -455,7 +464,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
         if let Some(v) = self.theta.get(&(r, *m)) {
             return Arc::clone(&v);
         }
-        let want = self.gdeg[m] - td;
+        let want = gamma_degree(m) - td;
         let mut out = Vec::new();
         for kk in self.by_gdeg.get(&want).into_iter().flatten() {
             if self.d1.act(r, *kk).iter().filter(|x| *x == m).count() % 2 == 1 {
@@ -679,46 +688,58 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
     /// `rep` of level `s2` and degree `t2`: the cells of level $s + s_2$ and degree $t + t_2$ on
     /// which $\mathrm{rep} \circ \Phi$ is nonzero.
     ///
-    /// The cocycle reads only the terms of $\Psi_N(z)$ with no $Q$: one $\tau^e P(R)\, (y
-    /// \otimes \gamma_L)$ is $\tau^e$ on $z \otimes \gamma_K$ for each $\gamma_{K'}$ in
-    /// $\chi(P(R)) \gamma_{K - N}$ with $y \otimes \gamma_L \gamma_{K'}$ in `rep`.
+    /// The cocycle reads only the terms of $\Psi_N(z)$ with no $Q$: a term $\tau^e P(R)\, (y
+    /// \otimes \gamma_L)$ is $\tau^e$ on $z \otimes \gamma_{N + J}$ for each cell $y \otimes
+    /// \gamma_L \gamma_{K'}$ of `rep` and each $q^J$ in $\chi(P(R))^* q^{K'}$.
     pub fn product(&self, map: &TwistedMap, rep: &[u32], s2: i32, t2: i32) -> Vec<u32> {
         let (lean, ac) = (&*self.k.lift, &self.k.ac);
         let (s, t, _) = map.degree;
-        let rep: FxHashSet<u32> = rep.iter().copied().collect();
-        let mut out: Vec<u32> = (self.k.cells_to(s + s2, t + t2, t + t2, i32::MAX))
-            .filter(|&c| {
-                let kc = lean.gens[c as usize].2;
-                let z = self.base[c as usize];
-                let mut odd = false;
-                for (n, v) in map.psi.get(&z).into_iter().flatten() {
-                    if !le(n, &kc) {
+        let mut by_base: FxHashMap<u32, Vec<QMono>> = FxHashMap::default();
+        for &c in rep.iter().filter(|&&c| lean.deg[c as usize] == t2) {
+            let g = lean.gens[c as usize];
+            by_base.entry(self.base[c as usize]).or_default().push(g.2);
+        }
+        let mut out: Vec<u32> = Vec::new();
+        for (&z, values) in &map.psi {
+            for (n, v) in values {
+                let d = lean.deg[self.cell(z, n).unwrap() as usize] - t;
+                for &(g, b) in v {
+                    let Some(ks) = by_base.get(&self.base[g as usize]) else {
+                        continue;
+                    };
+                    let m = ac.basis_element(d - lean.deg[g as usize], b);
+                    if m.q_part != 0 {
                         continue;
                     }
-                    let rest = minus(&kc, n);
-                    let d = lean.deg[self.cell(z, n).unwrap() as usize] - t;
-                    for &(g, b) in v {
-                        let m = ac.basis_element(d - lean.deg[g as usize], b);
-                        if m.q_part != 0 {
+                    let l = lean.gens[g as usize].2;
+                    let r: Vec<u32> = m.p_part.iter().collect();
+                    let (packed, td) = (pack(r.iter().copied()), p_degree(&r));
+                    for kr in ks {
+                        if !le(&l, kr) {
                             continue;
                         }
-                        let gg = lean.gens[g as usize];
-                        let r = pack(m.p_part.iter());
-                        for k2 in self.d1.act(r, rest).iter() {
-                            let Some(sum) = gamma_mul(&gg.2, k2) else {
-                                continue;
-                            };
-                            if let Some(c2) = lean.id.get(&(gg.0, gg.1, sum)) {
-                                odd ^= rep.contains(c2) && lean.deg[*c2 as usize] == t2;
+                        let k2 = minus(kr, &l);
+                        if gamma_mul(&l, &k2).is_none() {
+                            continue;
+                        }
+                        for j in self.theta(packed, td, &k2).iter() {
+                            let mut kk = *n;
+                            for (a, e) in kk.iter_mut().zip(j) {
+                                *a += e;
+                            }
+                            if let Some(c) = self.cell(z, &kk)
+                                && lean.deg[c as usize] == t + t2
+                                && self.k.level[c as usize] == s + s2
+                                && t + t2 - s - s2 <= self.k.max_stem
+                            {
+                                out.push(c);
                             }
                         }
                     }
                 }
-                odd
-            })
-            .collect();
-        out.sort_unstable();
-        out
+            }
+        }
+        cancel_pairs(out)
     }
 
     /// The cells of level above `s` and degree at most `top_deg` on which $D \Phi \neq \Phi D$,
