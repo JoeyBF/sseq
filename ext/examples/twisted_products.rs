@@ -69,6 +69,17 @@ fn main() -> anyhow::Result<()> {
             "linearity over the divided powers: {wrong} of {} generators differ",
             lean.gens.len()
         );
+        // the terms of D with no power of tau on the generators with K = 0 that reach K != 0
+        let (mut untwisted, mut off) = (0usize, 0usize);
+        for &g in &plain {
+            for &(g2, _, e) in lean.d[g as usize].iter().flatten() {
+                if e == 0 {
+                    untwisted += 1;
+                    off += usize::from(lean.gens[g2 as usize].2.iter().any(|&x| x > 0));
+                }
+            }
+        }
+        println!("terms of D with no tau on K = 0: {untwisted}, of them reaching K != 0: {off}");
         let all: Vec<u32> = (0..lean.gens.len() as u32).collect();
         let moved = gl.delta(&all);
         let mut want = lean.delta();

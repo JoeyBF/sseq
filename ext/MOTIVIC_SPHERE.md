@@ -452,3 +452,55 @@ The stem-110 images are those of a run with the lift held in memory (683 GB), an
 stems 100 and 110 agree on their 20,922 common products. The images through `motivic_ring`'s
 own basis at stems 90 and 100 satisfy `T(xy) = T(x) T(y)` on all 217,182 and 374,069 products,
 torsion included.
+
+## 10. Twisted chain maps: the ring from D on the classical generators
+
+Write each generator of `K̃` as `z ⊗ γ_K` with `z` a generator with `K = 0`. The lifted
+differential is linear over the divided powers: `D(z ⊗ γ_K)` is its Koszul part plus
+`D(z ⊗ 1) · γ_K`, where `γ` acts on the right by
+`(Q^E P(R) c) · γ = Σ_{S ≤ R} Q^E P(S) (c · χ(P(R − S)) γ)`. So `D` on the generators with
+`K = 0` determines all of `D`. Those are under 0.2% of the generators and 0.1% of the terms at
+stem 60. `GammaLinear` (in `src/motivic_twisted.rs`) gives `D` on any generator from them, and
+the constant terms of `D` by transport, which are all `TauExt` reads.
+
+A chain map `Φ` lowering the level by `s` is written
+`Φ(z ⊗ γ_K) = Σ_{N ≤ K} Ψ_N(z) · γ_{K − N}`, with `Ψ(z) = Σ_N Ψ_N(z) q^N` for each `z` with
+`K = 0`. Then `Φ` is a chain map exactly when, on every such `z`,
+
+    D Ψ(z) = Σ b ◇ Ψ̃_L(y),
+
+summed over the terms `b (y ⊗ γ_L)` of `D z`. Here
+`Ψ̃_L(y) = Σ_{N_1 ≤ N, L} binom(N, N_1) q^{N − N_1} Ψ_N(y) · γ_{L − N_1}`, and `A_C` acts
+diagonally: `Q^E P(R) ◇ (w q^M) = Σ_{S ≤ R} Q^E P(S) w ⊗ χ(P(R − S))^* q^M`. Modulo τ every
+term of `D z` has `L = 0`, and the values lie on the generators with `K = 0`. That is the Cτ
+`TwistedChainMap` of `P ⊗ Q`. Over `F_2[τ]` some values need generators with `K ≠ 0`; the `h_0`
+map already does at the `h_1^2` generator. Every such term carries a positive power of τ.
+
+`Twisted::lift` solves this one generator `z` at a time, level by level, each coefficient of `q`
+by the Koszul and classical contraction of `Ktilde::with_koszul`. `Twisted::product` reads a
+product off the terms of `Ψ` with no `Q`. `Ktilde::lazy` asks `GammaLinear` for `D` on a generator
+only when a solve reaches it.
+
+The constant terms `τ^e g'` of `D` keep the degree and raise the stem. So a twisted map is solved
+on all generators of degree at most `s` plus the stem of the box, not on a stem range as the box
+chain maps are. A product of stem `n` and filtration `h` reads generators up to about stem
+`n + h`.
+
+```
+NOREF=1 TWISTED=table.txt formula_lift <save copy> <N>
+```
+
+computes `D` by the formula on the generators with `K = 0` alone, `Ext` from the transported
+constant terms, and every product whose smaller-stem factor has stem at most `N/3`. It writes
+lines `y x class:power,…` in the classes of that `TauExt`. `TWISTED_CHECK=<k>` recomputes the
+products of every `k`-th class by box chain maps on the whole formula lift.
+`examples/twisted_products.rs` compares the twisted maps with the box chain maps on the recursive
+lift, and can check `D Φ = Φ D` on every generator.
+
+| stem | classes lifted | products | twisted maps | box chain maps |
+|-----:|---------------:|---------:|-------------:|---------------:|
+| 40 | 77 | 14,568, all equal to the box ones | 120 thousand terms, 2.6 s | 32.8 million terms, 34 s |
+| 60 | 24 of 164 | 10,365, all equal | 0.54 million terms, 8.6 s | 373 million terms, 401 s |
+
+With no box at all, stem 40 takes 0.75 s in all and stem 60 34.6 s. The formula runs on 93 and
+152 generators, and `D` is computed on 763 of 107,073 and 5,048 of 677,760 generators.
