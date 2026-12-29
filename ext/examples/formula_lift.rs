@@ -1250,7 +1250,7 @@ fn main() -> anyhow::Result<()> {
     };
     // TWISTED=<file>: D by the formula on the generators with K = 0 only; the constant terms
     // and the rest of D by linearity over the divided powers; every product with the
-    // smaller-stem factor of stem at most a third of the range by twisted chain maps, written as
+    // smaller-stem factor of stem at most TWISTED_MAX_NY by twisted chain maps, written as
     // `twisted_products` with `TABLE` writes them; and stop. Run with NOREF=1.
     if let Ok(out) = std::env::var("TWISTED") {
         let (grouped, n_ops) = prepare();
@@ -1292,9 +1292,15 @@ fn main() -> anyhow::Result<()> {
         let k = Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &probe).with_koszul();
         let mut tw = ext::motivic_twisted::Twisted::new(&k, &source);
         tw.solve = ext::motivic_twisted::Solve::KoszulOnly;
-        let rows = ext::motivic_twisted::product_table(&tw, &ext, max_n - 2, max_n / 3, max_h);
+        // TWISTED_MAX_NY: the largest stem of the smaller factor, a third of the range unless set;
+        // half the range gives every product.
+        let max_ny = (std::env::var("TWISTED_MAX_NY").ok())
+            .map_or(max_n / 3, |v| v.parse().expect("TWISTED_MAX_NY"));
+        let rows = ext::motivic_twisted::product_table(&tw, &ext, max_n - 2, max_ny, max_h);
         let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
         ext::motivic_twisted::write_table(&rows, &mut f)?;
+        let mut classes = std::io::BufWriter::new(std::fs::File::create(format!("{out}.classes"))?);
+        ext::motivic_twisted::write_classes(&ext, &mut classes)?;
         let bad = rows.iter().filter(|r| r.2.is_none()).count();
         eprintln!(
             "{} products, {bad} not cocycles; D computed on {} of {n} generators; total {:.1?}",

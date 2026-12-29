@@ -822,3 +822,16 @@ pub fn write_table(rows: &[Product], out: &mut impl std::io::Write) -> std::io::
     }
     Ok(())
 }
+
+/// Writes the classes of `ext` as lines `class h stem weight order`, the order of a τ-free class
+/// being `-`.
+pub fn write_classes(
+    ext: &crate::motivic_sphere::TauExt,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    for (i, c) in ext.classes.iter().enumerate() {
+        let order = c.order.map_or("-".to_string(), |o| o.to_string());
+        writeln!(out, "{i} {} {} {} {order}", c.h, c.n(), c.w)?;
+    }
+    Ok(())
+}

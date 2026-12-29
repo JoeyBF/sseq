@@ -121,6 +121,9 @@ fn main() -> anyhow::Result<()> {
         let rows = ext::motivic_twisted::product_table(&tw, &ext, max_n - 2, max_n / 3, max_h);
         let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
         ext::motivic_twisted::write_table(&rows, &mut f)?;
+        let mut classes =
+            std::io::BufWriter::new(std::fs::File::create(format!("{path}.classes"))?);
+        ext::motivic_twisted::write_classes(&ext, &mut classes)?;
         let bad = rows.iter().filter(|r| r.2.is_none()).count();
         println!(
             "{} products, {bad} not cocycles, in {:.1?}; written to {path}",
