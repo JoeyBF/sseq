@@ -30,9 +30,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     algebraic_novikov::QMono,
     ctau::{PackedXi, pack},
-    koszul_lift::D1Source,
-    motivic_products::{Cell, Ktilde},
-    motivic_sphere::xor_sorted,
+    koszul_lift::{D1Source, LeanLift, Term},
+    motivic_products::{AcMul, Cell, Ktilde},
+    motivic_sphere::{GenTerms, Levels, xor_sorted},
     tau_lift::Backbone,
 };
 
@@ -100,6 +100,91 @@ fn gamma_mul(k: &QMono, k2: &QMono) -> Option<QMono> {
         *o += e;
     }
     Some(out)
+}
+
+/// $x \cdot \gamma_K$ for `x` of degree `d`, its terms $\tau^e b\, c$ given as `(c, b, e)`:
+/// $(Q^E P(R)\, c) \cdot \gamma_K = \sum_{S \le R} Q^E P(S)\, (c \cdot \chi(P(R - S))
+/// \gamma_K)$, the power of $\tau$ unchanged, of degree `d + dk`.
+fn right_gamma<B: Backbone>(
+    lift: &LeanLift,
+    ac: &AcMul,
+    d1: &D1Source<'_, B>,
+    x: impl Iterator<Item = (u32, u32, u8)>,
+    d: i32,
+    kk: &QMono,
+    dk: i32,
+) -> Vec<(u32, u32, u8)> {
+    let mut out = FxHashMap::default();
+    for (c, idx, e) in x {
+        let m = ac.basis_element(d - lift.deg[c as usize], idx);
+        let r: Vec<u32> = m.p_part.iter().collect();
+        let gc = lift.gens[c as usize];
+        for (s, t) in splits(&r) {
+            for k2 in d1.act(pack(t.iter().copied()), *kk).iter() {
+                let Some(sum) = gamma_mul(&gc.2, k2) else {
+                    continue;
+                };
+                let Some(&c2) = lift.id.get(&(gc.0, gc.1, sum)) else {
+                    continue;
+                };
+                let op = Monomial::new(m.q_part, PPart::from_slice(&s));
+                if let Some(i) = ac.index_of(d + dk - lift.deg[c2 as usize], op) {
+                    toggle(&mut out, (c2, i, e));
+                }
+            }
+        }
+    }
+    members(out)
+}
+
+/// The terms of $D$ on every generator from those on the generators with $K = 0$:
+/// $D(x \otimes \gamma_K) = D_0(x \otimes \gamma_K) + D(x \otimes 1) \cdot \gamma_K$.
+pub struct GammaLinear<'s, 'r, B> {
+    /// The generators, with $D_0$ on each and the other terms of $D$ on those with $K = 0$.
+    pub lift: &'s LeanLift,
+    ac: AcMul,
+    d1: &'s D1Source<'r, B>,
+}
+
+impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
+    /// The source over `lift` through degree `max_t`.
+    pub fn new(lift: &'s LeanLift, d1: &'s D1Source<'r, B>, max_t: i32) -> Self {
+        Self {
+            lift,
+            ac: AcMul::new(max_t),
+            d1,
+        }
+    }
+
+    /// The terms of $D_m$, $m \ge 1$, on `g`, as one list.
+    pub fn terms_of(&self, g: u32) -> Vec<Term> {
+        let lift = self.lift;
+        let gen_ = lift.gens[g as usize];
+        if gen_.2.iter().all(|&e| e == 0) {
+            let mut v: Vec<Term> = lift.d[g as usize].iter().flatten().copied().collect();
+            v.sort_unstable();
+            return v;
+        }
+        let x = lift.id[&(gen_.0, gen_.1, QMono::default())];
+        let dx = lift.deg[x as usize];
+        let base = (lift.d[x as usize].iter().flatten()).map(|&(c, i, e)| (c, u32::from(i), e));
+        let dk = lift.deg[g as usize] - dx;
+        let mut v: Vec<Term> = right_gamma(lift, &self.ac, self.d1, base, dx, &gen_.2, dk)
+            .into_iter()
+            .map(|(c, i, e)| (c, i as u16, e))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+impl<B: Backbone + Sync> Levels for GammaLinear<'_, '_, B> {
+    /// $D_0$ from the lift, and the rest as one $D_m$.
+    fn terms(&self, gens: &[u32]) -> anyhow::Result<Vec<GenTerms>> {
+        Ok((gens.iter())
+            .map(|&g| (self.lift.d0[g as usize].clone(), vec![self.terms_of(g)]))
+            .collect())
+    }
 }
 
 /// The differential on a span of cells of one level and degree, reduced over $\mathbb{F}_2[\tau]$
@@ -191,8 +276,20 @@ impl TwistedMap {
     }
 }
 
+/// How [`Twisted::lift`] solves a coefficient: on the cells with $K = 0$ first, and then on all
+/// cells by a block of the level (`Blocks`) or by the Koszul and classical contraction of
+/// [`Ktilde::with_koszul`] (`Koszul`), or by that contraction alone (`KoszulOnly`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Solve {
+    Blocks,
+    Koszul,
+    KoszulOnly,
+}
+
 /// The complex with the action of $A$ on the divided powers, for lifting twisted maps.
 pub struct Twisted<'k, 'a, 'r, B> {
+    /// How coefficients are solved; the Koszul modes need `k` built with the contraction.
+    pub solve: Solve,
     pub k: &'k Ktilde<'a>,
     d1: &'k D1Source<'r, B>,
     /// Whether each generator has $K = 0$, and the generator with $K = 0$ below each.
@@ -226,6 +323,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             by_gdeg.entry(d).or_default().push(kk);
         }
         Self {
+            solve: Solve::Blocks,
             k,
             d1,
             plain,
@@ -266,29 +364,9 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
 
     /// $x \cdot \gamma_K$ for `x` of degree `d`, of degree `d` plus that of $\gamma_K$.
     fn times_gamma(&self, x: &[Cell], d: i32, kk: &QMono) -> Vec<Cell> {
-        let (lean, ac) = (&*self.k.lift, &self.k.ac);
-        let dk = self.gdeg[kk];
-        let mut out = FxHashMap::default();
-        for &(c, idx) in x {
-            let m = ac.basis_element(d - lean.deg[c as usize], idx);
-            let r: Vec<u32> = m.p_part.iter().collect();
-            let gc = lean.gens[c as usize];
-            for (s, t) in splits(&r) {
-                for k2 in self.d1.act(pack(t.iter().copied()), *kk).iter() {
-                    let Some(sum) = gamma_mul(&gc.2, k2) else {
-                        continue;
-                    };
-                    let Some(&c2) = lean.id.get(&(gc.0, gc.1, sum)) else {
-                        continue;
-                    };
-                    let op = Monomial::new(m.q_part, PPart::from_slice(&s));
-                    if let Some(i) = ac.index_of(d + dk - lean.deg[c2 as usize], op) {
-                        toggle(&mut out, (c2, i));
-                    }
-                }
-            }
-        }
-        members(out)
+        let terms = x.iter().map(|&(c, i)| (c, i, 0u8));
+        let out = right_gamma(&self.k.lift, &self.k.ac, self.d1, terms, d, kk, self.gdeg[kk]);
+        out.into_iter().map(|(c, i, _)| (c, i)).collect()
     }
 
     /// $\tilde\Psi_L(y)$ by monomial in $q$, each coefficient with its degree.
@@ -440,8 +518,15 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                         }
                         let d = lean.deg[c as usize] - t;
                         let wc = k.weight[c as usize] - w;
-                        let v = (self.block(h, d, false).solve(wc, &target))
-                            .or_else(|| self.block(h, d, true).solve(wc, &target))
+                        let plain_first = || match self.solve {
+                            Solve::KoszulOnly => None,
+                            _ => self.block(h, d, false).solve(wc, &target),
+                        };
+                        let v = plain_first()
+                            .or_else(|| match self.solve {
+                                Solve::Blocks => self.block(h, d, true).solve(wc, &target),
+                                _ => Some(k.solve(h, d, wc, &target)),
+                            })
                             .unwrap_or_else(|| panic!("no twisted lift on cell {c}"));
                         solved += 1;
                         if v.iter().any(|x| !self.plain[x.0 as usize]) {

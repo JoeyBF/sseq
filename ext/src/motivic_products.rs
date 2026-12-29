@@ -20,8 +20,8 @@ use sseq::coordinates::{MultiDegree, MultiDegreeGenerator};
 use crate::{
     algebraic_novikov::unpack,
     ext_algebra::lin::{LinRange, YonedaProducts},
-    koszul_lift::{LeanLift, Slots, gen_weight, ones},
-    motivic_sphere::{Levels, TauExt, gen_h, xor_sorted},
+    koszul_lift::{LeanLift, Slots, Term, gen_weight, ones},
+    motivic_sphere::{GenTerms, Levels, TauExt, gen_h, xor_sorted},
     tau_lift::Backbone,
 };
 
@@ -209,6 +209,24 @@ impl<'k, 'a> Sum<'k, 'a> {
     }
 }
 
+/// The terms of $D$ on one generator: borrowed from the lift held, or computed on demand and
+/// shared with the cache of a lazy [`Ktilde`].
+struct RawTerms<'s> {
+    held: Option<(&'s [Vec<Term>], &'s [Term])>,
+    shared: Option<Arc<GenTerms>>,
+}
+
+impl RawTerms<'_> {
+    /// Each $D_m$, $m \ge 1$, and $D_0$.
+    fn parts(&self) -> (&[Vec<Term>], &[Term]) {
+        match (&self.held, &self.shared) {
+            (Some(h), _) => *h,
+            (None, Some(s)) => (&s.1, &s.0),
+            (None, None) => (&[], &[]),
+        }
+    }
+}
+
 /// The lift a [`Ktilde`] reads: one it borrows whole, or one it holds a few levels of at a time.
 pub enum Held<'a> {
     Borrowed(&'a LeanLift),
@@ -280,6 +298,10 @@ pub struct Ktilde<'a> {
     /// The levels whose terms of $D$ are held, and where to get others from, if paged.
     window: std::ops::RangeInclusive<i32>,
     paged: Option<Box<dyn Levels + 'a>>,
+    /// Where the terms of $D$ on each generator come from when first read, if lazy, and those
+    /// read so far.
+    lazy: Option<Box<dyn Levels + 'a>>,
+    cache: DashMap<u32, Arc<GenTerms>>,
     pub ac: AcMul,
     /// The weight and the level $a + |K|$ of each generator.
     pub weight: Vec<i32>,
@@ -323,6 +345,80 @@ impl<'a> Ktilde<'a> {
         Self::build(Held::Owned(lift), Some(Box::new(paged)), max_t, max_stem)
     }
 
+    /// The complex on the generators of `lift`, whose terms are left empty, with the terms of $D$
+    /// on each generator computed by `lazy` when first read and kept; the weight sign is read off
+    /// the terms on `probe`.
+    pub fn lazy(
+        lift: LeanLift,
+        lazy: impl Levels + 'a,
+        max_t: i32,
+        max_stem: i32,
+        probe: &[u32],
+    ) -> Self {
+        let mut k = Self::build(Held::Owned(lift), None, max_t, max_stem);
+        k.lazy = Some(Box::new(lazy));
+        let lift = k.lift_skeleton_for(probe);
+        k.decide_sign(&lift, probe);
+        k
+    }
+
+    /// A copy of the generators with the terms on `probe` filled in, for deciding the weight sign.
+    fn lift_skeleton_for(&self, probe: &[u32]) -> LeanLift {
+        let mut d = vec![Vec::new(); self.lift.gens.len()];
+        let mut d0 = vec![Vec::new(); self.lift.gens.len()];
+        for &g in probe {
+            let t = self.raw(g);
+            let (dm, z) = t.parts();
+            d[g as usize] = dm.to_vec();
+            d0[g as usize] = z.to_vec();
+        }
+        LeanLift {
+            gens: self.lift.gens.clone(),
+            id: Default::default(),
+            deg: self.lift.deg.clone(),
+            d,
+            d0,
+        }
+    }
+
+    /// Decides the weight sign from the terms of `lift` on `probe`.
+    fn decide_sign(&mut self, lift: &LeanLift, probe: &[u32]) {
+        if let Some(sign) = weight_sign(lift, &self.ac, &self.weight, self.max_t, probe) {
+            self.sign = sign;
+            self.sign_known = true;
+        }
+    }
+
+    /// The terms of $D$ on `g`.
+    fn raw(&self, g: u32) -> RawTerms<'_> {
+        let Some(lazy) = &self.lazy else {
+            self.held(g);
+            let g = g as usize;
+            return RawTerms {
+                held: Some((&self.lift.d[g], &self.lift.d0[g])),
+                shared: None,
+            };
+        };
+        if let Some(hit) = self.cache.get(&g) {
+            return RawTerms {
+                held: None,
+                shared: Some(Arc::clone(&hit)),
+            };
+        }
+        let terms = lazy.terms(&[g]).expect("the terms of D on a generator");
+        let terms = Arc::new(terms.into_iter().next().expect("one generator asked for"));
+        self.cache.insert(g, Arc::clone(&terms));
+        RawTerms {
+            held: None,
+            shared: Some(terms),
+        }
+    }
+
+    /// The generators whose terms of $D$ a lazy complex has computed.
+    pub fn computed(&self) -> usize {
+        self.cache.len()
+    }
+
     /// The complex of `held`, its terms given by `paged` if set.
     fn build(
         held: Held<'a>,
@@ -355,6 +451,8 @@ impl<'a> Ktilde<'a> {
             lift: held,
             window,
             paged,
+            lazy: None,
+            cache: DashMap::default(),
             ac,
             weight,
             level,
@@ -523,8 +621,8 @@ impl<'a> Ktilde<'a> {
         let mut out = Vec::new();
         for &(g, b) in x {
             let bd = d - deg[g as usize];
-            self.held(g);
-            for &(g2, c, e) in self.lift.d[g as usize].iter().flatten() {
+            let raw = self.raw(g);
+            for &(g2, c, e) in raw.parts().0.iter().flatten() {
                 if e > 0 {
                     continue;
                 }
@@ -668,24 +766,27 @@ impl<'a> Ktilde<'a> {
     }
 
     /// The terms of $D g$ as `(g', degree of c, index of c)`, $D_0$ included.
-    fn d_of(&self, g: u32) -> impl Iterator<Item = (u32, i32, u32)> + '_ {
-        self.held(g);
+    fn d_of(&self, g: u32) -> Vec<(u32, i32, u32)> {
+        let raw = self.raw(g);
+        let (dm, d0) = raw.parts();
         let deg = &self.lift.deg;
         let t = deg[g as usize];
-        self.lift.d[g as usize]
-            .iter()
-            .flatten()
-            .chain(&self.lift.d0[g as usize])
-            .map(move |&(g2, c, _)| (g2, t - deg[g2 as usize], u32::from(c)))
+        (dm.iter().flatten().chain(d0))
+            .map(|&(g2, c, _)| (g2, t - deg[g2 as usize], u32::from(c)))
+            .collect()
     }
 
     /// $D x$ for `x` of degree `d`.
     pub fn apply_d(&self, x: &[Cell], d: i32) -> Vec<Cell> {
         let mut out = Sum::new(self, d);
+        let deg = &self.lift.deg;
         for &(g, b) in x {
-            let bd = d - self.lift.deg[g as usize];
-            for (g2, cd, c) in self.d_of(g) {
-                out.add(g2, self.ac.mul(bd, b, cd, c));
+            let bd = d - deg[g as usize];
+            let raw = self.raw(g);
+            let (dm, d0) = raw.parts();
+            for &(g2, c, _) in dm.iter().flatten().chain(d0) {
+                let cd = deg[g as usize] - deg[g2 as usize];
+                out.add(g2, self.ac.mul(bd, b, cd, u32::from(c)));
             }
         }
         out.cells()
@@ -938,7 +1039,11 @@ impl<'a> Ktilde<'a> {
     ) -> Vec<Cell> {
         let deg = &self.lift.deg;
         let mut x = Sum::new(self, deg[z as usize] - t);
-        for (z2, cd, c) in self.d_of(z) {
+        let raw = self.raw(z);
+        let (dm, d0) = raw.parts();
+        for (z2, cd, c) in (dm.iter().flatten().chain(d0))
+            .map(|&(g2, c, _)| (g2, deg[z as usize] - deg[g2 as usize], u32::from(c)))
+        {
             if positive && cd == 0 {
                 continue;
             }
@@ -1077,6 +1182,7 @@ impl<'a> Ktilde<'a> {
             .filter(|&y| {
                 let terms = self.d_of(y);
                 terms
+                    .into_iter()
                     .filter(|(z, cd, c)| *cd == d && *c == dual && rep.contains(z))
                     .count()
                     % 2

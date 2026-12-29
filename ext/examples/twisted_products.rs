@@ -3,18 +3,20 @@
 use std::{path::PathBuf, time::Instant};
 
 use ext::{
-    koszul_lift::{Build, D1Source, KoszulLift},
+    koszul_lift::{Build, D1Source, KoszulLift, LeanLift},
     motivic_products::Ktilde,
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
-    motivic_twisted::Twisted,
+    motivic_twisted::{GammaLinear, Solve, Twisted},
 };
+use maybe_rayon::prelude::*;
 
 /// Usage: `twisted_products <save copy> <max stem> <maps>`.
 ///
 /// Lifts `maps` classes spread over those of positive filtration and stem at most a third of the
 /// range to twisted chain maps and to box chain maps, and compares the class of the product of
 /// each with every class of positive filtration in range. `CHECK=1` also checks $D \Phi = \Phi D$
-/// on every cell of the twisted maps; `NOBOX=1` skips the box maps.
+/// on every cell of the twisted maps; `NOBOX=1` skips the box maps; `SOLVE=koszul` or
+/// `SOLVE=koszul_only` picks the [`Solve`] mode.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -26,9 +28,65 @@ fn main() -> anyhow::Result<()> {
     let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
     let lean = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean();
     let ext = TauExt::new(&lean, max_h);
-    let k = Ktilde::new(&lean, max_t, box_n - 2);
+    let solve = match std::env::var("SOLVE").as_deref() {
+        Ok("koszul") => Solve::Koszul,
+        Ok("koszul_only") => Solve::KoszulOnly,
+        _ => Solve::Blocks,
+    };
     let d1 = D1Source::new(&bb, max_h, max_t);
-    let tw = Twisted::new(&k, &d1);
+    // LAZY=1: D on the generators with K = 0 only, the rest by linearity over the divided powers
+    // when first read, checked against the lift on every generator first.
+    let lazy = std::env::var("LAZY").is_ok();
+    let plain: Vec<u32> = (0..lean.gens.len() as u32)
+        .filter(|&g| lean.gens[g as usize].2.iter().all(|&e| e == 0))
+        .collect();
+    let base = LeanLift {
+        gens: lean.gens.clone(),
+        id: lean.id.clone(),
+        deg: lean.deg.clone(),
+        d: (0..lean.gens.len())
+            .map(|g| {
+                if lean.gens[g].2.iter().all(|&e| e == 0) {
+                    lean.d[g].clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect(),
+        d0: lean.d0.clone(),
+    };
+    let gl = GammaLinear::new(&base, &d1, max_t);
+    if lazy && std::env::var("NOVERIFY").is_err() {
+        let wrong = (0..lean.gens.len() as u32)
+            .into_maybe_par_iter()
+            .filter(|&g| {
+                let mut want: Vec<_> = lean.d[g as usize].iter().flatten().copied().collect();
+                want.sort_unstable();
+                gl.terms_of(g) != want
+            })
+            .count();
+        println!(
+            "linearity over the divided powers: {wrong} of {} generators differ",
+            lean.gens.len()
+        );
+    }
+    let mut k = if lazy {
+        let skeleton = LeanLift {
+            gens: lean.gens.clone(),
+            id: lean.id.clone(),
+            deg: lean.deg.clone(),
+            d: vec![Vec::new(); lean.gens.len()],
+            d0: vec![Vec::new(); lean.gens.len()],
+        };
+        Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &plain)
+    } else {
+        Ktilde::new(&lean, max_t, box_n - 2)
+    };
+    if solve != Solve::Blocks {
+        k = k.with_koszul();
+    }
+    let mut tw = Twisted::new(&k, &d1);
+    tw.solve = solve;
     eprintln!(
         "{} generators, {} classes, {:.1?}",
         lean.gens.len(),
@@ -113,6 +171,13 @@ fn main() -> anyhow::Result<()> {
          fails on {}",
         total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7]
     );
+    if lazy {
+        println!(
+            "D computed on {} of {} generators",
+            k.computed(),
+            lean.gens.len()
+        );
+    }
     eprintln!("total {:.1?}", start.elapsed());
     Ok(())
 }
