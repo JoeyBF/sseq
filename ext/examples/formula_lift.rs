@@ -1351,7 +1351,13 @@ fn main() -> anyhow::Result<()> {
                     for r in rows.iter().filter(|r| r.0 == yi && r.2.is_some()) {
                         let x = &ext.classes[r.1 as usize];
                         let direct = kb.product(&map, &x.rep, x.h, x.t);
-                        if ext.classify(&direct, y.w + x.w) == r.2 {
+                        let sorted = |p: Option<Vec<(u32, u32)>>| {
+                            p.map(|mut p| {
+                                p.sort_unstable();
+                                p
+                            })
+                        };
+                        if sorted(ext.classify(&direct, y.w + x.w)) == sorted(r.2.clone()) {
                             a += 1;
                         } else {
                             b += 1;

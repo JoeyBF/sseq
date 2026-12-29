@@ -617,16 +617,22 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
         z: u32,
         tildes: &Tildes,
         room: i32,
-        keep: impl Fn(&QMono) -> bool,
+        keep: impl Fn(&QMono) -> bool + Sync,
     ) -> FxHashMap<QMono, Vec<Cell>> {
         let (lean, ac) = (&*self.k.lift, &self.k.ac);
-        let mut out: FxHashMap<QMono, Vec<Cell>> = FxHashMap::default();
         let dz = self.k.apply_d(&[(z, 0)], lean.deg[z as usize]);
-        for run in dz.chunk_by(|a, b| a.0 == b.0) {
+        let runs: Vec<&[Cell]> = dz.chunk_by(|a, b| a.0 == b.0).collect();
+        // A run's terms by monomial, the runs summed in parallel.
+        let of_run = |run: &[Cell]| -> FxHashMap<QMono, Vec<Cell>> {
+            let mut out: FxHashMap<QMono, Vec<Cell>> = FxHashMap::default();
             let g2 = run[0].0;
             let y = self.base[g2 as usize];
             if !map.psi.contains_key(&y) {
-                continue;
+                return out;
+            }
+            let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
+            if bd == 0 && matches!(self.solve, Solve::Homotopy) {
+                return out;
             }
             let l = lean.gens[g2 as usize].2;
             let parts = match tildes.get(&(y, l)) {
@@ -637,13 +643,6 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                     v
                 }
             };
-            if parts.is_empty() {
-                continue;
-            }
-            let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
-            if bd == 0 && matches!(self.solve, Solve::Homotopy) {
-                continue;
-            }
             for &(_, b) in run {
                 for sp in self.table.get(ac, bd, b).iter() {
                     for (qm, dw, w) in parts.iter() {
@@ -664,7 +663,17 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                     }
                 }
             }
-        }
+            out
+        };
+        let out = runs.into_maybe_par_iter().map(|run| of_run(run)).reduce(
+            FxHashMap::default,
+            |mut a, b| {
+                for (kk, v) in b {
+                    a.entry(kk).or_default().extend(v);
+                }
+                a
+            },
+        );
         out.into_iter()
             .map(|(kk, v)| (kk, cancel_pairs(v)))
             .filter(|e| !e.1.is_empty())
@@ -734,37 +743,39 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                     };
                     let room = top_deg - lean.deg[z as usize];
                     let targets = self.rhs(&map, z, &tildes, room, wanted);
-                    let mut values = Vec::new();
-                    let (mut solved, mut off) = (0, 0);
-                    for (m, target) in targets {
-                        let Some(c) = self.cell(z, &m).filter(|&c| inside(c)) else {
-                            continue;
-                        };
-                        let h = k.level[c as usize] - s;
-                        if h <= 0 {
-                            continue;
-                        }
-                        let d = lean.deg[c as usize] - t;
-                        let wc = k.weight[c as usize] - w;
-                        let plain_first = || match self.solve {
-                            Solve::KoszulOnly => None,
-                            Solve::Homotopy => Some(k.homotopy(h, d, wc, &target)),
-                            _ => self.block(h, d, false).solve(wc, &target),
-                        };
-                        let v = plain_first()
-                            .or_else(|| match self.solve {
-                                Solve::Blocks => self.block(h, d, true).solve(wc, &target),
-                                _ => Some(k.solve(h, d, wc, &target)),
-                            })
-                            .unwrap_or_else(|| panic!("no twisted lift on cell {c}"));
-                        solved += 1;
-                        if v.iter().any(|x| !self.plain[x.0 as usize]) {
-                            off += 1;
-                        }
-                        if !v.is_empty() {
-                            values.push((m, v));
-                        }
-                    }
+                    // Each coefficient solved in parallel: (value, whether off K = 0).
+                    let targets: Vec<(QMono, Vec<Cell>)> = targets.into_iter().collect();
+                    let solutions: Vec<(QMono, Vec<Cell>, bool)> = targets
+                        .into_maybe_par_iter()
+                        .filter_map(|(m, target)| {
+                            let c = self.cell(z, &m).filter(|&c| inside(c))?;
+                            let h = k.level[c as usize] - s;
+                            if h <= 0 {
+                                return None;
+                            }
+                            let d = lean.deg[c as usize] - t;
+                            let wc = k.weight[c as usize] - w;
+                            let plain_first = || match self.solve {
+                                Solve::KoszulOnly => None,
+                                Solve::Homotopy => Some(k.homotopy(h, d, wc, &target)),
+                                _ => self.block(h, d, false).solve(wc, &target),
+                            };
+                            let v = plain_first()
+                                .or_else(|| match self.solve {
+                                    Solve::Blocks => self.block(h, d, true).solve(wc, &target),
+                                    _ => Some(k.solve(h, d, wc, &target)),
+                                })
+                                .unwrap_or_else(|| panic!("no twisted lift on cell {c}"));
+                            let off = v.iter().any(|x| !self.plain[x.0 as usize]);
+                            Some((m, v, off))
+                        })
+                        .collect();
+                    let solved = solutions.len();
+                    let off = solutions.iter().filter(|e| e.2).count();
+                    let values: Vec<(QMono, Vec<Cell>)> = (solutions.into_iter())
+                        .filter(|e| !e.1.is_empty())
+                        .map(|(m, v, _)| (m, v))
+                        .collect();
                     (!values.is_empty() || solved > 0).then_some((z, values, solved, off))
                 })
                 .collect();
@@ -922,7 +933,7 @@ pub fn product_table<B: Backbone + Sync>(
     rows
 }
 
-/// The products by $h_j$ read off $D$, and the classes $x = h_j c$ that they give exactly.
+/// The products by the $h_j$, and the classes $x = h_j c$ that they give exactly.
 #[derive(Default)]
 struct ByH {
     /// By $j$, $h_j c$ for each class $c$ of positive filtration where it is in the range.
@@ -932,55 +943,39 @@ struct ByH {
 }
 
 impl ByH {
-    /// The products by each $h_j$ through stem `max_n` and filtration `max_h`, from
-    /// [`Ktilde::times_h`]: the coefficients of $D$ dual to $h_j$.
-    fn new(k: &Ktilde<'_>, ext: &TauExt, max_n: i32, max_h: i32) -> Self {
+    /// The products by each $h_j$ through stem `max_n` and filtration `max_h`, read off the
+    /// twisted lifts of the $h_j$, and the $h_j$ themselves.
+    fn new<B: Backbone + Sync>(
+        tw: &Twisted<'_, '_, '_, B>,
+        ext: &TauExt,
+        max_n: i32,
+        max_h: i32,
+    ) -> (Self, Vec<u32>, Vec<Product>) {
         let classes = &ext.classes;
-        // The weight of h_j, by j, where h_j is in the range.
-        let hs: Vec<Option<i32>> = (0..)
+        // h_j by j, where it is in the range.
+        let hs: Vec<Option<u32>> = (0..)
             .map(|j| (1 << j) - 1)
             .take_while(|&n| n <= max_n)
             .map(|n| {
-                let h = (0..classes.len()).find(|&c| classes[c].h == 1 && classes[c].n() == n)?;
-                Some(classes[h].w)
+                (0..classes.len() as u32).find(|&c| {
+                    let c = &classes[c as usize];
+                    c.h == 1 && c.n() == n
+                })
             })
             .collect();
-        let rows: Vec<FxHashMap<u32, Vec<(u32, u32)>>> = (0..)
-            .zip(&hs)
-            .map(|(j, wj)| {
-                let Some(wj) = *wj else {
-                    return FxHashMap::default();
-                };
-                let n = (1 << j) - 1;
-                let mut by_degree: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
-                for (c, x) in (0..).zip(classes) {
-                    if x.h >= 1 && x.n() + n <= max_n && x.h < max_h {
-                        by_degree.entry((x.h, x.t)).or_default().push(c);
-                    }
-                }
-                let groups: Vec<Vec<u32>> = by_degree.into_values().collect();
-                groups
-                    .into_maybe_par_iter()
-                    .flat_map_iter(|cs| {
-                        let reps: Vec<Vec<u32>> = (cs.iter())
-                            .map(|&c| {
-                                let mut rep = classes[c as usize].rep.clone();
-                                rep.sort_unstable();
-                                rep
-                            })
-                            .collect();
-                        let cells = k.times_h_many(j, &reps);
-                        (cs.into_iter().zip(cells)).map(move |(c, cells)| {
-                            let p = ext.classify(&cells, classes[c as usize].w + wj);
-                            let mut p =
-                                p.unwrap_or_else(|| panic!("h_{j} times {c} is not a cocycle"));
-                            p.sort_unstable();
-                            (c, p)
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
+        let lifted: Vec<u32> = hs.iter().flatten().copied().collect();
+        let products = rows_of(tw, ext, &lifted, max_n, max_h, &Self::default());
+        let mut rows: Vec<FxHashMap<u32, Vec<(u32, u32)>>> = vec![FxHashMap::default(); hs.len()];
+        for (y, x, p) in &products {
+            let j = hs
+                .iter()
+                .position(|h| *h == Some(*y))
+                .expect("a product by an h_j");
+            let p = p
+                .as_ref()
+                .unwrap_or_else(|| panic!("{y} times {x} is not a cocycle"));
+            rows[j].insert(*x, p.clone());
+        }
         let mut via = FxHashMap::default();
         for (j, row) in rows.iter().enumerate() {
             for (&c, p) in row {
@@ -989,7 +984,7 @@ impl ByH {
                 }
             }
         }
-        Self { rows, via }
+        (Self { rows, via }, lifted, products)
     }
 
     /// $h_j$ times the sum of the terms `p`, each $\tau^e c$ given as `(c, e)`.
@@ -1115,8 +1110,9 @@ fn rows_of<B: Backbone + Sync>(
 /// stem 0 a filtration at a time, each lifted once found. Every other product follows from these
 /// by associativity. Where both factors are generators the product is computed both ways.
 ///
-/// The products by $h_j$ are read off $D$ ([`ByH`]), and a product by a class $h_j c$ is $h_j$
-/// times that by $c$, so a twisted lift reaches only the filtrations of the classes it reads.
+/// The $h_j$ are lifted first ([`ByH`]), and for any other generator a product by a class
+/// $h_j c$ is $h_j$ times that by $c$, so its lift reaches only the filtrations of the classes
+/// it reads.
 ///
 /// # Panics
 ///
@@ -1146,11 +1142,7 @@ pub fn generator_rows<B: Backbone + Sync>(
         }
         v
     };
-    let t0 = std::time::Instant::now();
-    let by_h = ByH::new(tw.k, ext, max_n, max_h);
-    if std::env::var("TWISTED_LOG").is_ok() {
-        eprintln!("products by the h_j read off D in {:.2?}", t0.elapsed());
-    }
+    let (by_h, hs, h_rows) = ByH::new(tw, ext, max_n, max_h);
     let (mut generators, mut all) = (Vec::new(), Vec::new());
     for wave in waves.into_values() {
         let mut found = Vec::new();
@@ -1163,19 +1155,10 @@ pub fn generator_rows<B: Backbone + Sync>(
                 found.push(y);
             }
         }
-        // The h_j by what D reads, the others by their twisted lifts.
-        let (hs, lifted): (Vec<u32>, Vec<u32>) =
-            found.iter().partition(|&&y| classes[y as usize].h == 1);
+        // The h_j lifted first, the others now.
+        let lifted: Vec<u32> = found.iter().copied().filter(|y| !hs.contains(y)).collect();
         let mut rows = rows_of(tw, ext, &lifted, max_n, max_h, &by_h);
-        for y in hs {
-            let j = (classes[y as usize].n() + 1).trailing_zeros() as usize;
-            for (&x, p) in &by_h.rows[j] {
-                let cx = &classes[x as usize];
-                if cx.n() + classes[y as usize].n() <= max_n && 1 + cx.h <= max_h {
-                    rows.push((y, x, Some(p.clone())));
-                }
-            }
-        }
+        rows.extend(h_rows.iter().filter(|r| found.contains(&r.0)).cloned());
         for (y, x, p) in &rows {
             let p = p
                 .as_ref()
