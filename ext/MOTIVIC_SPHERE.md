@@ -476,31 +476,42 @@ term of `D z` has `L = 0`, and the values lie on the generators with `K = 0`. Th
 `TwistedChainMap` of `P ⊗ Q`. Over `F_2[τ]` some values need generators with `K ≠ 0`; the `h_0`
 map already does at the `h_1^2` generator. Every such term carries a positive power of τ.
 
-`Twisted::lift` solves this one generator `z` at a time, level by level, each coefficient of `q`
-by the Koszul and classical contraction of `Ktilde::with_koszul`. `Twisted::product` reads a
-product off the terms of `Ψ` with no `Q`. `Ktilde::lazy` asks `GammaLinear` for `D` on a generator
-only when a solve reaches it.
-
-The constant terms `τ^e g'` of `D` keep the degree and raise the stem. So a twisted map is solved
-on all generators of degree at most `s` plus the stem of the box, not on a stem range as the box
-chain maps are. A product of stem `n` and filtration `h` reads generators up to about stem
-`n + h`.
+`Twisted::lift` solves this one generator `z` at a time, level by level. With
+`Solve::Homotopy` each coefficient of `q` is the contracting homotopy `s = σ(1 − σD)` of
+`Ktilde::homotopy` applied to the terms of `D z` of positive degree, as `Ktilde::chain_map` lifts:
+the constant terms `τ^e g'` of `D` keep the degree and raise the stem, and they drop out since
+`s² = 0`. A twisted map on a generator then reads only generators of no larger stem, so every
+object is defined up to a stem. `D Φ = Φ D` holds on every generator below the top stem of the box
+at stems 20 and 40 (1,420,739 generators at 40), and fails only on that top stem, where `D` leaves
+the box. `Twisted::product` reads a product off the terms of `Ψ` with no `Q`. `Ktilde::lazy` asks
+`GammaLinear` for `D` on a generator only when a solve reaches it.
 
 ```
 NOREF=1 TWISTED=table.txt formula_lift <save copy> <N>
 ```
 
 computes `D` by the formula on the generators with `K = 0` alone, `Ext` from the transported
-constant terms, and every product whose smaller-stem factor has stem at most `N/3`. It writes
-lines `y x class:power,…` in the classes of that `TauExt`. `TWISTED_CHECK=<k>` recomputes the
-products of every `k`-th class by box chain maps on the whole formula lift.
-`examples/twisted_products.rs` compares the twisted maps with the box chain maps on the recursive
+constant terms, the algebra generators and their products by every class (`generator_rows`).
+The generators are a basis of `I/I²`, for `I` the ideal of τ and the classes of positive
+filtration: a class is a generator unless its term with no τ is in the span of those of the
+products in its tridegree. Every product into stem `n` is a sum of products by generators of
+smaller stem or by `h_0`, so they are found a stem at a time, and each is lifted once found. The
+`h_j` are lifted first, and for any other generator a product by a class equal to `h_j c` is
+`h_j` times that by `c`, so its lift reaches only the filtrations of the classes it reads. Every
+other product follows by associativity; where both factors are generators the product is computed
+both ways, and the two agree. It writes lines `y x class:power,…` in the classes of that `TauExt`
+(`table.txt.classes`), and the generators (`table.txt.generators`). `TWISTED_CHECK=<k>`
+recomputes the products of every `k`-th generator by box chain maps on the whole formula lift.
+`examples/twisted_products.rs` compares twisted maps with the box chain maps on the recursive
 lift, and can check `D Φ = Φ D` on every generator.
 
-| stem | classes lifted | products | twisted maps | box chain maps |
-|-----:|---------------:|---------:|-------------:|---------------:|
-| 40 | 77 | 14,568, all equal to the box ones | 120 thousand terms, 2.6 s | 32.8 million terms, 34 s |
-| 60 | 24 of 164 | 10,365, all equal | 0.54 million terms, 8.6 s | 373 million terms, 401 s |
+| stem | generators | products | time (10 threads) | memory |
+|-----:|-----------:|---------:|------------------:|-------:|
+| 40 | 46 | 5,545, all equal to box chain maps on the formula lift | 0.9 s | |
+| 60 | 107 | 29,024 | 25.5 s | 2.1 GB |
+| 80 | 212 | 111,058, the 3,383 pairs of generators equal both ways | 1,053 s | 15.3 GB |
 
-With no box at all, stem 40 takes 0.75 s in all and stem 60 34.6 s. The formula runs on 93 and
-152 generators, and `D` is computed on 763 of 107,073 and 5,048 of 677,760 generators.
+The generators found begin `h_0, h_1, h_2, h_3, c_0, Ph_1, Ph_2, d_0, h_4, Pc_0, e_0, P^2h_1, f_0,
+c_1, P^2h_2, τg`. `D` is computed on 1,659 of 107,073, 9,926 of 677,760 and 40,628 of 2,851,460
+generators. Against box chain maps at stem 40, the twisted maps of 20 classes hold 60,863 terms
+where the box maps hold 7.2 million.
