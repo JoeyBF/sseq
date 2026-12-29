@@ -391,6 +391,11 @@ impl<'a> Ktilde<'a> {
 
     /// The terms of $D$ on `g`.
     fn raw(&self, g: u32) -> RawTerms<'_> {
+        self.raw_kept(g, true)
+    }
+
+    /// [`Self::raw`], the terms computed for a lazy complex kept for later reads only if `keep`.
+    fn raw_kept(&self, g: u32, keep: bool) -> RawTerms<'_> {
         let Some(lazy) = &self.lazy else {
             self.held(g);
             let g = g as usize;
@@ -407,7 +412,9 @@ impl<'a> Ktilde<'a> {
         }
         let terms = lazy.terms(&[g]).expect("the terms of D on a generator");
         let terms = Arc::new(terms.into_iter().next().expect("one generator asked for"));
-        self.cache.insert(g, Arc::clone(&terms));
+        if keep {
+            self.cache.insert(g, Arc::clone(&terms));
+        }
         RawTerms {
             held: None,
             shared: Some(terms),
@@ -765,9 +772,10 @@ impl<'a> Ktilde<'a> {
         self.weight[g as usize] + self.sign * self.ac.weight(d - self.lift.deg[g as usize], b)
     }
 
-    /// The terms of $D g$ as `(g', degree of c, index of c)`, $D_0$ included.
+    /// The terms of $D g$ as `(g', degree of c, index of c)`, $D_0$ included, read once: a lazy
+    /// complex does not keep them.
     fn d_of(&self, g: u32) -> Vec<(u32, i32, u32)> {
-        let raw = self.raw(g);
+        let raw = self.raw_kept(g, false);
         let (dm, d0) = raw.parts();
         let deg = &self.lift.deg;
         let t = deg[g as usize];
@@ -1190,6 +1198,45 @@ impl<'a> Ktilde<'a> {
             })
             .collect();
         out.sort_unstable();
+        out
+    }
+
+    /// [`Self::times_h`] on each of the cocycles `reps`, all of one level and degree, each
+    /// differential read once.
+    pub fn times_h_many(&self, j: u32, reps: &[Vec<u32>]) -> Vec<Vec<u32>> {
+        let Some(&z) = reps.iter().flatten().next() else {
+            return vec![Vec::new(); reps.len()];
+        };
+        let (h, t) = (self.level[z as usize], self.lift.deg[z as usize]);
+        let mut owners: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (i, rep) in reps.iter().enumerate() {
+            for &c in rep {
+                owners.entry(c).or_default().push(i);
+            }
+        }
+        let (d, dual) = (1 << j, self.ac.dual_of_h(j));
+        let ys: Vec<u32> = self.cells(h + 1, t + d, t + d).collect();
+        let hits: Vec<(usize, u32)> = ys
+            .into_maybe_par_iter()
+            .flat_map_iter(|y| {
+                let mut odd: FxHashMap<usize, bool> = FxHashMap::default();
+                for (z, cd, c) in self.d_of(y) {
+                    if cd == d && c == dual {
+                        for &i in owners.get(&z).into_iter().flatten() {
+                            *odd.entry(i).or_default() ^= true;
+                        }
+                    }
+                }
+                odd.into_iter().filter(|e| e.1).map(move |(i, _)| (i, y))
+            })
+            .collect();
+        let mut out = vec![Vec::new(); reps.len()];
+        for (i, y) in hits {
+            out[i].push(y);
+        }
+        for v in &mut out {
+            v.sort_unstable();
+        }
         out
     }
 

@@ -917,13 +917,101 @@ pub fn product_table<B: Backbone + Sync>(
     let ys: Vec<u32> = (0..ext.classes.len() as u32)
         .filter(|&c| ext.classes[c as usize].h >= 1 && ext.classes[c as usize].n() <= max_ny)
         .collect();
-    let mut rows = rows_of(tw, ext, &ys, max_n, max_h);
+    let mut rows = rows_of(tw, ext, &ys, max_n, max_h, &ByH::default());
     rows.sort_unstable_by_key(|r| (r.0, r.1));
     rows
 }
 
+/// The products by $h_j$ read off $D$, and the classes $x = h_j c$ that they give exactly.
+#[derive(Default)]
+struct ByH {
+    /// By $j$, $h_j c$ for each class $c$ of positive filtration where it is in the range.
+    rows: Vec<FxHashMap<u32, Vec<(u32, u32)>>>,
+    /// For a class $x$ equal to $h_j c$, with $c$ of positive filtration: $(j, c)$.
+    via: FxHashMap<u32, (usize, u32)>,
+}
+
+impl ByH {
+    /// The products by each $h_j$ through stem `max_n` and filtration `max_h`, from
+    /// [`Ktilde::times_h`]: the coefficients of $D$ dual to $h_j$.
+    fn new(k: &Ktilde<'_>, ext: &TauExt, max_n: i32, max_h: i32) -> Self {
+        let classes = &ext.classes;
+        // The weight of h_j, by j, where h_j is in the range.
+        let hs: Vec<Option<i32>> = (0..)
+            .map(|j| (1 << j) - 1)
+            .take_while(|&n| n <= max_n)
+            .map(|n| {
+                let h = (0..classes.len()).find(|&c| classes[c].h == 1 && classes[c].n() == n)?;
+                Some(classes[h].w)
+            })
+            .collect();
+        let rows: Vec<FxHashMap<u32, Vec<(u32, u32)>>> = (0..)
+            .zip(&hs)
+            .map(|(j, wj)| {
+                let Some(wj) = *wj else {
+                    return FxHashMap::default();
+                };
+                let n = (1 << j) - 1;
+                let mut by_degree: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+                for (c, x) in (0..).zip(classes) {
+                    if x.h >= 1 && x.n() + n <= max_n && x.h < max_h {
+                        by_degree.entry((x.h, x.t)).or_default().push(c);
+                    }
+                }
+                let groups: Vec<Vec<u32>> = by_degree.into_values().collect();
+                groups
+                    .into_maybe_par_iter()
+                    .flat_map_iter(|cs| {
+                        let reps: Vec<Vec<u32>> = (cs.iter())
+                            .map(|&c| {
+                                let mut rep = classes[c as usize].rep.clone();
+                                rep.sort_unstable();
+                                rep
+                            })
+                            .collect();
+                        let cells = k.times_h_many(j, &reps);
+                        (cs.into_iter().zip(cells)).map(move |(c, cells)| {
+                            let p = ext.classify(&cells, classes[c as usize].w + wj);
+                            let mut p =
+                                p.unwrap_or_else(|| panic!("h_{j} times {c} is not a cocycle"));
+                            p.sort_unstable();
+                            (c, p)
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut via = FxHashMap::default();
+        for (j, row) in rows.iter().enumerate() {
+            for (&c, p) in row {
+                if let [(x, 0)] = p[..] {
+                    via.entry(x).or_insert((j, c));
+                }
+            }
+        }
+        Self { rows, via }
+    }
+
+    /// $h_j$ times the sum of the terms `p`, each $\tau^e c$ given as `(c, e)`.
+    fn times(&self, ext: &TauExt, j: usize, p: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let mut out: FxHashMap<(u32, u32), bool> = FxHashMap::default();
+        for &(c, e) in p {
+            let hc = self.rows[j]
+                .get(&c)
+                .unwrap_or_else(|| panic!("h_{j} times {c} is not known"));
+            for &(c2, e2) in hc {
+                if ext.classes[c2 as usize].order.is_none_or(|o| e + e2 < o) {
+                    toggle(&mut out, (c2, e + e2));
+                }
+            }
+        }
+        members(out)
+    }
+}
+
 /// The products $x y$ of each $y$ in `ys` by every class $x$ of positive filtration, with $x y$
-/// of stem at most `max_n` and filtration at most `max_h`, read off the twisted lift of $y$.
+/// of stem at most `max_n` and filtration at most `max_h`, read off the twisted lift of $y$, or
+/// for $x = h_j c$ in `by_h` as $h_j (c y)$.
 ///
 /// A twisted lift by [`Solve::Homotopy`] reads only generators of no larger stem, so every
 /// product in the box is read. Otherwise it is solved on the generators of degree at most $s$
@@ -935,6 +1023,7 @@ fn rows_of<B: Backbone + Sync>(
     ys: &[u32],
     max_n: i32,
     max_h: i32,
+    by_h: &ByH,
 ) -> Vec<Product> {
     let k = tw.k;
     let positive: Vec<u32> = (0..ext.classes.len() as u32)
@@ -949,15 +1038,23 @@ fn rows_of<B: Backbone + Sync>(
                 Solve::Homotopy => i32::MAX,
                 _ => s + k.max_stem,
             };
-            let xs: Vec<u32> = (positive.iter().copied())
+            let mut xs: Vec<u32> = (positive.iter().copied())
                 .filter(|&xi| {
                     let x = &ext.classes[xi as usize];
                     x.n() + y.n() <= max_n && s + x.h <= max_h && t + x.t <= top_deg
                 })
                 .collect();
+            // Those h_j c with c y in the range come from c y, after it.
+            xs.sort_unstable_by_key(|&xi| ext.classes[xi as usize].h);
+            let derived = |xi: u32| {
+                by_h.via.get(&xi).filter(|&&(_, c)| {
+                    let c = &ext.classes[c as usize];
+                    c.n() + y.n() <= max_n && t + c.t <= top_deg
+                })
+            };
             // At each level, the largest degree a product read there or above reaches.
             let mut top: Vec<i32> = Vec::new();
-            for &xi in &xs {
+            for &xi in xs.iter().filter(|&&xi| derived(xi).is_none()) {
                 let x = &ext.classes[xi as usize];
                 let l = (s + x.h) as usize;
                 if top.len() <= l {
@@ -978,13 +1075,30 @@ fn rows_of<B: Backbone + Sync>(
                     t0.elapsed()
                 );
             }
-            let rows: Vec<Product> = (xs.into_iter())
-                .map(|xi| {
-                    let x = &ext.classes[xi as usize];
-                    let cocycle = tw.product(&map, &x.rep, x.h, x.t);
-                    (yi, xi, ext.classify(&cocycle, w + x.w))
-                })
-                .collect();
+            let mut done: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
+            let mut rows: Vec<Product> = Vec::with_capacity(xs.len());
+            for xi in xs {
+                let x = &ext.classes[xi as usize];
+                let p = match derived(xi) {
+                    Some(&(j, c)) => {
+                        let cy = done
+                            .get(&c)
+                            .unwrap_or_else(|| panic!("{c} {yi} before {xi}"));
+                        Some(by_h.times(ext, j, cy))
+                    }
+                    None => {
+                        let cocycle = tw.product(&map, &x.rep, x.h, x.t);
+                        ext.classify(&cocycle, w + x.w).map(|mut p| {
+                            p.sort_unstable();
+                            p
+                        })
+                    }
+                };
+                if let Some(p) = &p {
+                    done.insert(xi, p.clone());
+                }
+                rows.push((yi, xi, p));
+            }
             rows
         })
         .collect()
@@ -1000,6 +1114,9 @@ fn rows_of<B: Backbone + Sync>(
 /// generators of smaller stem or by $h_0$, so the generators are found a stem at a time, and in
 /// stem 0 a filtration at a time, each lifted once found. Every other product follows from these
 /// by associativity. Where both factors are generators the product is computed both ways.
+///
+/// The products by $h_j$ are read off $D$ ([`ByH`]), and a product by a class $h_j c$ is $h_j$
+/// times that by $c$, so a twisted lift reaches only the filtrations of the classes it reads.
 ///
 /// # Panics
 ///
@@ -1029,6 +1146,11 @@ pub fn generator_rows<B: Backbone + Sync>(
         }
         v
     };
+    let t0 = std::time::Instant::now();
+    let by_h = ByH::new(tw.k, ext, max_n, max_h);
+    if std::env::var("TWISTED_LOG").is_ok() {
+        eprintln!("products by the h_j read off D in {:.2?}", t0.elapsed());
+    }
     let (mut generators, mut all) = (Vec::new(), Vec::new());
     for wave in waves.into_values() {
         let mut found = Vec::new();
@@ -1041,7 +1163,19 @@ pub fn generator_rows<B: Backbone + Sync>(
                 found.push(y);
             }
         }
-        let rows = rows_of(tw, ext, &found, max_n, max_h);
+        // The h_j by what D reads, the others by their twisted lifts.
+        let (hs, lifted): (Vec<u32>, Vec<u32>) =
+            found.iter().partition(|&&y| classes[y as usize].h == 1);
+        let mut rows = rows_of(tw, ext, &lifted, max_n, max_h, &by_h);
+        for y in hs {
+            let j = (classes[y as usize].n() + 1).trailing_zeros() as usize;
+            for (&x, p) in &by_h.rows[j] {
+                let cx = &classes[x as usize];
+                if cx.n() + classes[y as usize].n() <= max_n && 1 + cx.h <= max_h {
+                    rows.push((y, x, Some(p.clone())));
+                }
+            }
+        }
         for (y, x, p) in &rows {
             let p = p
                 .as_ref()
