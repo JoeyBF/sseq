@@ -1248,6 +1248,105 @@ fn main() -> anyhow::Result<()> {
         }
         out
     };
+    // TWISTED=<file>: D by the formula on the generators with K = 0 only; the constant terms
+    // and the rest of D by linearity over the divided powers; every product with the
+    // smaller-stem factor of stem at most a third of the range by twisted chain maps, written as
+    // `twisted_products` with `TABLE` writes them; and stop. Run with NOREF=1.
+    if let Ok(out) = std::env::var("TWISTED") {
+        let (grouped, n_ops) = prepare();
+        let n = lean.gens.len();
+        let plain: Vec<usize> = (0..n)
+            .filter(|&g| lean.gens[g].2.iter().all(|&e| e == 0))
+            .collect();
+        let mut d: Vec<Vec<Vec<(u32, u16, u8)>>> = vec![Vec::new(); n];
+        let mut terms = 0usize;
+        for (gi, v) in cells(&grouped, n_ops, &plain) {
+            terms += v.len();
+            d[gi] = vec![v];
+        }
+        drop(grouped);
+        eprintln!(
+            "D on the {} generators with K = 0 of {n}: {terms} terms, {:.1?}",
+            plain.len(),
+            start.elapsed()
+        );
+        let base = LeanLift {
+            gens: lean.gens.clone(),
+            id: lean.id.clone(),
+            deg: lean.deg.clone(),
+            d,
+            d0: lean.d0.clone(),
+        };
+        let gl = ext::motivic_twisted::GammaLinear::new(&base, &source, max_t);
+        let all: Vec<u32> = (0..n as u32).collect();
+        let delta = gl.delta(&all);
+        eprintln!("delta: {} terms, {:.1?}", delta.len(), start.elapsed());
+        let skeleton = ext::motivic_sphere::skeleton(lean.gens.clone());
+        let ext = TauExt::with_delta(&skeleton, delta, max_h);
+        eprintln!(
+            "Ext: {} generators, {:.1?}",
+            ext.classes.len(),
+            start.elapsed()
+        );
+        let probe: Vec<u32> = plain.iter().map(|&g| g as u32).collect();
+        let k = Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &probe).with_koszul();
+        let mut tw = ext::motivic_twisted::Twisted::new(&k, &source);
+        tw.solve = ext::motivic_twisted::Solve::KoszulOnly;
+        let rows = ext::motivic_twisted::product_table(&tw, &ext, max_n - 2, max_n / 3, max_h);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+        ext::motivic_twisted::write_table(&rows, &mut f)?;
+        let bad = rows.iter().filter(|r| r.2.is_none()).count();
+        eprintln!(
+            "{} products, {bad} not cocycles; D computed on {} of {n} generators; total {:.1?}",
+            rows.len(),
+            k.computed(),
+            start.elapsed()
+        );
+        // TWISTED_CHECK=<stride>: also the products of every stride-th class by box chain maps
+        // on the whole formula lift, against the table.
+        if let Ok(stride) = std::env::var("TWISTED_CHECK") {
+            let stride: usize = stride.parse()?;
+            let mut d = build();
+            for &g in &plain {
+                // the formula's D on these is the one the table read
+                d[g] = base.d[g].clone();
+            }
+            let formula = LeanLift {
+                gens: lean.gens.clone(),
+                id: lean.id.clone(),
+                deg: lean.deg.clone(),
+                d,
+                d0: lean.d0.clone(),
+            };
+            let kb = Ktilde::new(&formula, max_t, box_n - 2);
+            let mut ys: Vec<u32> = rows.iter().map(|r| r.0).collect();
+            ys.dedup();
+            let ys: Vec<u32> = ys.into_iter().step_by(stride.max(1)).collect();
+            let (agree, differ): (usize, usize) = ys
+                .into_maybe_par_iter()
+                .map(|yi| {
+                    let y = &ext.classes[yi as usize];
+                    let mut map = kb.chain_map(&y.rep, (y.h, y.t, y.w));
+                    kb.extend(&mut map, (max_n - y.n(), max_h - y.h));
+                    let (mut a, mut b) = (0, 0);
+                    for r in rows.iter().filter(|r| r.0 == yi && r.2.is_some()) {
+                        let x = &ext.classes[r.1 as usize];
+                        let direct = kb.product(&map, &x.rep, x.h, x.t);
+                        if ext.classify(&direct, y.w + x.w) == r.2 {
+                            a += 1;
+                        } else {
+                            b += 1;
+                        }
+                    }
+                    (a, b)
+                })
+                .reduce(|| (0, 0), |p, q| (p.0 + q.0, p.1 + q.1));
+            eprintln!(
+                "box chain maps on the formula lift: {agree} products agree, {differ} differ"
+            );
+        }
+        return Ok(());
+    }
     // TAU_ONE=<file>: write the images at tau = 1 of the generators of Ext, as
     // `motivic_to_classical` does, and stop. The lift is never stored: one pass over its cells
     // keeps the terms Ext needs, and the comparison then has each level computed as it reaches it.

@@ -241,6 +241,46 @@ impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
     }
 }
 
+impl<B: Backbone + Sync> GammaLinear<'_, '_, B> {
+    /// The constant terms $\tau^e g'$ of $D g$ on every generator `g` of `gens`, as `(g, g', e)`
+    /// sorted: those of $D(x \otimes 1) \cdot \gamma_K$ are the $\tau^e\, y \otimes \gamma_L
+    /// \gamma_{K'}$ for the terms $\tau^e P(R)\, (y \otimes \gamma_L)$ of $D(x \otimes 1)$
+    /// with no $Q$ and the $\gamma_{K'}$ in $\chi(P(R)) \gamma_K$.
+    pub fn delta(&self, gens: &[u32]) -> Vec<(u32, u32, u8)> {
+        let lift = self.lift;
+        let mut out: Vec<(u32, u32, u8)> = gens
+            .into_maybe_par_iter()
+            .flat_map_iter(|&g| {
+                let gen_ = lift.gens[g as usize];
+                let x = lift.id[&(gen_.0, gen_.1, QMono::default())];
+                let dg = lift.deg[g as usize];
+                let mut v: Vec<(u32, u32, u8)> = Vec::new();
+                for &(c, i, e) in lift.d[x as usize].iter().flatten() {
+                    let cd = lift.deg[x as usize] - lift.deg[c as usize];
+                    let m = self.ac.basis_element(cd, u32::from(i));
+                    if m.q_part != 0 {
+                        continue;
+                    }
+                    let gc = lift.gens[c as usize];
+                    for k2 in self.d1.act(pack(m.p_part.iter()), gen_.2).iter() {
+                        let Some(sum) = gamma_mul(&gc.2, k2) else {
+                            continue;
+                        };
+                        if let Some(&c2) = lift.id.get(&(gc.0, gc.1, sum))
+                            && lift.deg[c2 as usize] == dg
+                        {
+                            v.push((g, c2, e));
+                        }
+                    }
+                }
+                cancel_pairs(v)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}
+
 impl<B: Backbone + Sync> Levels for GammaLinear<'_, '_, B> {
     /// $D_0$ from the lift, and the rest as one $D_m$.
     fn terms(&self, gens: &[u32]) -> anyhow::Result<Vec<GenTerms>> {
@@ -712,4 +752,73 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             .count();
         (cs.len(), bad)
     }
+}
+
+/// A product $x y$ in a [`product_table`]: the class numbers of $y$ and $x$ in the
+/// [`TauExt`], and the class of the product as `(class, power of tau)`, or `None` if the cochain
+/// read off is not a cocycle.
+pub type Product = (u32, u32, Option<Vec<(u32, u32)>>);
+
+/// Every product $x y$ of classes of positive filtration with $y$ of stem at most `max_ny`, $x y$
+/// of stem at most `max_n` and filtration at most `max_h`, read off the twisted lift of each
+/// $y$, in order of $(y, x)$.
+///
+/// A twisted lift of a class of filtration $s$ is solved on the generators of degree at most
+/// $s$ plus the stem of the box, since the constant terms of $D$ keep the degree and raise the
+/// stem; a product is read only where its degree is in that range.
+pub fn product_table<B: Backbone + Sync>(
+    tw: &Twisted<'_, '_, '_, B>,
+    ext: &crate::motivic_sphere::TauExt,
+    max_n: i32,
+    max_ny: i32,
+    max_h: i32,
+) -> Vec<Product> {
+    let k = tw.k;
+    let positive: Vec<u32> = (0..ext.classes.len() as u32)
+        .filter(|&c| ext.classes[c as usize].h >= 1)
+        .collect();
+    let ys: Vec<u32> = (positive.iter().copied())
+        .filter(|&c| ext.classes[c as usize].n() <= max_ny)
+        .collect();
+    let mut rows: Vec<Product> = ys
+        .into_maybe_par_iter()
+        .with_max_len(1)
+        .flat_map_iter(|yi| {
+            let y = &ext.classes[yi as usize];
+            let (s, t, w) = (y.h, y.t, y.w);
+            let top_deg = s + k.max_stem;
+            let map = tw.lift(&y.rep, (s, t, w), top_deg);
+            let rows: Vec<Product> = (positive.iter().copied())
+                .filter(|&xi| {
+                    let x = &ext.classes[xi as usize];
+                    x.n() + y.n() <= max_n && s + x.h <= max_h && t + x.t <= top_deg
+                })
+                .map(|xi| {
+                    let x = &ext.classes[xi as usize];
+                    let cocycle = tw.product(&map, &x.rep, x.h, x.t);
+                    (yi, xi, ext.classify(&cocycle, w + x.w))
+                })
+                .collect();
+            rows
+        })
+        .collect();
+    rows.sort_unstable_by_key(|r| (r.0, r.1));
+    rows
+}
+
+/// Writes `rows` as lines `y x class:power,...`, the product being `!` where not a cocycle and
+/// `0` where zero.
+pub fn write_table(rows: &[Product], out: &mut impl std::io::Write) -> std::io::Result<()> {
+    for (y, x, p) in rows {
+        let p = match p {
+            None => "!".to_string(),
+            Some(v) if v.is_empty() => "0".to_string(),
+            Some(v) => (v.iter())
+                .map(|(c, e)| format!("{c}:{e}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        };
+        writeln!(out, "{y} {x} {p}")?;
+    }
+    Ok(())
 }

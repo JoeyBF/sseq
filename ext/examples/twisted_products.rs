@@ -69,6 +69,16 @@ fn main() -> anyhow::Result<()> {
             "linearity over the divided powers: {wrong} of {} generators differ",
             lean.gens.len()
         );
+        let all: Vec<u32> = (0..lean.gens.len() as u32).collect();
+        let moved = gl.delta(&all);
+        let mut want = lean.delta();
+        want.sort_unstable();
+        println!(
+            "constant terms by transport: {} against {} in the lift, equal: {}",
+            moved.len(),
+            want.len(),
+            moved == want
+        );
     }
     let mut k = if lazy {
         let skeleton = LeanLift {
@@ -93,6 +103,21 @@ fn main() -> anyhow::Result<()> {
         ext.classes.len(),
         start.elapsed()
     );
+    // TABLE=<file>: write every product with the smaller-stem factor of stem at most a third of
+    // the range, as `formula_lift` with `TWISTED` does, and stop.
+    if let Ok(path) = std::env::var("TABLE") {
+        let t0 = Instant::now();
+        let rows = ext::motivic_twisted::product_table(&tw, &ext, max_n - 2, max_n / 3, max_h);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        ext::motivic_twisted::write_table(&rows, &mut f)?;
+        let bad = rows.iter().filter(|r| r.2.is_none()).count();
+        println!(
+            "{} products, {bad} not cocycles, in {:.1?}; written to {path}",
+            rows.len(),
+            t0.elapsed()
+        );
+        return Ok(());
+    }
     let (check, nobox) = (
         std::env::var("CHECK").is_ok(),
         std::env::var("NOBOX").is_ok(),
