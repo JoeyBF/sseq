@@ -606,7 +606,16 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
 
     /// $\sum b \diamond \tilde\Psi_L(y)$ over the terms $b\, (y \otimes \gamma_L)$ of $D z$, by
     /// monomial in $q$, each $\tilde\Psi_L(y)$ read from `tildes` once computed.
-    fn rhs(&self, map: &TwistedMap, z: u32, tildes: &Tildes) -> FxHashMap<QMono, Vec<Cell>> {
+    ///
+    /// Only the monomials $q^K$ with `keep(K)` are computed, all of degree at most `room`.
+    fn rhs(
+        &self,
+        map: &TwistedMap,
+        z: u32,
+        tildes: &Tildes,
+        room: i32,
+        keep: impl Fn(&QMono) -> bool,
+    ) -> FxHashMap<QMono, Vec<Cell>> {
         let (lean, ac) = (&*self.k.lift, &self.k.ac);
         let mut out: FxHashMap<QMono, Vec<Cell>> = FxHashMap::default();
         let dz = self.k.apply_d(&[(z, 0)], lean.deg[z as usize]);
@@ -632,7 +641,13 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             for &(_, b) in run {
                 for sp in self.table.get(ac, bd, b).iter() {
                     for (qm, dw, w) in parts.iter() {
+                        if gamma_degree(qm) - sp.td > room {
+                            continue;
+                        }
                         for kk in self.theta(sp.t, sp.td, qm).iter() {
+                            if !keep(kk) {
+                                continue;
+                            }
                             let e = out.entry(*kk).or_default();
                             for &(h, b2) in w {
                                 let products =
@@ -665,11 +680,18 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
 
     /// The twisted lift of the cocycle with cells `rep` of level `s`, degree `t` and weight `w`,
     /// on the generators of degree at most `top_deg`.
+    pub fn lift(&self, rep: &[u32], degree: (i32, i32, i32), top_deg: i32) -> TwistedMap {
+        let max_level = self.k.level.iter().copied().max().unwrap_or(0);
+        self.lift_below(rep, degree, &vec![top_deg; max_level as usize + 1])
+    }
+
+    /// [`Self::lift`] on the generators of each level `l` of degree at most `top[l]`, `top` not
+    /// increasing: $\Phi$ on a generator reads it only on lower levels and degrees.
     ///
     /// # Panics
     ///
     /// If a coefficient has no solution, which exactness rules out inside the box.
-    pub fn lift(&self, rep: &[u32], (s, t, w): (i32, i32, i32), top_deg: i32) -> TwistedMap {
+    pub fn lift_below(&self, rep: &[u32], (s, t, w): (i32, i32, i32), top: &[i32]) -> TwistedMap {
         let k = self.k;
         let lean = &*k.lift;
         let mut map = TwistedMap {
@@ -686,13 +708,12 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             }
         }
         let inside = |c: u32| {
-            lean.deg[c as usize] <= top_deg
-                && lean.deg[c as usize] - k.level[c as usize] <= k.max_stem
+            let (d, l) = (lean.deg[c as usize], k.level[c as usize]);
+            top.get(l as usize).is_some_and(|&top| d <= top) && d - l <= k.max_stem
         };
-        let max_level = k.level.iter().copied().max().unwrap_or(0);
         // D z for z of level a reads Psi only on level a - 1, complete by then.
         let tildes = Tildes::default();
-        for a in 0..=max_level {
+        for (a, &top_deg) in (0..).zip(top) {
             tildes.clear();
             let zs: Vec<u32> = (k.cells_to(a, 0, top_deg, i32::MAX))
                 .filter(|&z| self.plain[z as usize])
@@ -701,7 +722,12 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                 .as_slice()
                 .into_maybe_par_iter()
                 .filter_map(|&z| {
-                    let targets = self.rhs(&map, z, &tildes);
+                    let wanted = |m: &QMono| {
+                        self.cell(z, m)
+                            .is_some_and(|c| inside(c) && k.level[c as usize] > s)
+                    };
+                    let room = top_deg - lean.deg[z as usize];
+                    let targets = self.rhs(&map, z, &tildes, room, wanted);
                     let mut values = Vec::new();
                     let (mut solved, mut off) = (0, 0);
                     for (m, target) in targets {
@@ -907,8 +933,27 @@ fn rows_of<B: Backbone + Sync>(
             let y = &ext.classes[yi as usize];
             let (s, t, w) = (y.h, y.t, y.w);
             let top_deg = s + k.max_stem;
+            let xs: Vec<u32> = (positive.iter().copied())
+                .filter(|&xi| {
+                    let x = &ext.classes[xi as usize];
+                    x.n() + y.n() <= max_n && s + x.h <= max_h && t + x.t <= top_deg
+                })
+                .collect();
+            // At each level, the largest degree a product read there or above reaches.
+            let mut top: Vec<i32> = Vec::new();
+            for &xi in &xs {
+                let x = &ext.classes[xi as usize];
+                let l = (s + x.h) as usize;
+                if top.len() <= l {
+                    top.resize(l + 1, i32::MIN);
+                }
+                top[l] = top[l].max(t + x.t);
+            }
+            for l in (1..top.len()).rev() {
+                top[l - 1] = top[l - 1].max(top[l]);
+            }
             let t0 = std::time::Instant::now();
-            let map = tw.lift(&y.rep, (s, t, w), top_deg);
+            let map = tw.lift_below(&y.rep, (s, t, w), &top);
             if std::env::var("TWISTED_LOG").is_ok() {
                 let (coefficients, terms) = map.size();
                 eprintln!(
@@ -917,11 +962,7 @@ fn rows_of<B: Backbone + Sync>(
                     t0.elapsed()
                 );
             }
-            let rows: Vec<Product> = (positive.iter().copied())
-                .filter(|&xi| {
-                    let x = &ext.classes[xi as usize];
-                    x.n() + y.n() <= max_n && s + x.h <= max_h && t + x.t <= top_deg
-                })
+            let rows: Vec<Product> = (xs.into_iter())
                 .map(|xi| {
                     let x = &ext.classes[xi as usize];
                     let cocycle = tw.product(&map, &x.rep, x.h, x.t);
