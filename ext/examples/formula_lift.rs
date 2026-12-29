@@ -643,6 +643,10 @@ where
 /// against less sharing of the action tables between generators of one $K$.
 const SAVE_CHUNKS: usize = 64;
 
+/// The pieces per thread the cells of a range are cut into: more balance the threads better
+/// against costly `K`, and refill more of the action table.
+const SPLIT: usize = 8;
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -1110,13 +1114,34 @@ fn main() -> anyhow::Result<()> {
         for &gi in gens {
             by_k.entry(lean.gens[gi].2).or_default().push(gi);
         }
-        let mut tasks: Vec<(L, Vec<usize>)> = by_k.into_iter().collect();
-        // The largest first, for the balance.
-        tasks.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        // A cell costs about the number of operations of its (a, |K|). The cells of one K are cut
+        // into pieces of at most a share `SPLIT` of a thread's part of the whole, so that a few
+        // costly K do not run on a few threads; a piece refills only the table entries it uses.
+        let cost = |gi: usize| grouped[&(lean.gens[gi].0, lean.gens[gi].1)].ois.len() + 1;
+        let total: usize = gens.iter().map(|&gi| cost(gi)).sum();
+        let budget =
+            (total / (std::thread::available_parallelism().map_or(1, |n| n.get()) * SPLIT)).max(1);
+        let mut tasks: Vec<(L, Vec<usize>, usize)> = Vec::new();
+        for (k, cells) in by_k {
+            let (mut piece, mut c) = (Vec::new(), 0);
+            for gi in cells {
+                c += cost(gi);
+                piece.push(gi);
+                if c >= budget {
+                    tasks.push((k, std::mem::take(&mut piece), c));
+                    c = 0;
+                }
+            }
+            if !piece.is_empty() {
+                tasks.push((k, piece, c));
+            }
+        }
+        // The costliest first, for the balance.
+        tasks.sort_unstable_by_key(|t| std::cmp::Reverse(t.2));
         let done: Vec<Vec<(usize, Vec<(u32, u16, u8)>)>> = tasks
             .into_maybe_par_iter()
             .with_max_len(1)
-            .map(|(k, cells)| {
+            .map(|(k, cells, _)| {
                 // By the number of (b2, l), the numbered K' in chi(P(b2)) gamma_K gamma_l, valid
                 // for the entries with this task's stamp.
                 let task = stamp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
