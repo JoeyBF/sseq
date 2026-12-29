@@ -102,39 +102,99 @@ fn gamma_mul(k: &QMono, k2: &QMono) -> Option<QMono> {
     Some(out)
 }
 
+/// A term $Q^E P(S) \otimes P(T)$ of the coproduct of a basis element $Q^E P(S + T)$, as far
+/// as its action on a cell times divided powers needs: $Q^E P(S)$ by degree and index, and $T$
+/// with its degree.
+#[derive(Clone, Copy)]
+struct Split {
+    opd: i32,
+    opi: u32,
+    t: PackedXi,
+    td: i32,
+}
+
+/// The [`Split`]s of each basis element of $A_\mathbb{C}$, by degree and index, memoised.
+#[derive(Default)]
+struct SplitTable(DashMap<(i32, u32), Arc<[Split]>>);
+
+impl SplitTable {
+    /// The splits of basis element `idx` of degree `d`.
+    fn get(&self, ac: &AcMul, d: i32, idx: u32) -> Arc<[Split]> {
+        if let Some(v) = self.0.get(&(d, idx)) {
+            return Arc::clone(&v);
+        }
+        let m = ac.basis_element(d, idx);
+        let r: Vec<u32> = m.p_part.iter().collect();
+        let v: Arc<[Split]> = splits(&r)
+            .into_iter()
+            .filter_map(|(sp, tp)| {
+                let td = p_degree(&tp);
+                let op = Monomial::new(m.q_part, PPart::from_slice(&sp));
+                let opi = ac.index_of(d - td, op)?;
+                Some(Split {
+                    opd: d - td,
+                    opi,
+                    t: pack(tp.iter().copied()),
+                    td,
+                })
+            })
+            .collect();
+        self.0.insert((d, idx), Arc::clone(&v));
+        v
+    }
+}
+
 /// $x \cdot \gamma_K$ for `x` of degree `d`, its terms $\tau^e b\, c$ given as `(c, b, e)`:
 /// $(Q^E P(R)\, c) \cdot \gamma_K = \sum_{S \le R} Q^E P(S)\, (c \cdot \chi(P(R - S))
 /// \gamma_K)$, the power of $\tau$ unchanged, of degree `d + dk`.
 fn right_gamma<B: Backbone>(
     lift: &LeanLift,
     ac: &AcMul,
+    table: &SplitTable,
     d1: &D1Source<'_, B>,
     x: impl Iterator<Item = (u32, u32, u8)>,
     d: i32,
     kk: &QMono,
     dk: i32,
 ) -> Vec<(u32, u32, u8)> {
-    let mut out = FxHashMap::default();
+    let mut out: Vec<(u32, u32, u8)> = Vec::new();
     for (c, idx, e) in x {
-        let m = ac.basis_element(d - lift.deg[c as usize], idx);
-        let r: Vec<u32> = m.p_part.iter().collect();
         let gc = lift.gens[c as usize];
-        for (s, t) in splits(&r) {
-            for k2 in d1.act(pack(t.iter().copied()), *kk).iter() {
+        for sp in table.get(ac, d - lift.deg[c as usize], idx).iter() {
+            for k2 in d1.act(sp.t, *kk).iter() {
                 let Some(sum) = gamma_mul(&gc.2, k2) else {
                     continue;
                 };
                 let Some(&c2) = lift.id.get(&(gc.0, gc.1, sum)) else {
                     continue;
                 };
-                let op = Monomial::new(m.q_part, PPart::from_slice(&s));
-                if let Some(i) = ac.index_of(d + dk - lift.deg[c2 as usize], op) {
-                    toggle(&mut out, (c2, i, e));
+                if d + dk - lift.deg[c2 as usize] == sp.opd {
+                    out.push((c2, sp.opi, e));
                 }
             }
         }
     }
-    members(out)
+    cancel_pairs(out)
+}
+
+/// `v` sorted, with equal entries cancelled in pairs.
+fn cancel_pairs<T: Ord + Copy>(mut v: Vec<T>) -> Vec<T> {
+    v.sort_unstable();
+    let mut out = 0;
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j < v.len() && v[j] == v[i] {
+            j += 1;
+        }
+        if (j - i) % 2 == 1 {
+            v[out] = v[i];
+            out += 1;
+        }
+        i = j;
+    }
+    v.truncate(out);
+    v
 }
 
 /// The terms of $D$ on every generator from those on the generators with $K = 0$:
@@ -143,6 +203,7 @@ pub struct GammaLinear<'s, 'r, B> {
     /// The generators, with $D_0$ on each and the other terms of $D$ on those with $K = 0$.
     pub lift: &'s LeanLift,
     ac: AcMul,
+    table: SplitTable,
     d1: &'s D1Source<'r, B>,
 }
 
@@ -152,6 +213,7 @@ impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
         Self {
             lift,
             ac: AcMul::new(max_t),
+            table: SplitTable::default(),
             d1,
         }
     }
@@ -169,10 +231,11 @@ impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
         let dx = lift.deg[x as usize];
         let base = (lift.d[x as usize].iter().flatten()).map(|&(c, i, e)| (c, u32::from(i), e));
         let dk = lift.deg[g as usize] - dx;
-        let mut v: Vec<Term> = right_gamma(lift, &self.ac, self.d1, base, dx, &gen_.2, dk)
-            .into_iter()
-            .map(|(c, i, e)| (c, i as u16, e))
-            .collect();
+        let mut v: Vec<Term> =
+            right_gamma(lift, &self.ac, &self.table, self.d1, base, dx, &gen_.2, dk)
+                .into_iter()
+                .map(|(c, i, e)| (c, i as u16, e))
+                .collect();
         v.sort_unstable();
         v
     }
@@ -299,6 +362,7 @@ pub struct Twisted<'k, 'a, 'r, B> {
     gdeg: FxHashMap<QMono, i32>,
     by_gdeg: FxHashMap<i32, Vec<QMono>>,
     theta: DashMap<(PackedXi, QMono), Arc<[QMono]>>,
+    table: SplitTable,
     /// The blocks on the cells with $K = 0$, and on every cell, by level and degree.
     blocks: DashMap<(i32, i32, bool), Arc<Block>>,
 }
@@ -331,6 +395,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             gdeg,
             by_gdeg,
             theta: DashMap::default(),
+            table: SplitTable::default(),
             blocks: DashMap::default(),
         }
     }
@@ -341,16 +406,16 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
         self.k.lift.id.get(&(g.0, g.1, *kk)).copied()
     }
 
-    /// $\chi(P(T))^* q^M$: the $K$ with $\gamma_M$ in $\chi(P(T)) \gamma_K$.
-    fn theta(&self, tt: &[u32], m: &QMono) -> Arc<[QMono]> {
-        if tt.iter().all(|&e| e == 0) {
+    /// $\chi(P(T))^* q^M$, for $T$ packed of degree `td`: the $K$ with $\gamma_M$ in
+    /// $\chi(P(T)) \gamma_K$.
+    fn theta(&self, r: PackedXi, td: i32, m: &QMono) -> Arc<[QMono]> {
+        if r == 0 {
             return Arc::new([*m]);
         }
-        let r = pack(tt.iter().copied());
         if let Some(v) = self.theta.get(&(r, *m)) {
             return Arc::clone(&v);
         }
-        let want = self.gdeg[m] - p_degree(tt);
+        let want = self.gdeg[m] - td;
         let mut out = Vec::new();
         for kk in self.by_gdeg.get(&want).into_iter().flatten() {
             if self.d1.act(r, *kk).iter().filter(|x| *x == m).count() % 2 == 1 {
@@ -365,7 +430,8 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
     /// $x \cdot \gamma_K$ for `x` of degree `d`, of degree `d` plus that of $\gamma_K$.
     fn times_gamma(&self, x: &[Cell], d: i32, kk: &QMono) -> Vec<Cell> {
         let terms = x.iter().map(|&(c, i)| (c, i, 0u8));
-        let out = right_gamma(&self.k.lift, &self.k.ac, self.d1, terms, d, kk, self.gdeg[kk]);
+        let (lift, ac, table) = (&self.k.lift, &self.k.ac, &self.table);
+        let out = right_gamma(lift, ac, table, self.d1, terms, d, kk, self.gdeg[kk]);
         out.into_iter().map(|(c, i, _)| (c, i)).collect()
     }
 
@@ -418,33 +484,28 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
     /// monomial in $q$.
     fn rhs(&self, map: &TwistedMap, z: u32) -> FxHashMap<QMono, Vec<Cell>> {
         let (lean, ac) = (&*self.k.lift, &self.k.ac);
-        let mut out: FxHashMap<QMono, FxHashMap<Cell, bool>> = FxHashMap::default();
+        let mut out: FxHashMap<QMono, Vec<Cell>> = FxHashMap::default();
         let dz = self.k.apply_d(&[(z, 0)], lean.deg[z as usize]);
-        for &(g2, b) in &dz {
-            let gy = lean.gens[g2 as usize];
+        for run in dz.chunk_by(|a, b| a.0 == b.0) {
+            let g2 = run[0].0;
             let y = self.base[g2 as usize];
             if !map.psi.contains_key(&y) {
                 continue;
             }
-            let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
-            let m = ac.basis_element(bd, b);
-            let r: Vec<u32> = m.p_part.iter().collect();
-            let parts = self.tilde(map, y, &gy.2);
+            let parts = self.tilde(map, y, &lean.gens[g2 as usize].2);
             if parts.is_empty() {
                 continue;
             }
-            for (sp, tp) in splits(&r) {
-                let op = Monomial::new(m.q_part, PPart::from_slice(&sp));
-                let opd = bd - p_degree(&tp);
-                let Some(opi) = ac.index_of(opd, op) else {
-                    continue;
-                };
-                for (qm, dw, w) in &parts {
-                    for kk in self.theta(&tp, qm).iter() {
-                        let e = out.entry(*kk).or_default();
-                        for &(h, b2) in w {
-                            for &i in ac.mul(opd, opi, dw - lean.deg[h as usize], b2) {
-                                toggle(e, (h, i));
+            let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
+            for &(_, b) in run {
+                for sp in self.table.get(ac, bd, b).iter() {
+                    for (qm, dw, w) in &parts {
+                        for kk in self.theta(sp.t, sp.td, qm).iter() {
+                            let e = out.entry(*kk).or_default();
+                            for &(h, b2) in w {
+                                let products =
+                                    ac.mul(sp.opd, sp.opi, dw - lean.deg[h as usize], b2);
+                                e.extend(products.iter().map(|&i| (h, i)));
                             }
                         }
                     }
@@ -452,7 +513,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             }
         }
         out.into_iter()
-            .map(|(kk, v)| (kk, members(v)))
+            .map(|(kk, v)| (kk, cancel_pairs(v)))
             .filter(|e| !e.1.is_empty())
             .collect()
     }
