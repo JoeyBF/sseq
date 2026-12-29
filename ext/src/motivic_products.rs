@@ -84,6 +84,11 @@ impl AcMul {
         self.engine.basis_element(d, i as usize).0
     }
 
+    /// The index of the monomial `m` in degree `d`, if it is in the basis there.
+    pub fn index_of(&self, d: i32, m: Monomial) -> Option<u32> {
+        (self.engine.index_of(d, &Dual(m))).map(|i| i as u32)
+    }
+
     /// The index in degree $2^j$ of $Q_0$ for `j` zero and of $P^{2^{j-1}}$ otherwise, the dual of
     /// the primitive that $h_j$ is the class of.
     fn dual_of_h(&self, j: u32) -> u32 {
