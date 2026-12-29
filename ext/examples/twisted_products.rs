@@ -16,7 +16,8 @@ use maybe_rayon::prelude::*;
 /// range to twisted chain maps and to box chain maps, and compares the class of the product of
 /// each with every class of positive filtration in range. `CHECK=1` also checks $D \Phi = \Phi D$
 /// on every cell of the twisted maps; `NOBOX=1` skips the box maps; `SOLVE=koszul` or
-/// `SOLVE=koszul_only` picks the [`Solve`] mode.
+/// `SOLVE=koszul_only` or `SOLVE=homotopy` picks the [`Solve`] mode; `STEMWISE=1` bounds the
+/// twisted maps by the stem of the box alone.
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
@@ -31,6 +32,7 @@ fn main() -> anyhow::Result<()> {
     let solve = match std::env::var("SOLVE").as_deref() {
         Ok("koszul") => Solve::Koszul,
         Ok("koszul_only") => Solve::KoszulOnly,
+        Ok("homotopy") => Solve::Homotopy,
         _ => Solve::Blocks,
     };
     let d1 = D1Source::new(&bb, max_h, max_t);
@@ -150,7 +152,12 @@ fn main() -> anyhow::Result<()> {
     for y in chosen {
         let (s, t, w) = (y.h, y.t, y.w);
         let top = max_h - s;
-        let top_deg = s + k.max_stem;
+        // STEMWISE=1: no bound on the degree but the stem of the box.
+        let top_deg = if std::env::var("STEMWISE").is_ok() {
+            i32::MAX / 2
+        } else {
+            s + k.max_stem
+        };
         let t0 = Instant::now();
         let map = tw.lift(&y.rep, (s, t, w), top_deg);
         t_tw += t0.elapsed().as_secs_f64();

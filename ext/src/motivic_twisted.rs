@@ -460,6 +460,9 @@ pub enum Solve {
     Blocks,
     Koszul,
     KoszulOnly,
+    /// Each coefficient by the contracting homotopy of [`Ktilde::homotopy`], from the terms of
+    /// $D z$ of positive degree only, as [`Ktilde::chain_map`] lifts.
+    Homotopy,
 }
 
 /// The complex with the action of $A$ on the divided powers, for lifting twisted maps.
@@ -638,6 +641,9 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                 continue;
             }
             let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
+            if bd == 0 && matches!(self.solve, Solve::Homotopy) {
+                continue;
+            }
             for &(_, b) in run {
                 for sp in self.table.get(ac, bd, b).iter() {
                     for (qm, dw, w) in parts.iter() {
@@ -742,6 +748,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                         let wc = k.weight[c as usize] - w;
                         let plain_first = || match self.solve {
                             Solve::KoszulOnly => None,
+                            Solve::Homotopy => Some(k.homotopy(h, d, wc, &target)),
                             _ => self.block(h, d, false).solve(wc, &target),
                         };
                         let v = plain_first()
@@ -880,7 +887,12 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                     }
                 }
                 let lhs = k.apply_d(&self.phi(map, c), lean.deg[c as usize] - t);
-                lhs != members(rhs)
+                let bad = lhs != members(rhs);
+                if bad && std::env::var("CHECK_LOG").is_ok() {
+                    let (d, l) = (lean.deg[c as usize], k.level[c as usize]);
+                    eprintln!("fails on {c}: level {l}, stem {}", d - l);
+                }
+                bad
             })
             .count();
         (cs.len(), bad)
@@ -913,9 +925,10 @@ pub fn product_table<B: Backbone + Sync>(
 /// The products $x y$ of each $y$ in `ys` by every class $x$ of positive filtration, with $x y$
 /// of stem at most `max_n` and filtration at most `max_h`, read off the twisted lift of $y$.
 ///
-/// A twisted lift of a class of filtration $s$ is solved on the generators of degree at most
-/// $s$ plus the stem of the box, since the constant terms of $D$ keep the degree and raise the
-/// stem; a product is read only where its degree is in that range.
+/// A twisted lift by [`Solve::Homotopy`] reads only generators of no larger stem, so every
+/// product in the box is read. Otherwise it is solved on the generators of degree at most $s$
+/// plus the stem of the box, since the constant terms of $D$ keep the degree and raise the stem,
+/// and a product is read only where its degree is in that range.
 fn rows_of<B: Backbone + Sync>(
     tw: &Twisted<'_, '_, '_, B>,
     ext: &TauExt,
@@ -932,7 +945,10 @@ fn rows_of<B: Backbone + Sync>(
         .flat_map_iter(|&yi| {
             let y = &ext.classes[yi as usize];
             let (s, t, w) = (y.h, y.t, y.w);
-            let top_deg = s + k.max_stem;
+            let top_deg = match tw.solve {
+                Solve::Homotopy => i32::MAX,
+                _ => s + k.max_stem,
+            };
             let xs: Vec<u32> = (positive.iter().copied())
                 .filter(|&xi| {
                     let x = &ext.classes[xi as usize];

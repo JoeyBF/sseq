@@ -1291,7 +1291,7 @@ fn main() -> anyhow::Result<()> {
         let probe: Vec<u32> = plain.iter().map(|&g| g as u32).collect();
         let k = Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &probe).with_koszul();
         let mut tw = ext::motivic_twisted::Twisted::new(&k, &source);
-        tw.solve = ext::motivic_twisted::Solve::KoszulOnly;
+        tw.solve = ext::motivic_twisted::Solve::Homotopy;
         // TWISTED_MAX_NY: every product with the smaller-stem factor of stem at most this instead.
         let rows = match std::env::var("TWISTED_MAX_NY") {
             Ok(v) => {
