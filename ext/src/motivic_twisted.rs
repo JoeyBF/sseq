@@ -1,0 +1,569 @@
+//! Motivic Lin chain maps in twisted form: values by classical generator and monomial in $q$.
+//!
+//! A chain map $\Phi$ of $\tilde K$ lowering the level by $s$ is written $\Phi(z \otimes
+//! \gamma_K) = \sum_{N \le K} \Psi_N(z) \cdot \gamma_{K - N}$ over the generators $z$ with
+//! $K = 0$, the right action of $\gamma$ being
+//! $(Q^E P(R)\, c) \cdot \gamma = \sum_{S \le R} Q^E P(S)\, (c \cdot \chi(P(R - S)) \gamma)$.
+//! Write $\Psi(z) = \sum_N \Psi_N(z)\, q^N$. Because $D(x \otimes \gamma_K)$ is $D(x \otimes 1)
+//! \cdot \gamma_K$ plus its Koszul part, $\Phi$ is a chain map exactly when on every $z$
+//!
+//! $$D \Psi(z) = \sum b \diamond \tilde\Psi_L(y),$$
+//!
+//! the sum over the terms $b\, (y \otimes \gamma_L)$ of $D z$, where
+//! $\tilde\Psi_L(y) = \sum_{N_1 \le N, L} \binom{N}{N_1} q^{N - N_1}\, \Psi_N(y) \cdot
+//! \gamma_{L - N_1}$ and $A$ acts diagonally, $Q^E P(R) \diamond (w\, q^M) = \sum_{S \le R}
+//! Q^E P(S)\, w \otimes \chi(P(R - S))^* q^M$. Modulo $\tau$ every term of $D z$ has $L = 0$
+//! and every $\Psi_N(z)$ lies on the generators with $K = 0$: that is the Cτ
+//! [`crate::ctau::TwistedChainMap`]. Over $\mathbb{F}_2[\tau]$ a few values need cells with $K
+//! \neq 0$, each with a positive power of $\tau$.
+//!
+//! The lift visits the generators with $K = 0$ only, reading $D$ on them, and solves each
+//! coefficient of $q$ on the cells with $K = 0$ first.
+
+use std::sync::Arc;
+
+use algebra::{milnor_algebra::PPart, motivic::milnor::Monomial};
+use dashmap::DashMap;
+use maybe_rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::{
+    algebraic_novikov::QMono,
+    ctau::{PackedXi, pack},
+    koszul_lift::D1Source,
+    motivic_products::{Cell, Ktilde},
+    motivic_sphere::xor_sorted,
+    tau_lift::Backbone,
+};
+
+/// Toggles `c` in the set `out`.
+fn toggle<T: std::hash::Hash + Eq>(out: &mut FxHashMap<T, bool>, c: T) {
+    *out.entry(c).or_default() ^= true;
+}
+
+/// The members of a toggled set, sorted.
+fn members<T: Ord>(out: FxHashMap<T, bool>) -> Vec<T> {
+    let mut v: Vec<T> = out.into_iter().filter(|e| e.1).map(|e| e.0).collect();
+    v.sort_unstable();
+    v
+}
+
+/// The $S \le R$ termwise, with $R - S$.
+fn splits(r: &[u32]) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let mut out = vec![(Vec::new(), Vec::new())];
+    for &e in r {
+        out = out
+            .into_iter()
+            .flat_map(|(s, t)| {
+                (0..=e).map(move |x| {
+                    let (mut s, mut t) = (s.clone(), t.clone());
+                    s.push(x);
+                    t.push(e - x);
+                    (s, t)
+                })
+            })
+            .collect();
+    }
+    out
+}
+
+/// The degree of $P(T)$.
+fn p_degree(t: &[u32]) -> i32 {
+    (0..)
+        .zip(t)
+        .map(|(j, &e)| e as i32 * 2 * ((2 << j) - 1))
+        .sum()
+}
+
+/// Whether $N \le K$ termwise.
+fn le(n: &QMono, k: &QMono) -> bool {
+    n.iter().zip(k).all(|(a, b)| a <= b)
+}
+
+/// $K - N$.
+fn minus(k: &QMono, n: &QMono) -> QMono {
+    let mut out = *k;
+    for (o, m) in out.iter_mut().zip(n) {
+        *o -= m;
+    }
+    out
+}
+
+/// $\gamma_K \gamma_{K'}$, which is $\gamma_{K + K'}$ when no binary digit is shared and zero
+/// otherwise.
+fn gamma_mul(k: &QMono, k2: &QMono) -> Option<QMono> {
+    let mut out = *k;
+    for (o, e) in out.iter_mut().zip(k2) {
+        if *o & e != 0 {
+            return None;
+        }
+        *o += e;
+    }
+    Some(out)
+}
+
+/// The differential on a span of cells of one level and degree, reduced over $\mathbb{F}_2[\tau]$
+/// as [`Ktilde`] reduces the whole, its columns of each weight ordered with those on generators
+/// with $K = 0$ first so that they pivot first.
+struct Block {
+    rows: FxHashMap<Cell, u32>,
+    cols: Vec<Cell>,
+    /// By row, the reduced column pivoting there, its preimage, and its weight.
+    pivots: FxHashMap<u32, (Vec<u32>, Vec<u32>, i32)>,
+}
+
+impl Block {
+    /// The block on the cells of level `h` and degree `d` on generators that `keep` accepts.
+    fn new(k: &Ktilde<'_>, plain: &[bool], h: i32, d: i32, keep: impl Fn(u32) -> bool) -> Self {
+        let mut cols: Vec<Cell> = Vec::new();
+        for g in k.cells_to(h, 0, d, i32::MAX).filter(|&g| keep(g)) {
+            for b in 0..k.ac.dim(d - k.lift.deg[g as usize]) as u32 {
+                cols.push((g, b));
+            }
+        }
+        cols.sort_by_cached_key(|&c| (k.term_weight(c, d), !plain[c.0 as usize], c));
+        let images: Vec<Vec<Cell>> = cols.iter().map(|&c| k.apply_d(&[c], d)).collect();
+        let mut row_cells: Vec<Cell> = images.iter().flatten().copied().collect();
+        row_cells.sort_unstable();
+        row_cells.dedup();
+        row_cells.sort_by_cached_key(|&c| (k.term_weight(c, d), c));
+        let rows: FxHashMap<Cell, u32> = (row_cells.iter().enumerate())
+            .map(|(i, &c)| (c, i as u32))
+            .collect();
+        let mut pivots: FxHashMap<u32, (Vec<u32>, Vec<u32>, i32)> = FxHashMap::default();
+        for (j, image) in images.into_iter().enumerate() {
+            let mut col: Vec<u32> = image.iter().map(|c| rows[c]).collect();
+            col.sort_unstable();
+            let mut pre = vec![j as u32];
+            while let Some(&low) = col.last() {
+                let Some((pc, pp, _)) = pivots.get(&low) else {
+                    break;
+                };
+                col = xor_sorted(&col, pc);
+                pre = xor_sorted(&pre, pp);
+            }
+            if let Some(&low) = col.last() {
+                pivots.insert(low, (col, pre, k.term_weight(cols[j], d)));
+            }
+        }
+        Self { rows, cols, pivots }
+    }
+
+    /// A $y$ of weight `w` in the span with $D y = x$, if there is one.
+    fn solve(&self, w: i32, x: &[Cell]) -> Option<Vec<Cell>> {
+        let mut col: Vec<u32> = Vec::with_capacity(x.len());
+        for c in x {
+            col.push(*self.rows.get(c)?);
+        }
+        col.sort_unstable();
+        let mut pre: Vec<u32> = Vec::new();
+        while let Some(&low) = col.last() {
+            let (pc, pp, pw) = self.pivots.get(&low)?;
+            if *pw > w {
+                return None;
+            }
+            col = xor_sorted(&col, pc);
+            pre = xor_sorted(&pre, pp);
+        }
+        let mut y: Vec<Cell> = pre.iter().map(|&j| self.cols[j as usize]).collect();
+        y.sort_unstable();
+        Some(y)
+    }
+}
+
+/// A chain map of $\tilde K$ in twisted form, lifting a cocycle.
+pub struct TwistedMap {
+    /// $(s, t, w)$ of the class lifted.
+    pub degree: (i32, i32, i32),
+    /// $\Psi(z)$ on each generator $z$ with $K = 0$ where it is nonzero: each $N$ with
+    /// $\Psi_N(z)$, of degree $|z \otimes \gamma_N| - t$.
+    pub psi: FxHashMap<u32, Vec<(QMono, Vec<Cell>)>>,
+    /// The coefficients solved for, and those that needed cells with $K \neq 0$.
+    pub solved: usize,
+    pub off_plain: usize,
+}
+
+impl TwistedMap {
+    /// The number of coefficients $\Psi_N(z)$ held and of their terms.
+    pub fn size(&self) -> (usize, usize) {
+        let all = self.psi.values().flatten();
+        (all.clone().count(), all.map(|(_, v)| v.len()).sum())
+    }
+}
+
+/// The complex with the action of $A$ on the divided powers, for lifting twisted maps.
+pub struct Twisted<'k, 'a, 'r, B> {
+    pub k: &'k Ktilde<'a>,
+    d1: &'k D1Source<'r, B>,
+    /// Whether each generator has $K = 0$, and the generator with $K = 0$ below each.
+    plain: Vec<bool>,
+    base: Vec<u32>,
+    /// The degree of each $\gamma_K$ of some generator, and those $K$ by degree.
+    gdeg: FxHashMap<QMono, i32>,
+    by_gdeg: FxHashMap<i32, Vec<QMono>>,
+    theta: DashMap<(PackedXi, QMono), Arc<[QMono]>>,
+    /// The blocks on the cells with $K = 0$, and on every cell, by level and degree.
+    blocks: DashMap<(i32, i32, bool), Arc<Block>>,
+}
+
+impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
+    /// The context over `k`, with `d1` giving the action on the divided powers.
+    pub fn new(k: &'k Ktilde<'a>, d1: &'k D1Source<'r, B>) -> Self {
+        let lean = &*k.lift;
+        let plain: Vec<bool> = (lean.gens.iter())
+            .map(|g| g.2.iter().all(|&e| e == 0))
+            .collect();
+        let mut gdeg: FxHashMap<QMono, i32> = FxHashMap::default();
+        let mut base = vec![u32::MAX; lean.gens.len()];
+        for (g, gen_) in lean.gens.iter().enumerate() {
+            if let Some(&z) = lean.id.get(&(gen_.0, gen_.1, QMono::default())) {
+                gdeg.insert(gen_.2, lean.deg[g] - lean.deg[z as usize]);
+                base[g] = z;
+            }
+        }
+        let mut by_gdeg: FxHashMap<i32, Vec<QMono>> = FxHashMap::default();
+        for (&kk, &d) in &gdeg {
+            by_gdeg.entry(d).or_default().push(kk);
+        }
+        Self {
+            k,
+            d1,
+            plain,
+            base,
+            gdeg,
+            by_gdeg,
+            theta: DashMap::default(),
+            blocks: DashMap::default(),
+        }
+    }
+
+    /// The generator $z \otimes \gamma_K$ of the generator `z` with $K = 0$.
+    fn cell(&self, z: u32, kk: &QMono) -> Option<u32> {
+        let g = self.k.lift.gens[z as usize];
+        self.k.lift.id.get(&(g.0, g.1, *kk)).copied()
+    }
+
+    /// $\chi(P(T))^* q^M$: the $K$ with $\gamma_M$ in $\chi(P(T)) \gamma_K$.
+    fn theta(&self, tt: &[u32], m: &QMono) -> Arc<[QMono]> {
+        if tt.iter().all(|&e| e == 0) {
+            return Arc::new([*m]);
+        }
+        let r = pack(tt.iter().copied());
+        if let Some(v) = self.theta.get(&(r, *m)) {
+            return Arc::clone(&v);
+        }
+        let want = self.gdeg[m] - p_degree(tt);
+        let mut out = Vec::new();
+        for kk in self.by_gdeg.get(&want).into_iter().flatten() {
+            if self.d1.act(r, *kk).iter().filter(|x| *x == m).count() % 2 == 1 {
+                out.push(*kk);
+            }
+        }
+        let out: Arc<[QMono]> = out.into();
+        self.theta.insert((r, *m), Arc::clone(&out));
+        out
+    }
+
+    /// $x \cdot \gamma_K$ for `x` of degree `d`, of degree `d` plus that of $\gamma_K$.
+    fn times_gamma(&self, x: &[Cell], d: i32, kk: &QMono) -> Vec<Cell> {
+        let (lean, ac) = (&*self.k.lift, &self.k.ac);
+        let dk = self.gdeg[kk];
+        let mut out = FxHashMap::default();
+        for &(c, idx) in x {
+            let m = ac.basis_element(d - lean.deg[c as usize], idx);
+            let r: Vec<u32> = m.p_part.iter().collect();
+            let gc = lean.gens[c as usize];
+            for (s, t) in splits(&r) {
+                for k2 in self.d1.act(pack(t.iter().copied()), *kk).iter() {
+                    let Some(sum) = gamma_mul(&gc.2, k2) else {
+                        continue;
+                    };
+                    let Some(&c2) = lean.id.get(&(gc.0, gc.1, sum)) else {
+                        continue;
+                    };
+                    let op = Monomial::new(m.q_part, PPart::from_slice(&s));
+                    if let Some(i) = ac.index_of(d + dk - lean.deg[c2 as usize], op) {
+                        toggle(&mut out, (c2, i));
+                    }
+                }
+            }
+        }
+        members(out)
+    }
+
+    /// $\tilde\Psi_L(y)$ by monomial in $q$, each coefficient with its degree.
+    fn tilde(&self, map: &TwistedMap, y: u32, l: &QMono) -> Vec<(QMono, i32, Vec<Cell>)> {
+        let t = map.degree.1;
+        let Some(values) = map.psi.get(&y) else {
+            return Vec::new();
+        };
+        let mut out: FxHashMap<QMono, (i32, FxHashMap<Cell, bool>)> = FxHashMap::default();
+        for (n, v) in values {
+            let dv = self.k.lift.deg[self.cell(y, n).unwrap() as usize] - t;
+            // the N_1 <= N, L with binomial(N, N_1) odd
+            let mut n1s = vec![QMono::default()];
+            for j in 0..n.len() {
+                let top = n[j].min(l[j]);
+                n1s = n1s
+                    .into_iter()
+                    .flat_map(|a| {
+                        (0..=top).filter(move |&e| e & !n[j] == 0).map(move |e| {
+                            let mut a = a;
+                            a[j] = e;
+                            a
+                        })
+                    })
+                    .collect();
+            }
+            for n1 in n1s {
+                let rest = minus(l, &n1);
+                let qm = minus(n, &n1);
+                let (w, dw) = if rest == QMono::default() {
+                    (v.clone(), dv)
+                } else {
+                    (self.times_gamma(v, dv, &rest), dv + self.gdeg[&rest])
+                };
+                let e = out.entry(qm).or_insert_with(|| (dw, FxHashMap::default()));
+                debug_assert_eq!(e.0, dw);
+                for c in w {
+                    toggle(&mut e.1, c);
+                }
+            }
+        }
+        out.into_iter()
+            .map(|(qm, (dw, v))| (qm, dw, members(v)))
+            .filter(|e| !e.2.is_empty())
+            .collect()
+    }
+
+    /// $\sum b \diamond \tilde\Psi_L(y)$ over the terms $b\, (y \otimes \gamma_L)$ of $D z$, by
+    /// monomial in $q$.
+    fn rhs(&self, map: &TwistedMap, z: u32) -> FxHashMap<QMono, Vec<Cell>> {
+        let (lean, ac) = (&*self.k.lift, &self.k.ac);
+        let mut out: FxHashMap<QMono, FxHashMap<Cell, bool>> = FxHashMap::default();
+        let dz = self.k.apply_d(&[(z, 0)], lean.deg[z as usize]);
+        for &(g2, b) in &dz {
+            let gy = lean.gens[g2 as usize];
+            let y = self.base[g2 as usize];
+            if !map.psi.contains_key(&y) {
+                continue;
+            }
+            let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
+            let m = ac.basis_element(bd, b);
+            let r: Vec<u32> = m.p_part.iter().collect();
+            let parts = self.tilde(map, y, &gy.2);
+            if parts.is_empty() {
+                continue;
+            }
+            for (sp, tp) in splits(&r) {
+                let op = Monomial::new(m.q_part, PPart::from_slice(&sp));
+                let opd = bd - p_degree(&tp);
+                let Some(opi) = ac.index_of(opd, op) else {
+                    continue;
+                };
+                for (qm, dw, w) in &parts {
+                    for kk in self.theta(&tp, qm).iter() {
+                        let e = out.entry(*kk).or_default();
+                        for &(h, b2) in w {
+                            for &i in ac.mul(opd, opi, dw - lean.deg[h as usize], b2) {
+                                toggle(e, (h, i));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|(kk, v)| (kk, members(v)))
+            .filter(|e| !e.1.is_empty())
+            .collect()
+    }
+
+    /// The block of level `h` and degree `d`, on the cells with $K = 0$ or on all.
+    fn block(&self, h: i32, d: i32, all: bool) -> Arc<Block> {
+        if let Some(b) = self.blocks.get(&(h, d, all)) {
+            return Arc::clone(&b);
+        }
+        let plain = &self.plain;
+        let b = Arc::new(Block::new(self.k, plain, h, d, |g| {
+            all || plain[g as usize]
+        }));
+        self.blocks.insert((h, d, all), Arc::clone(&b));
+        b
+    }
+
+    /// The twisted lift of the cocycle with cells `rep` of level `s`, degree `t` and weight `w`,
+    /// on the generators of degree at most `top_deg`.
+    ///
+    /// # Panics
+    ///
+    /// If a coefficient has no solution, which exactness rules out inside the box.
+    pub fn lift(&self, rep: &[u32], (s, t, w): (i32, i32, i32), top_deg: i32) -> TwistedMap {
+        let k = self.k;
+        let lean = &*k.lift;
+        let mut map = TwistedMap {
+            degree: (s, t, w),
+            psi: FxHashMap::default(),
+            solved: 0,
+            off_plain: 0,
+        };
+        for &c in rep {
+            if lean.deg[c as usize] == t {
+                let z = self.base[c as usize];
+                let kk = lean.gens[c as usize].2;
+                map.psi.entry(z).or_default().push((kk, vec![(k.unit, 0)]));
+            }
+        }
+        let inside = |c: u32| {
+            lean.deg[c as usize] <= top_deg
+                && lean.deg[c as usize] - k.level[c as usize] <= k.max_stem
+        };
+        let max_level = k.level.iter().copied().max().unwrap_or(0);
+        for a in 0..=max_level {
+            let zs: Vec<u32> = (k.cells_to(a, 0, top_deg, i32::MAX))
+                .filter(|&z| self.plain[z as usize])
+                .collect();
+            let found: Vec<(u32, Vec<(QMono, Vec<Cell>)>, usize, usize)> = zs
+                .as_slice()
+                .into_maybe_par_iter()
+                .filter_map(|&z| {
+                    let targets = self.rhs(&map, z);
+                    let mut values = Vec::new();
+                    let (mut solved, mut off) = (0, 0);
+                    for (m, target) in targets {
+                        let Some(c) = self.cell(z, &m).filter(|&c| inside(c)) else {
+                            continue;
+                        };
+                        let h = k.level[c as usize] - s;
+                        if h <= 0 {
+                            continue;
+                        }
+                        let d = lean.deg[c as usize] - t;
+                        let wc = k.weight[c as usize] - w;
+                        let v = (self.block(h, d, false).solve(wc, &target))
+                            .or_else(|| self.block(h, d, true).solve(wc, &target))
+                            .unwrap_or_else(|| panic!("no twisted lift on cell {c}"));
+                        solved += 1;
+                        if v.iter().any(|x| !self.plain[x.0 as usize]) {
+                            off += 1;
+                        }
+                        if !v.is_empty() {
+                            values.push((m, v));
+                        }
+                    }
+                    (!values.is_empty() || solved > 0).then_some((z, values, solved, off))
+                })
+                .collect();
+            for (z, values, solved, off) in found {
+                map.solved += solved;
+                map.off_plain += off;
+                if !values.is_empty() {
+                    map.psi.entry(z).or_default().extend(values);
+                }
+            }
+        }
+        map
+    }
+
+    /// $\Phi$ on the cell `c`: $\sum_{N \le K} \Psi_N(z) \cdot \gamma_{K - N}$.
+    pub fn phi(&self, map: &TwistedMap, c: u32) -> Vec<Cell> {
+        let lean = &*self.k.lift;
+        let kc = lean.gens[c as usize].2;
+        let z = self.base[c as usize];
+        let mut out = FxHashMap::default();
+        for (n, v) in map.psi.get(&z).into_iter().flatten() {
+            if !le(n, &kc) {
+                continue;
+            }
+            let rest = minus(&kc, n);
+            let d = lean.deg[self.cell(z, n).unwrap() as usize] - map.degree.1;
+            let w = if rest == QMono::default() {
+                v.clone()
+            } else {
+                self.times_gamma(v, d, &rest)
+            };
+            for x in w {
+                toggle(&mut out, x);
+            }
+        }
+        members(out)
+    }
+
+    /// The cocycle of the product of the class of `map` with the class of the cocycle with cells
+    /// `rep` of level `s2` and degree `t2`: the cells of level $s + s_2$ and degree $t + t_2$ on
+    /// which $\mathrm{rep} \circ \Phi$ is nonzero.
+    ///
+    /// The cocycle reads only the terms of $\Psi_N(z)$ with no $Q$: one $\tau^e P(R)\, (y
+    /// \otimes \gamma_L)$ is $\tau^e$ on $z \otimes \gamma_K$ for each $\gamma_{K'}$ in
+    /// $\chi(P(R)) \gamma_{K - N}$ with $y \otimes \gamma_L \gamma_{K'}$ in `rep`.
+    pub fn product(&self, map: &TwistedMap, rep: &[u32], s2: i32, t2: i32) -> Vec<u32> {
+        let (lean, ac) = (&*self.k.lift, &self.k.ac);
+        let (s, t, _) = map.degree;
+        let rep: FxHashSet<u32> = rep.iter().copied().collect();
+        let mut out: Vec<u32> = (self.k.cells_to(s + s2, t + t2, t + t2, i32::MAX))
+            .filter(|&c| {
+                let kc = lean.gens[c as usize].2;
+                let z = self.base[c as usize];
+                let mut odd = false;
+                for (n, v) in map.psi.get(&z).into_iter().flatten() {
+                    if !le(n, &kc) {
+                        continue;
+                    }
+                    let rest = minus(&kc, n);
+                    let d = lean.deg[self.cell(z, n).unwrap() as usize] - t;
+                    for &(g, b) in v {
+                        let m = ac.basis_element(d - lean.deg[g as usize], b);
+                        if m.q_part != 0 {
+                            continue;
+                        }
+                        let gg = lean.gens[g as usize];
+                        let r = pack(m.p_part.iter());
+                        for k2 in self.d1.act(r, rest).iter() {
+                            let Some(sum) = gamma_mul(&gg.2, k2) else {
+                                continue;
+                            };
+                            if let Some(c2) = lean.id.get(&(gg.0, gg.1, sum)) {
+                                odd ^= rep.contains(c2) && lean.deg[*c2 as usize] == t2;
+                            }
+                        }
+                    }
+                }
+                odd
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The cells of level above `s` and degree at most `top_deg` on which $D \Phi \neq \Phi D$,
+    /// of those checked.
+    pub fn check(&self, map: &TwistedMap, top_deg: i32) -> (usize, usize) {
+        let k = self.k;
+        let lean = &*k.lift;
+        let (s, t, _) = map.degree;
+        let max_level = k.level.iter().copied().max().unwrap_or(0);
+        let cs: Vec<u32> = (s + 1..=max_level)
+            .flat_map(|h| k.cells_to(h, t, top_deg, i32::MAX).collect::<Vec<_>>())
+            .collect();
+        let bad = cs
+            .as_slice()
+            .into_maybe_par_iter()
+            .filter(|&&c| {
+                let dc = k.apply_d(&[(c, 0)], lean.deg[c as usize]);
+                let mut rhs: FxHashMap<Cell, bool> = FxHashMap::default();
+                for &(g, b) in &dc {
+                    let cd = lean.deg[c as usize] - lean.deg[g as usize];
+                    for (h, b2) in self.phi(map, g) {
+                        let bd = lean.deg[g as usize] - t - lean.deg[h as usize];
+                        for &i in k.ac.mul(cd, b, bd, b2) {
+                            toggle(&mut rhs, (h, i));
+                        }
+                    }
+                }
+                let lhs = k.apply_d(&self.phi(map, c), lean.deg[c as usize] - t);
+                lhs != members(rhs)
+            })
+            .count();
+        (cs.len(), bad)
+    }
+}

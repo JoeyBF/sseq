@@ -1,0 +1,118 @@
+//! Motivic products by twisted chain maps, against those of the box chain maps.
+
+use std::{path::PathBuf, time::Instant};
+
+use ext::{
+    koszul_lift::{Build, D1Source, KoszulLift},
+    motivic_products::Ktilde,
+    motivic_sphere::{SavedBackbone, TauClass, TauExt},
+    motivic_twisted::Twisted,
+};
+
+/// Usage: `twisted_products <save copy> <max stem> <maps>`.
+///
+/// Lifts `maps` classes spread over those of positive filtration and stem at most a third of the
+/// range to twisted chain maps and to box chain maps, and compares the class of the product of
+/// each with every class of positive filtration in range. `CHECK=1` also checks $D \Phi = \Phi D$
+/// on every cell of the twisted maps; `NOBOX=1` skips the box maps.
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let dir = PathBuf::from(&args[1]);
+    let max_n: i32 = args[2].parse()?;
+    let n_maps: usize = args[3].parse()?;
+    let (box_n, max_h) = (max_n + 3, max_n + 2);
+    let max_t = box_n + max_h + 1;
+    let start = Instant::now();
+    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((box_n + a) / 2 + 2))?;
+    let lean = KoszulLift::new_box(&bb, max_h, max_t, box_n, Build::Lean).lean();
+    let ext = TauExt::new(&lean, max_h);
+    let k = Ktilde::new(&lean, max_t, box_n - 2);
+    let d1 = D1Source::new(&bb, max_h, max_t);
+    let tw = Twisted::new(&k, &d1);
+    eprintln!(
+        "{} generators, {} classes, {:.1?}",
+        lean.gens.len(),
+        ext.classes.len(),
+        start.elapsed()
+    );
+    let (check, nobox) = (
+        std::env::var("CHECK").is_ok(),
+        std::env::var("NOBOX").is_ok(),
+    );
+    let positive: Vec<&TauClass> = ext.classes.iter().filter(|c| c.h >= 1).collect();
+    let sources: Vec<&TauClass> = (positive.iter())
+        .filter(|c| c.n() <= max_n / 3)
+        .copied()
+        .collect();
+    let chosen: Vec<&TauClass> = (sources.iter())
+        .step_by(sources.len().div_ceil(n_maps).max(1))
+        .copied()
+        .collect();
+    let mut total = [0usize; 8];
+    let (mut t_tw, mut t_box) = (0.0f64, 0.0f64);
+    for y in chosen {
+        let (s, t, w) = (y.h, y.t, y.w);
+        let top = max_h - s;
+        let top_deg = s + k.max_stem;
+        let t0 = Instant::now();
+        let map = tw.lift(&y.rep, (s, t, w), top_deg);
+        t_tw += t0.elapsed().as_secs_f64();
+        let (entries, terms) = map.size();
+        let bad = if check {
+            let (n, bad) = tw.check(&map, top_deg);
+            total[6] += n;
+            bad
+        } else {
+            0
+        };
+        total[7] += bad;
+        let pairs: Vec<&&TauClass> = (positive.iter())
+            .filter(|x| x.n() + y.n() <= max_n - 2 && x.h <= top && t + x.t <= top_deg)
+            .collect();
+        let (mut agree, mut differ, mut unclass, mut box_terms) = (0, 0, 0, 0);
+        if !nobox {
+            let t1 = Instant::now();
+            let mut boxmap = k.chain_map(&y.rep, (s, t, w));
+            k.extend(&mut boxmap, (max_n - y.n(), top));
+            t_box += t1.elapsed().as_secs_f64();
+            box_terms = boxmap
+                .levels
+                .iter()
+                .flat_map(|l| l.values())
+                .map(|v| v.len())
+                .sum();
+            for x in &pairs {
+                let direct = k.product(&boxmap, &x.rep, x.h, x.t);
+                let twisted = tw.product(&map, &x.rep, x.h, x.t);
+                let a = ext.classify(&direct, w + x.w);
+                match ext.classify(&twisted, w + x.w) {
+                    None => unclass += 1,
+                    Some(b) if Some(&b) == a.as_ref() => agree += 1,
+                    Some(_) => differ += 1,
+                }
+            }
+        }
+        total[0] += agree;
+        total[1] += differ;
+        total[2] += unclass;
+        total[3] += terms;
+        total[4] += box_terms;
+        total[5] += map.off_plain;
+        println!(
+            "y=({s},{},{w}): {} solved, {} off K = 0; {entries} coefficients, {terms} terms \
+             (box {box_terms}); products agree {agree} differ {differ} not cocycles {unclass}; \
+             chain map fails on {bad} cells",
+            y.n(),
+            map.solved,
+            map.off_plain
+        );
+    }
+    println!(
+        "total: products agree {} differ {} not cocycles {}; twisted {} terms in {t_tw:.1} s, box \
+         {} terms in {t_box:.1} s; {} coefficients off K = 0; chain map checked on {} cells, \
+         fails on {}",
+        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7]
+    );
+    eprintln!("total {:.1?}", start.elapsed());
+    Ok(())
+}

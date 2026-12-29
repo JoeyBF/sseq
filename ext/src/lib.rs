@@ -187,6 +187,7 @@ pub mod lift;
 pub mod motivic;
 pub mod motivic_products;
 pub mod motivic_sphere;
+pub mod motivic_twisted;
 pub mod novikov_lift;
 pub mod resolution;
 pub mod resolution_homomorphism;

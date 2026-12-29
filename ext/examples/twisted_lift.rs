@@ -238,6 +238,16 @@ fn main() -> anyhow::Result<()> {
         d1: &d1,
         plain,
     };
+    let mut gdeg: FxHashMap<K, i32> = FxHashMap::default();
+    for (g, gen_) in lean.gens.iter().enumerate() {
+        if let Some(&z) = lean.id.get(&(gen_.0, gen_.1, Default::default())) {
+            gdeg.insert(gen_.2, lean.deg[g] - lean.deg[z as usize]);
+        }
+    }
+    let mut by_gdeg: FxHashMap<i32, Vec<K>> = FxHashMap::default();
+    for (&kk, &d) in &gdeg {
+        by_gdeg.entry(d).or_default().push(kk);
+    }
     eprintln!(
         "{} generators, {} classes, {:.1?}",
         lean.gens.len(),
@@ -330,6 +340,7 @@ fn main() -> anyhow::Result<()> {
         let _ = gamma_deg;
         let mut failures = 0usize;
         let (mut fallback, mut off_terms) = (0usize, 0usize);
+        let mut off_k: std::collections::BTreeMap<(i32, i32), usize> = Default::default();
         let mut why: std::collections::BTreeMap<(u8, i32, i32), usize> = Default::default();
         let mut solved = 0usize;
         let mut terms = 0usize;
@@ -370,6 +381,13 @@ fn main() -> anyhow::Result<()> {
                         if !v.is_empty() {
                             terms += v.len();
                             let off = v.iter().filter(|x| !tw.plain[x.0 as usize]).count();
+                            for x in v.iter().filter(|x| !tw.plain[x.0 as usize]) {
+                                let kx = lean.gens[x.0 as usize].2;
+                                let len: i32 = kx.iter().map(|&e| i32::from(e)).sum();
+                                let w_term = k.weight[c as usize] - w;
+                                let tau = w_term - k.term_weight(*x, lean.deg[c as usize] - t);
+                                *off_k.entry((len, tau)).or_default() += 1;
+                            }
                             if off > 0 {
                                 fallback += 1;
                                 off_terms += off;
@@ -402,6 +420,10 @@ fn main() -> anyhow::Result<()> {
                 .collect();
             phi_prev = next.into_iter().collect();
             levels.push(phi_prev.clone());
+        }
+        if std::env::var("CHECK_H").is_ok() {
+            let (checked, matching) = check_h(&tw, &psi, &gdeg, &by_gdeg, s, t, top_deg);
+            println!("  generating form: {matching} of {checked} classical generators match");
         }
         // products against the box map
         let mut boxmap = k.chain_map(&y.rep, (s, t, w));
@@ -454,7 +476,7 @@ fn main() -> anyhow::Result<()> {
             psi.len(),
             t0.elapsed()
         );
-        println!("  entries off K = 0: {fallback}, their terms off K = 0: {off_terms}");
+        println!("  entries off K = 0: {fallback}, their terms off K = 0: {off_terms}, by (|K|, tau power) {off_k:?}");
         println!("  failures by (reason, |K|, stems below the top): {why:?}");
     }
     eprintln!("total {:.1?}", start.elapsed());
@@ -468,4 +490,137 @@ fn xor_cells(a: &[Cell], b: &[Cell]) -> Vec<Cell> {
         toggle(&mut out, c);
     }
     cells(out)
+}
+
+/// The degree of $P(T)$.
+fn p_degree(t: &[u32]) -> i32 {
+    (0..).zip(t).map(|(j, &e)| e as i32 * 2 * ((2 << j) - 1)).sum()
+}
+
+/// Checks on every generator $z$ with $K = 0$ that $D \Psi_M(z)$ is the coefficient of $q^M$ in
+/// $\sum b \diamond \tilde\Psi_L(y)$ over the terms $b\, (y \otimes \gamma_L)$ of $D z$, where
+/// $\tilde\Psi_L(y) = \sum_{N_1 \le N, L} \binom{N}{N_1} q^{N - N_1}\, \Psi_N(y) \cdot
+/// \gamma_{L - N_1}$ and $Q^E P(R) \diamond (w\, q^M) = \sum_{S \le R} Q^E P(S)\, w \otimes
+/// \chi(P(R - S))^* q^M$. Returns the generators checked and those that match.
+fn check_h<B: Sync + ext::tau_lift::Backbone>(
+    tw: &Twist<'_, '_, B>,
+    psi: &FxHashMap<u32, Vec<Cell>>,
+    gdeg: &FxHashMap<K, i32>,
+    by_gdeg: &FxHashMap<i32, Vec<K>>,
+    s: i32,
+    t: i32,
+    top_deg: i32,
+) -> (usize, usize) {
+    let (lean, k, ac) = (tw.lean, tw.k, tw.ac);
+    // theta_T^*(q^M): the K with gamma_M in chi(P(T)) gamma_K
+    let theta = |tt: &[u32], m: &K| -> Vec<K> {
+        if tt.iter().all(|&e| e == 0) {
+            return vec![*m];
+        }
+        let want = gdeg[m] - p_degree(tt);
+        let r = pack(tt.iter().copied());
+        let mut out = Vec::new();
+        for kk in by_gdeg.get(&want).into_iter().flatten() {
+            let odd = tw.d1.act(r, *kk).iter().filter(|x| *x == m).count() % 2 == 1;
+            if odd {
+                out.push(*kk);
+            }
+        }
+        out
+    };
+    let zs: Vec<u32> = (s + 1..=k.level.iter().copied().max().unwrap_or(0))
+        .flat_map(|h| k.cells_to(h, t, top_deg, i32::MAX).collect::<Vec<_>>())
+        .filter(|&z| tw.plain[z as usize])
+        .collect();
+    let results: Vec<bool> = zs
+        .as_slice()
+        .into_maybe_par_iter()
+        .map(|&z| {
+            let gz = lean.gens[z as usize];
+            let mut lhs: FxHashMap<K, FxHashMap<Cell, bool>> = FxHashMap::default();
+            for (&kk, _) in gdeg {
+                let Some(&zm) = lean.id.get(&(gz.0, gz.1, kk)) else { continue };
+                if let Some(v) = psi.get(&zm) {
+                    let d = lean.deg[zm as usize] - t;
+                    let e = lhs.entry(kk).or_default();
+                    for c in k.apply_d(v, d) {
+                        toggle(e, c);
+                    }
+                }
+            }
+            let mut rhs: FxHashMap<K, FxHashMap<Cell, bool>> = FxHashMap::default();
+            let dz = k.apply_d(&[(z, 0)], lean.deg[z as usize]);
+            for &(g2, b) in &dz {
+                let gy = lean.gens[g2 as usize];
+                let l = gy.2;
+                let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
+                let m = ac.basis_element(bd, b);
+                let r: Vec<u32> = m.p_part.iter().collect();
+                // Psi~_L(y), by q-monomial: (degree, cells)
+                let mut tilde: FxHashMap<K, (i32, FxHashMap<Cell, bool>)> = FxHashMap::default();
+                for n in gdeg.keys() {
+                    let Some(&yn) = lean.id.get(&(gy.0, gy.1, *n)) else { continue };
+                    let Some(v) = psi.get(&yn) else { continue };
+                    let dv = lean.deg[yn as usize] - t;
+                    for n1 in below(n) {
+                        if (0..n1.len()).any(|j| n1[j] > l[j] || n1[j] & !n[j] != 0) {
+                            continue;
+                        }
+                        let mut rest = l;
+                        let mut qm = *n;
+                        for j in 0..rest.len() {
+                            rest[j] -= n1[j];
+                            qm[j] -= n1[j];
+                        }
+                        let (w, dw) = if rest == K::default() {
+                            (v.clone(), dv)
+                        } else {
+                            let dk = gdeg[&rest];
+                            (tw.times_gamma(v, dv, &rest, dk), dv + dk)
+                        };
+                        let e = tilde.entry(qm).or_insert_with(|| (dw, FxHashMap::default()));
+                        assert_eq!(e.0, dw);
+                        for c in w {
+                            toggle(&mut e.1, c);
+                        }
+                    }
+                }
+                for (qm, (dw, cellsw)) in tilde {
+                    let w = cells(cellsw);
+                    if w.is_empty() {
+                        continue;
+                    }
+                    for (sp, tp) in splits(&r) {
+                        let op = Monomial::new(m.q_part, PPart::from_slice(&sp));
+                        let opd = bd - p_degree(&tp);
+                        let Some(opi) = ac.index_of(opd, op) else { continue };
+                        for kk in theta(&tp, &qm) {
+                            let e = rhs.entry(kk).or_default();
+                            for &(h, b2) in &w {
+                                for &i in ac.mul(opd, opi, dw - lean.deg[h as usize], b2) {
+                                    toggle(e, (h, i));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // only the coefficients whose cell z ⊗ gamma_K the lift reached
+            let inside = |kk: &K| {
+                lean.id.get(&(gz.0, gz.1, *kk)).is_some_and(|&c| {
+                    lean.deg[c as usize] <= top_deg
+                        && lean.deg[c as usize] - k.level[c as usize] <= k.max_stem
+                })
+            };
+            let norm = |m: FxHashMap<K, FxHashMap<Cell, bool>>| -> FxHashMap<K, Vec<Cell>> {
+                m.into_iter()
+                    .filter(|e| inside(&e.0))
+                    .map(|(kk, v)| (kk, cells(v)))
+                    .filter(|e| !e.1.is_empty())
+                    .collect()
+            };
+            norm(lhs) == norm(rhs)
+        })
+        .collect();
+    (results.len(), results.iter().filter(|&&x| x).count())
 }
