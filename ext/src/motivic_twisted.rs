@@ -20,7 +20,7 @@
 //! The lift visits the generators with $K = 0$ only, reading $D$ on them, and solves each
 //! coefficient of $q$ on the cells with $K = 0$ first.
 
-use std::sync::Arc;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use algebra::{milnor_algebra::PPart, motivic::milnor::Monomial};
 use dashmap::DashMap;
@@ -32,7 +32,7 @@ use crate::{
     ctau::{PackedXi, pack},
     koszul_lift::{D1Source, LeanLift, Term},
     motivic_products::{AcMul, Cell, Ktilde},
-    motivic_sphere::{GenTerms, Levels, xor_sorted},
+    motivic_sphere::{GenTerms, Levels, TauExt, xor_sorted},
     tau_lift::Backbone,
 };
 
@@ -121,14 +121,73 @@ struct Split {
     td: i32,
 }
 
+/// The largest number of entries a memo of one thread holds before it is cleared.
+const LOCAL_LIMIT: usize = 1 << 21;
+
+/// A memo private to a thread, keyed by the [`SplitTable::id`] of its owner, so that a hit takes
+/// no lock and no atomic: the shared memos behind it are read by every thread at once.
+type LocalMemo<K, V> = RefCell<FxHashMap<(u64, K), Rc<[V]>>>;
+
+thread_local! {
+    static SPLITS: LocalMemo<(i32, u32), Split> = RefCell::default();
+    static ACT: LocalMemo<(PackedXi, QMono), QMono> = RefCell::default();
+    static THETA: LocalMemo<(PackedXi, QMono), QMono> = RefCell::default();
+}
+
+/// The value of `key` in the memo `local` of this thread, from `fill` on a miss.
+fn local<K: Eq + std::hash::Hash, V: Clone>(
+    local: &'static std::thread::LocalKey<LocalMemo<K, V>>,
+    key: (u64, K),
+    fill: impl FnOnce() -> Vec<V>,
+) -> Rc<[V]> {
+    if let Some(v) = local.with_borrow(|m| m.get(&key).cloned()) {
+        return v;
+    }
+    let v: Rc<[V]> = fill().into();
+    local.with_borrow_mut(|m| {
+        if m.len() >= LOCAL_LIMIT {
+            m.clear();
+        }
+        m.insert(key, Rc::clone(&v));
+    });
+    v
+}
+
+/// [`D1Source::act`] through the memo of this thread for the owner `id`.
+fn act<B: Backbone>(id: u64, d1: &D1Source<'_, B>, r: PackedXi, k: QMono) -> Rc<[QMono]> {
+    local(&ACT, (id, (r, k)), || d1.act(r, k).to_vec())
+}
+
 /// The [`Split`]s of each basis element of $A_\mathbb{C}$, by degree and index, memoised.
-#[derive(Default)]
-struct SplitTable(DashMap<(i32, u32), Arc<[Split]>>);
+struct SplitTable {
+    /// Distinct for each table, keying the memos of each thread that it owns.
+    id: u64,
+    shared: DashMap<(i32, u32), Arc<[Split]>>,
+}
+
+impl Default for SplitTable {
+    /// An empty table with a new [`Self::id`].
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            id,
+            shared: DashMap::default(),
+        }
+    }
+}
 
 impl SplitTable {
     /// The splits of basis element `idx` of degree `d`.
-    fn get(&self, ac: &AcMul, d: i32, idx: u32) -> Arc<[Split]> {
-        if let Some(v) = self.0.get(&(d, idx)) {
+    fn get(&self, ac: &AcMul, d: i32, idx: u32) -> Rc<[Split]> {
+        local(&SPLITS, (self.id, (d, idx)), || {
+            self.shared_get(ac, d, idx).to_vec()
+        })
+    }
+
+    /// [`Self::get`] from the memo shared by all threads.
+    fn shared_get(&self, ac: &AcMul, d: i32, idx: u32) -> Arc<[Split]> {
+        if let Some(v) = self.shared.get(&(d, idx)) {
             return Arc::clone(&v);
         }
         let m = ac.basis_element(d, idx);
@@ -147,7 +206,7 @@ impl SplitTable {
                 })
             })
             .collect();
-        self.0.insert((d, idx), Arc::clone(&v));
+        self.shared.insert((d, idx), Arc::clone(&v));
         v
     }
 }
@@ -169,7 +228,7 @@ fn right_gamma<B: Backbone>(
     for (c, idx, e) in x {
         let gc = lift.gens[c as usize];
         for sp in table.get(ac, d - lift.deg[c as usize], idx).iter() {
-            for k2 in d1.act(sp.t, *kk).iter() {
+            for k2 in act(table.id, d1, sp.t, *kk).iter() {
                 let Some(sum) = gamma_mul(&gc.2, k2) else {
                     continue;
                 };
@@ -270,7 +329,7 @@ impl<B: Backbone + Sync> GammaLinear<'_, '_, B> {
                         continue;
                     }
                     let gc = lift.gens[c as usize];
-                    for k2 in self.d1.act(pack(m.p_part.iter()), gen_.2).iter() {
+                    for k2 in act(self.table.id, self.d1, pack(m.p_part.iter()), gen_.2).iter() {
                         let Some(sum) = gamma_mul(&gc.2, k2) else {
                             continue;
                         };
@@ -367,6 +426,12 @@ impl Block {
     }
 }
 
+/// A coefficient of $\tilde\Psi_L(y)$: its monomial in $q$, its degree and its terms.
+type Tilde = (QMono, i32, Vec<Cell>);
+
+/// The $\tilde\Psi_L(y)$ computed, by $(y, L)$.
+type Tildes = DashMap<(u32, QMono), Arc<[Tilde]>>;
+
 /// A chain map of $\tilde K$ in twisted form, lifting a cocycle.
 pub struct TwistedMap {
     /// $(s, t, w)$ of the class lifted.
@@ -457,23 +522,33 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
 
     /// $\chi(P(T))^* q^M$, for $T$ packed of degree `td`: the $K$ with $\gamma_M$ in
     /// $\chi(P(T)) \gamma_K$.
-    fn theta(&self, r: PackedXi, td: i32, m: &QMono) -> Arc<[QMono]> {
+    fn theta(&self, r: PackedXi, td: i32, m: &QMono) -> Rc<[QMono]> {
         if r == 0 {
-            return Arc::new([*m]);
-        }
-        if let Some(v) = self.theta.get(&(r, *m)) {
-            return Arc::clone(&v);
+            return Rc::new([*m]);
         }
         let want = gamma_degree(m) - td;
-        let mut out = Vec::new();
-        for kk in self.by_gdeg.get(&want).into_iter().flatten() {
-            if self.d1.act(r, *kk).iter().filter(|x| *x == m).count() % 2 == 1 {
-                out.push(*kk);
-            }
+        if want < 0 {
+            return Rc::new([]);
         }
-        let out: Arc<[QMono]> = out.into();
-        self.theta.insert((r, *m), Arc::clone(&out));
-        out
+        local(&THETA, (self.table.id, (r, *m)), || {
+            if let Some(v) = self.theta.get(&(r, *m)) {
+                return v.to_vec();
+            }
+            let mut out = Vec::new();
+            for kk in self.by_gdeg.get(&want).into_iter().flatten() {
+                if act(self.table.id, self.d1, r, *kk)
+                    .iter()
+                    .filter(|x| *x == m)
+                    .count()
+                    % 2
+                    == 1
+                {
+                    out.push(*kk);
+                }
+            }
+            self.theta.insert((r, *m), out.as_slice().into());
+            out
+        })
     }
 
     /// $x \cdot \gamma_K$ for `x` of degree `d`, of degree `d` plus that of $\gamma_K$.
@@ -485,7 +560,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
     }
 
     /// $\tilde\Psi_L(y)$ by monomial in $q$, each coefficient with its degree.
-    fn tilde(&self, map: &TwistedMap, y: u32, l: &QMono) -> Vec<(QMono, i32, Vec<Cell>)> {
+    fn tilde(&self, map: &TwistedMap, y: u32, l: &QMono) -> Vec<Tilde> {
         let t = map.degree.1;
         let Some(values) = map.psi.get(&y) else {
             return Vec::new();
@@ -530,8 +605,8 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
     }
 
     /// $\sum b \diamond \tilde\Psi_L(y)$ over the terms $b\, (y \otimes \gamma_L)$ of $D z$, by
-    /// monomial in $q$.
-    fn rhs(&self, map: &TwistedMap, z: u32) -> FxHashMap<QMono, Vec<Cell>> {
+    /// monomial in $q$, each $\tilde\Psi_L(y)$ read from `tildes` once computed.
+    fn rhs(&self, map: &TwistedMap, z: u32, tildes: &Tildes) -> FxHashMap<QMono, Vec<Cell>> {
         let (lean, ac) = (&*self.k.lift, &self.k.ac);
         let mut out: FxHashMap<QMono, Vec<Cell>> = FxHashMap::default();
         let dz = self.k.apply_d(&[(z, 0)], lean.deg[z as usize]);
@@ -541,14 +616,22 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
             if !map.psi.contains_key(&y) {
                 continue;
             }
-            let parts = self.tilde(map, y, &lean.gens[g2 as usize].2);
+            let l = lean.gens[g2 as usize].2;
+            let parts = match tildes.get(&(y, l)) {
+                Some(v) => Arc::clone(&v),
+                None => {
+                    let v: Arc<[Tilde]> = self.tilde(map, y, &l).into();
+                    tildes.insert((y, l), Arc::clone(&v));
+                    v
+                }
+            };
             if parts.is_empty() {
                 continue;
             }
             let bd = lean.deg[z as usize] - lean.deg[g2 as usize];
             for &(_, b) in run {
                 for sp in self.table.get(ac, bd, b).iter() {
-                    for (qm, dw, w) in &parts {
+                    for (qm, dw, w) in parts.iter() {
                         for kk in self.theta(sp.t, sp.td, qm).iter() {
                             let e = out.entry(*kk).or_default();
                             for &(h, b2) in w {
@@ -607,7 +690,10 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                 && lean.deg[c as usize] - k.level[c as usize] <= k.max_stem
         };
         let max_level = k.level.iter().copied().max().unwrap_or(0);
+        // D z for z of level a reads Psi only on level a - 1, complete by then.
+        let tildes = Tildes::default();
         for a in 0..=max_level {
+            tildes.clear();
             let zs: Vec<u32> = (k.cells_to(a, 0, top_deg, i32::MAX))
                 .filter(|&z| self.plain[z as usize])
                 .collect();
@@ -615,7 +701,7 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
                 .as_slice()
                 .into_maybe_par_iter()
                 .filter_map(|&z| {
-                    let targets = self.rhs(&map, z);
+                    let targets = self.rhs(&map, z, &tildes);
                     let mut values = Vec::new();
                     let (mut solved, mut off) = (0, 0);
                     for (m, target) in targets {
@@ -783,32 +869,54 @@ pub type Product = (u32, u32, Option<Vec<(u32, u32)>>);
 /// Every product $x y$ of classes of positive filtration with $y$ of stem at most `max_ny`, $x y$
 /// of stem at most `max_n` and filtration at most `max_h`, read off the twisted lift of each
 /// $y$, in order of $(y, x)$.
+pub fn product_table<B: Backbone + Sync>(
+    tw: &Twisted<'_, '_, '_, B>,
+    ext: &TauExt,
+    max_n: i32,
+    max_ny: i32,
+    max_h: i32,
+) -> Vec<Product> {
+    let ys: Vec<u32> = (0..ext.classes.len() as u32)
+        .filter(|&c| ext.classes[c as usize].h >= 1 && ext.classes[c as usize].n() <= max_ny)
+        .collect();
+    let mut rows = rows_of(tw, ext, &ys, max_n, max_h);
+    rows.sort_unstable_by_key(|r| (r.0, r.1));
+    rows
+}
+
+/// The products $x y$ of each $y$ in `ys` by every class $x$ of positive filtration, with $x y$
+/// of stem at most `max_n` and filtration at most `max_h`, read off the twisted lift of $y$.
 ///
 /// A twisted lift of a class of filtration $s$ is solved on the generators of degree at most
 /// $s$ plus the stem of the box, since the constant terms of $D$ keep the degree and raise the
 /// stem; a product is read only where its degree is in that range.
-pub fn product_table<B: Backbone + Sync>(
+fn rows_of<B: Backbone + Sync>(
     tw: &Twisted<'_, '_, '_, B>,
-    ext: &crate::motivic_sphere::TauExt,
+    ext: &TauExt,
+    ys: &[u32],
     max_n: i32,
-    max_ny: i32,
     max_h: i32,
 ) -> Vec<Product> {
     let k = tw.k;
     let positive: Vec<u32> = (0..ext.classes.len() as u32)
         .filter(|&c| ext.classes[c as usize].h >= 1)
         .collect();
-    let ys: Vec<u32> = (positive.iter().copied())
-        .filter(|&c| ext.classes[c as usize].n() <= max_ny)
-        .collect();
-    let mut rows: Vec<Product> = ys
-        .into_maybe_par_iter()
+    ys.into_maybe_par_iter()
         .with_max_len(1)
-        .flat_map_iter(|yi| {
+        .flat_map_iter(|&yi| {
             let y = &ext.classes[yi as usize];
             let (s, t, w) = (y.h, y.t, y.w);
             let top_deg = s + k.max_stem;
+            let t0 = std::time::Instant::now();
             let map = tw.lift(&y.rep, (s, t, w), top_deg);
+            if std::env::var("TWISTED_LOG").is_ok() {
+                let (coefficients, terms) = map.size();
+                eprintln!(
+                    "map {yi} (h {s}, stem {}): {coefficients} coefficients, {terms} terms, {:.2?}",
+                    t - s,
+                    t0.elapsed()
+                );
+            }
             let rows: Vec<Product> = (positive.iter().copied())
                 .filter(|&xi| {
                     let x = &ext.classes[xi as usize];
@@ -822,9 +930,80 @@ pub fn product_table<B: Backbone + Sync>(
                 .collect();
             rows
         })
-        .collect();
-    rows.sort_unstable_by_key(|r| (r.0, r.1));
-    rows
+        .collect()
+}
+
+/// The algebra generators of positive filtration through stem `max_n` and filtration `max_h`,
+/// and their products by every class of positive filtration in that range, in order of
+/// (generator, class).
+///
+/// The generators are a basis of $I / I^2$ for $I$ the ideal of $\tau$ and the classes of
+/// positive filtration: a class is a generator unless its term with no $\tau$ is in the span of
+/// those of the products in its tridegree. Every product into stem $n$ is a sum of products by
+/// generators of smaller stem or by $h_0$, so the generators are found a stem at a time, and in
+/// stem 0 a filtration at a time, each lifted once found. Every other product follows from these
+/// by associativity. Where both factors are generators the product is computed both ways.
+///
+/// # Panics
+///
+/// If a product read off is not a cocycle.
+pub fn generator_rows<B: Backbone + Sync>(
+    tw: &Twisted<'_, '_, '_, B>,
+    ext: &TauExt,
+    max_n: i32,
+    max_h: i32,
+) -> (Vec<u32>, Vec<Product>) {
+    let classes = &ext.classes;
+    let mut waves: BTreeMap<(i32, i32), Vec<u32>> = BTreeMap::new();
+    for (i, c) in (0..).zip(classes) {
+        if c.h >= 1 && c.n() <= max_n && c.h <= max_h {
+            let h = if c.n() == 0 { c.h } else { 0 };
+            waves.entry((c.n(), h)).or_default().push(i);
+        }
+    }
+    // By tridegree, the terms with no tau of the products landing there, reduced: pivot to row.
+    let mut span: FxHashMap<(i32, i32, i32), BTreeMap<u32, Vec<u32>>> = FxHashMap::default();
+    let reduce = |rows: &BTreeMap<u32, Vec<u32>>, mut v: Vec<u32>| {
+        while let Some(&p) = v.first() {
+            match rows.get(&p) {
+                Some(r) => v = xor_sorted(&v, r),
+                None => break,
+            }
+        }
+        v
+    };
+    let (mut generators, mut all) = (Vec::new(), Vec::new());
+    for wave in waves.into_values() {
+        let mut found = Vec::new();
+        for y in wave {
+            let c = &classes[y as usize];
+            let rows = span.entry((c.n(), c.h, c.w)).or_default();
+            let v = reduce(rows, vec![y]);
+            if let Some(&p) = v.first() {
+                rows.insert(p, v);
+                found.push(y);
+            }
+        }
+        let rows = rows_of(tw, ext, &found, max_n, max_h);
+        for (y, x, p) in &rows {
+            let p = p
+                .as_ref()
+                .unwrap_or_else(|| panic!("{y} times {x} is not a cocycle"));
+            let (cy, cx) = (&classes[*y as usize], &classes[*x as usize]);
+            let at = (cy.n() + cx.n(), cy.h + cx.h, cy.w + cx.w);
+            let mut v: Vec<u32> = p.iter().filter(|e| e.1 == 0).map(|e| e.0).collect();
+            v.sort_unstable();
+            let rows = span.entry(at).or_default();
+            let v = reduce(rows, v);
+            if let Some(&p) = v.first() {
+                rows.insert(p, v);
+            }
+        }
+        generators.extend(found);
+        all.extend(rows);
+    }
+    all.sort_unstable_by_key(|r| (r.0, r.1));
+    (generators, all)
 }
 
 /// Writes `rows` as lines `y x class:power,...`, the product being `!` where not a cocycle and
@@ -846,10 +1025,7 @@ pub fn write_table(rows: &[Product], out: &mut impl std::io::Write) -> std::io::
 
 /// Writes the classes of `ext` as lines `class h stem weight order`, the order of a τ-free class
 /// being `-`.
-pub fn write_classes(
-    ext: &crate::motivic_sphere::TauExt,
-    out: &mut impl std::io::Write,
-) -> std::io::Result<()> {
+pub fn write_classes(ext: &TauExt, out: &mut impl std::io::Write) -> std::io::Result<()> {
     for (i, c) in ext.classes.iter().enumerate() {
         let order = c.order.map_or("-".to_string(), |o| o.to_string());
         writeln!(out, "{i} {} {} {} {order}", c.h, c.n(), c.w)?;
