@@ -786,11 +786,22 @@ impl<'a> Ktilde<'a> {
 
     /// $D x$ for `x` of degree `d`.
     pub fn apply_d(&self, x: &[Cell], d: i32) -> Vec<Cell> {
+        self.apply_d_kept(x, d, true)
+    }
+
+    /// [`Self::apply_d`], the terms of $D$ a lazy complex computes for it not kept: for a caller
+    /// that reads $D$ on each generator once.
+    pub fn apply_d_once(&self, x: &[Cell], d: i32) -> Vec<Cell> {
+        self.apply_d_kept(x, d, false)
+    }
+
+    /// [`Self::apply_d`], the terms computed kept only if `keep`.
+    fn apply_d_kept(&self, x: &[Cell], d: i32, keep: bool) -> Vec<Cell> {
         let mut out = Sum::new(self, d);
         let deg = &self.lift.deg;
         for &(g, b) in x {
             let bd = d - deg[g as usize];
-            let raw = self.raw(g);
+            let raw = self.raw_kept(g, keep);
             let (dm, d0) = raw.parts();
             for &(g2, c, _) in dm.iter().flatten().chain(d0) {
                 let cd = deg[g as usize] - deg[g2 as usize];

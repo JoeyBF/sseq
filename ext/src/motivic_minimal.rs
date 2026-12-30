@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 use maybe_rayon::prelude::*;
@@ -53,10 +56,12 @@ fn ones(v: &[u64]) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// The values of [`Minimal::transfer`] and [`Minimal::target`], by generator of $\tilde K$, each
-/// computed once: a thread asking for one in progress waits for it.
+/// computed once.
 struct Memo {
     r: Vec<OnceLock<Arc<[Cell]>>>,
     t: Vec<OnceLock<Arc<[Cell]>>>,
+    /// $D_+ g$, kept from the discovery of what $R(g)$ reads to its computation.
+    d_plus: Vec<OnceLock<Box<[Cell]>>>,
 }
 
 impl Memo {
@@ -66,6 +71,60 @@ impl Memo {
         Self {
             r: empty(),
             t: empty(),
+            d_plus: (0..n).map(|_| OnceLock::new()).collect(),
+        }
+    }
+}
+
+/// What the discovery in [`Minimal::schedule`] shares between its tasks.
+struct Discovery<'a, 'k> {
+    model: &'a Minimal,
+    k: &'a Ktilde<'k>,
+    memo: &'a Memo,
+    seen: &'a [AtomicBool],
+    /// By generator reached, those whose $R$ its $R$ reads.
+    deps: &'a [OnceLock<Box<[u32]>>],
+}
+
+impl<'a> Discovery<'a, '_> {
+    /// Whether `g` is seen for the first time.
+    fn visit(&self, g: u32) -> bool {
+        !self.seen[g as usize].swap(true, Ordering::Relaxed)
+    }
+
+    /// Records what $R(g)$ reads, and starts a task on each of those not seen before.
+    fn run(&'a self, g: u32, s: &maybe_rayon::Scope<'a>) {
+        let ds = self.model.deps(self.k, self.memo, g);
+        for &d in &ds {
+            if self.visit(d) {
+                s.spawn(move |s| self.run(d, s));
+            }
+        }
+        let _ = self.deps[g as usize].set(ds.into());
+    }
+}
+
+/// What the computation in [`Minimal::schedule`] shares between its tasks.
+struct Schedule<'a, 'k> {
+    model: &'a Minimal,
+    k: &'a Ktilde<'k>,
+    memo: &'a Memo,
+    /// The readers of generator `g` are `readers[start[g]..start[g + 1]]`.
+    start: &'a [u32],
+    readers: &'a [u32],
+    /// By generator, the number of generators it reads whose $R$ is not computed yet.
+    waiting: &'a [AtomicU32],
+}
+
+impl<'a> Schedule<'a, '_> {
+    /// Computes $R(g)$, then starts every reader it was the last one missing for.
+    fn run(&'a self, g: u32, s: &maybe_rayon::Scope<'a>) {
+        self.model.transfer(self.k, self.memo, g);
+        let range = self.start[g as usize] as usize..self.start[g as usize + 1] as usize;
+        for &r in &self.readers[range] {
+            if self.waiting[r as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                s.spawn(move |s| self.run(r, s));
+            }
         }
     }
 }
@@ -339,6 +398,11 @@ impl Minimal {
             reached: 0,
         };
         let memo = Memo::new(n_gens);
+        let roots: Vec<u32> = (0..out.iota.len())
+            .filter(|&m| out.deg[m] - out.level[m] <= max_stem)
+            .flat_map(|m| out.iota[m].iter().copied())
+            .collect();
+        out.schedule(k, &memo, &roots);
         out.d = (0..out.iota.len())
             .into_maybe_par_iter()
             .map(|m| {
@@ -353,9 +417,101 @@ impl Minimal {
         out
     }
 
+    /// $D_+ g$ on a generator, computed once.
+    fn d_plus_of<'m>(&self, k: &Ktilde, memo: &'m Memo, g: u32) -> &'m [Cell] {
+        memo.d_plus[g as usize]
+            .get_or_init(|| self.d_plus(k, &[(g, 0)], k.lift.deg[g as usize]).into())
+    }
+
+    /// The generators $g'$ whose $R(g')$ the value $R(g)$ reads: those of $h g''$ for the terms
+    /// $c g''$ of $D_+ g$.
+    fn deps(&self, k: &Ktilde, memo: &Memo, g: u32) -> Vec<u32> {
+        let mut out: Vec<u32> = (self.d_plus_of(k, memo, g).iter())
+            .flat_map(|&(g2, _)| self.h[g2 as usize].iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Computes [`Self::transfer`] on every generator reachable from `roots`, each once all those
+    /// it reads are there, so that no thread waits on another.
+    ///
+    /// Threads computing the values on demand block on the values in progress that they share,
+    /// the more the more threads there are; here a value is computed only when it is ready.
+    fn schedule(&self, k: &Ktilde, memo: &Memo, roots: &[u32]) {
+        let n = memo.r.len();
+        let discovery = tracing::info_span!("discovery").entered();
+        let seen: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let deps: Vec<OnceLock<Box<[u32]>>> = (0..n).map(|_| OnceLock::new()).collect();
+        let found = Discovery {
+            model: self,
+            k,
+            memo,
+            seen: &seen,
+            deps: &deps,
+        };
+        let found = &found;
+        maybe_rayon::scope(|s| {
+            for &g in roots {
+                if found.visit(g) {
+                    s.spawn(move |s| found.run(g, s));
+                }
+            }
+        });
+        drop(seen);
+        let reached: Vec<u32> = (0..n as u32)
+            .into_maybe_par_iter()
+            .filter(|&g| deps[g as usize].get().is_some())
+            .collect();
+        // Who reads each generator, numbered by generator read.
+        let count: Vec<AtomicU32> = (0..=n).map(|_| AtomicU32::new(0)).collect();
+        reached.as_slice().into_maybe_par_iter().for_each(|&g| {
+            for &d in deps[g as usize].get().unwrap().iter() {
+                count[d as usize + 1].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut start: Vec<u32> = count.into_iter().map(AtomicU32::into_inner).collect();
+        for i in 0..n {
+            start[i + 1] += start[i];
+        }
+        let cursor: Vec<AtomicU32> = start[..n].iter().map(|&c| AtomicU32::new(c)).collect();
+        let readers: Vec<AtomicU32> = (0..start[n]).map(|_| AtomicU32::new(0)).collect();
+        reached.as_slice().into_maybe_par_iter().for_each(|&g| {
+            for &d in deps[g as usize].get().unwrap().iter() {
+                let at = cursor[d as usize].fetch_add(1, Ordering::Relaxed);
+                readers[at as usize].store(g, Ordering::Relaxed);
+            }
+        });
+        drop(cursor);
+        let readers: Vec<u32> = readers.into_iter().map(AtomicU32::into_inner).collect();
+        let waiting: Vec<AtomicU32> = (0..n)
+            .map(|g| AtomicU32::new(deps[g].get().map_or(0, |d| d.len() as u32)))
+            .collect();
+        drop(deps);
+        drop(discovery);
+        let _run = tracing::info_span!("transfer").entered();
+        let ctx = Schedule {
+            model: self,
+            k,
+            memo,
+            start: &start,
+            readers: &readers,
+            waiting: &waiting,
+        };
+        let ctx = &ctx;
+        maybe_rayon::scope(|s| {
+            for &g in &reached {
+                if ctx.waiting[g as usize].load(Ordering::Relaxed) == 0 {
+                    s.spawn(move |s| ctx.run(g, s));
+                }
+            }
+        });
+    }
+
     /// $D_+ x$ for `x` of degree `d`.
     fn d_plus(&self, k: &Ktilde, x: &[Cell], d: i32) -> Vec<Cell> {
-        let mut y = k.apply_d(x, d);
+        let mut y = k.apply_d_once(x, d);
         for &(g, b) in x {
             y.extend(self.unit[g as usize].iter().map(|&j| (j, b)));
         }
@@ -376,14 +532,17 @@ impl Minimal {
     /// degree of $g$: $R(g) = \sum c\, T(g'')$ over the terms $c g''$ of $D_+ g$. $R$ is
     /// $A_\mathbb{C}$-linear, so each generator is reduced once however many paths reach it.
     fn transfer(&self, k: &Ktilde, memo: &Memo, g: u32) -> Arc<[Cell]> {
-        Arc::clone(memo.r[g as usize].get_or_init(|| self.compute_transfer(k, memo, g)))
+        Arc::clone(memo.r[g as usize].get_or_init(|| {
+            let _span = tracing::trace_span!("R").entered();
+            self.compute_transfer(k, memo, g)
+        }))
     }
 
     /// [`Self::transfer`] computed.
     fn compute_transfer(&self, k: &Ktilde, memo: &Memo, g: u32) -> Arc<[Cell]> {
         let deg = &k.lift.deg;
         let d = deg[g as usize];
-        let y = self.d_plus(k, &[(g, 0)], d);
+        let y = self.d_plus_of(k, memo, g);
         // By generator of M, its coefficient in the basis of its degree.
         let mut sum: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
         // The terms of D_+ g and of T come sorted, so those on one generator are a run.
