@@ -2532,8 +2532,9 @@ fn model_report(
         .filter(|&g| k.lift.deg[g] - k.level[g] <= max_n && k.level[g] <= max_h)
         .count();
     eprintln!(
-        "model: {} generators of {cells} cells through stem {max_n}, D_M {terms} terms, {:.1?}",
+        "model: {} generators of {cells} cells through stem {max_n} ({} reached), D_M {terms} terms, {:.1?}",
         m.len(),
+        m.reached,
         t0.elapsed()
     );
     let t1 = Instant::now();

@@ -1,6 +1,8 @@
 //! The minimal model of $\tilde K$: its unit entries cancelled by the perturbation lemma.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+use dashmap::DashMap;
 
 use maybe_rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -77,6 +79,8 @@ pub struct Minimal {
     /// The entries $\tau^e g'$, $e > 0$, of $D$ on each generator of $\tilde K$: what is left of
     /// $D_+$ on cochains.
     pub tau: Vec<Vec<u32>>,
+    /// The generators of $\tilde K$ whose $D$ the reduction read.
+    pub reached: usize,
     /// A generator of $\tilde K$ in the block of each generator of $M$, distinct for distinct
     /// generators: the free column its cycle is read from.
     pub cell: Vec<u32>,
@@ -301,17 +305,20 @@ impl Minimal {
             unit,
             tau,
             cell,
+            reached: 0,
         };
+        let memo = DashMap::default();
         out.d = (0..out.iota.len())
             .into_maybe_par_iter()
             .map(|m| {
                 if out.deg[m] - out.level[m] <= max_stem {
-                    out.reduced_d(k, m)
+                    out.reduced_d(k, &memo, m)
                 } else {
                     Vec::new()
                 }
             })
             .collect();
+        out.reached = memo.len();
         out
     }
 
@@ -334,18 +341,38 @@ impl Minimal {
         y
     }
 
-    /// $D_M$ on generator `m`.
-    fn reduced_d(&self, k: &Ktilde, m: usize) -> Vec<Cell> {
-        let d = self.deg[m];
-        let mut x: Vec<Cell> = self.iota[m].iter().map(|&g| (g, 0)).collect();
-        let mut acc = Vec::new();
-        while !x.is_empty() {
-            let y = self.d_plus(k, &x, d);
-            x = Self::apply(&self.h, &y);
-            acc.extend(y);
+    /// $D_M$ on generator `m`: $\sum_{g \in \iota(m)} R(g)$.
+    fn reduced_d(&self, k: &Ktilde, memo: &DashMap<u32, Arc<[Cell]>>, m: usize) -> Vec<Cell> {
+        let mut out: Vec<Cell> = (self.iota[m].iter())
+            .flat_map(|&g| self.transfer(k, memo, g).to_vec())
+            .collect();
+        normalize(&mut out);
+        out
+    }
+
+    /// $R(g) = p D_+ \sum_k (h D_+)^k g$ on a generator $g$ of $\tilde K$, an element of $M$ of the
+    /// degree of $g$, by $R(g) = p(D_+ g) + \sum b\, R(g')$ over the terms $b g'$ of $h D_+ g$:
+    /// $R$ is $A_\mathbb{C}$-linear, so each generator is reduced once however many paths reach
+    /// it.
+    fn transfer(&self, k: &Ktilde, memo: &DashMap<u32, Arc<[Cell]>>, g: u32) -> Arc<[Cell]> {
+        if let Some(v) = memo.get(&g) {
+            return Arc::clone(&v);
         }
-        normalize(&mut acc);
-        Self::apply(&self.p, &acc)
+        let deg = &k.lift.deg;
+        let d = deg[g as usize];
+        let y = self.d_plus(k, &[(g, 0)], d);
+        let mut out = Self::apply(&self.p, &y);
+        for (g2, b) in Self::apply(&self.h, &y) {
+            let bd = d - deg[g2 as usize];
+            for &(m, c) in self.transfer(k, memo, g2).iter() {
+                let cd = deg[g2 as usize] - self.deg[m as usize];
+                out.extend(k.ac.mul(bd, b, cd, c).iter().map(|&i| (m, i)));
+            }
+        }
+        normalize(&mut out);
+        let out: Arc<[Cell]> = out.into();
+        memo.insert(g, Arc::clone(&out));
+        out
     }
 
     /// The number of generators.
