@@ -1345,10 +1345,41 @@ impl LeanLift {
 /// for each such pair, allocated when the pair is first asked for.
 pub(crate) struct Slots<T> {
     bound: usize,
-    pairs: Vec<OnceLock<Box<[OnceLock<Box<[T]>>]>>>,
+    pairs: Vec<OnceLock<Box<[OnceLock<Short<T>>]>>>,
 }
 
-impl<T> Slots<T> {
+/// A short slice held in place, a longer one on the heap: most products and contractions have a
+/// term or two, and reading one in place saves following a pointer.
+enum Short<T> {
+    Inline(u8, [T; SHORT]),
+    Heap(Box<[T]>),
+}
+
+/// The longest slice a [`Short`] holds in place.
+const SHORT: usize = 3;
+
+impl<T: Copy + Default> Short<T> {
+    /// `v`, in place if it is short enough.
+    fn new(v: Box<[T]>) -> Self {
+        if v.len() <= SHORT {
+            let mut a = [T::default(); SHORT];
+            a[..v.len()].copy_from_slice(&v);
+            Self::Inline(v.len() as u8, a)
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    /// The slice held.
+    fn get(&self) -> &[T] {
+        match self {
+            Self::Inline(n, a) => &a[..*n as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl<T: Copy + Default> Slots<T> {
     /// No values yet, for degrees below `degrees` and numbers below `bound`.
     pub(crate) fn new(degrees: usize, bound: usize) -> Self {
         Self {
@@ -1367,7 +1398,7 @@ impl<T> Slots<T> {
     ) -> &[T] {
         let pair = self.pairs[d as usize * self.bound + i]
             .get_or_init(|| (0..len()).map(|_| OnceLock::new()).collect());
-        pair[at].get_or_init(make)
+        pair[at].get_or_init(|| Short::new(make())).get()
     }
 }
 
