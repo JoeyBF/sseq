@@ -83,34 +83,31 @@ pub struct Minimal {
 }
 
 impl Minimal {
-    /// The minimal model with $D_M$ on the generators of stem at most `max_stem` and level at
+    /// The minimal model of `k`, given the constant terms `delta` of its $D$ as `(g, g', e)` for
+    /// $\tau^e g'$ in $D g$, with $D_M$ on the generators of stem at most `max_stem` and level at
     /// most `max_level`; $D$ must be complete through stem `max_stem + 1` and level
     /// `max_level + 1`.
     ///
     /// The generators of stem `max_stem + 1` are those $D_M$ lands on; they carry no $D_M$.
-    pub fn new(lift: &LeanLift, k: &Ktilde, max_stem: i32, max_level: i32) -> Self {
-        let n_gens = lift.gens.len();
-        let deg = &lift.deg;
+    pub fn new(k: &Ktilde, delta: &[(u32, u32, u8)], max_stem: i32, max_level: i32) -> Self {
+        let n_gens = k.lift.gens.len();
+        let deg = &k.lift.deg;
         let stem = |g: usize| deg[g] - k.level[g];
-        let unit: Vec<Vec<u32>> = (0..n_gens)
-            .map(|g| {
-                let mut v: Vec<u32> = (lift.d[g].iter().flatten().chain(&lift.d0[g]))
-                    .filter(|&&(j, c, e)| deg[j as usize] == deg[g] && c == 0 && e == 0)
-                    .map(|&(j, _, _)| j)
-                    .collect();
-                normalize(&mut v);
-                v
-            })
-            .collect();
-        // The blocks of D_u: generators by (level, degree, weight), through stem max_stem + 1.
+        let (mut unit, mut tau): (Vec<Vec<u32>>, Vec<Vec<u32>>) =
+            (vec![Vec::new(); n_gens], vec![Vec::new(); n_gens]);
+        for &(g, j, e) in delta {
+            let to: &mut Vec<Vec<u32>> = if e == 0 { &mut unit } else { &mut tau };
+            to[g as usize].push(j);
+        }
+        unit.iter_mut().chain(&mut tau).for_each(normalize);
+        // The blocks of D_u: generators by (level, degree, weight), one stem and one level past
+        // those of the generators of M, which read the images out of them.
         let mut blocks: BTreeMap<(i32, i32, i32), Vec<u32>> = BTreeMap::new();
-        for g in 0..n_gens {
-            if stem(g) <= max_stem + 2 && k.level[g] <= max_level + 1 {
-                blocks
-                    .entry((k.level[g], deg[g], k.weight[g]))
-                    .or_default()
-                    .push(g as u32);
-            }
+        for g in (0..n_gens).filter(|&g| stem(g) <= max_stem + 2 && k.level[g] <= max_level + 1) {
+            blocks
+                .entry((k.level[g], deg[g], k.weight[g]))
+                .or_default()
+                .push(g as u32);
         }
         let pos: FxHashMap<u32, u32> = (blocks.values())
             .flat_map(|v| (0..).zip(v).map(|(i, &g)| (g, i)))
@@ -293,16 +290,6 @@ impl Minimal {
         let level: Vec<i32> = m_key.iter().map(|k| k.0).collect();
         let mdeg: Vec<i32> = m_key.iter().map(|k| k.1).collect();
         let weight: Vec<i32> = m_key.iter().map(|k| k.2).collect();
-        let tau: Vec<Vec<u32>> = (0..n_gens)
-            .map(|g| {
-                let mut v: Vec<u32> = (lift.d[g].iter().flatten().chain(&lift.d0[g]))
-                    .filter(|&&(j, c, e)| deg[j as usize] == deg[g] && c == 0 && e > 0)
-                    .map(|&(j, _, _)| j)
-                    .collect();
-                normalize(&mut v);
-                v
-            })
-            .collect();
         let mut out = Self {
             iota,
             level,
@@ -395,8 +382,8 @@ impl Minimal {
     }
 
     /// $M$ as a lift: each generator named by [`Self::cell`], $D_M$ in one part.
-    pub fn lean(&self, lift: &LeanLift, k: &Ktilde) -> LeanLift {
-        let gens: Vec<_> = self.cell.iter().map(|&c| lift.gens[c as usize]).collect();
+    pub fn lean(&self, k: &Ktilde) -> LeanLift {
+        let gens: Vec<_> = self.cell.iter().map(|&c| k.lift.gens[c as usize]).collect();
         let id = (0..).zip(&gens).map(|(i, g)| (*g, i)).collect();
         let d = (0..self.len())
             .map(|m| {
