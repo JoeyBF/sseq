@@ -576,6 +576,46 @@ impl<A: PairAlgebra> std::ops::Deref for HeldComposite<'_, A> {
 ///
 /// The λ part of $hd + \mathrm{stuff}$ is known as the intermediate data, and is what
 /// [`SecondaryLift::compute_intermediate`] returns.
+/// The Milnor-algebra homomorphisms [`crate::nassau::batch::apply_rows`] evaluates.
+#[cfg(feature = "gpu")]
+type MilnorHom = FreeModuleHomomorphism<FreeModule<algebra::MilnorAlgebra>>;
+
+/// Whether [`apply_hd_batched`] can evaluate `h`: a Milnor-algebra map at a prime and profile the
+/// batches support, with a GPU to run them on.
+fn hd_batchable<A: PairAlgebra>(h: &FreeModuleHomomorphism<FreeModule<A>>) -> bool {
+    #[cfg(feature = "gpu")]
+    if let Some(h) = (h as &dyn std::any::Any).downcast_ref::<MilnorHom>() {
+        return algebra::milnor_algebra::batch::gpu_available()
+            && algebra::milnor_algebra::batch::batch_applicable(&h.target().algebra());
+    }
+    let _ = h;
+    false
+}
+
+/// Add `h(d(g_i))` into `rows[i]` for the generators `g_i` of degree `t` of `d`'s source, in one
+/// batch of Milnor products. Only called when [`hd_batchable`] holds for `h`.
+fn apply_hd_batched<A: PairAlgebra>(
+    h: &FreeModuleHomomorphism<FreeModule<A>>,
+    d: &FreeModuleHomomorphism<FreeModule<A>>,
+    t: i32,
+    rows: &mut [FpVector],
+) {
+    #[cfg(feature = "gpu")]
+    {
+        let any = |x| x as &dyn std::any::Any;
+        let h = any(h).downcast_ref::<MilnorHom>().expect("hd_batchable");
+        let d = any(d).downcast_ref::<MilnorHom>().expect("hd_batchable");
+        let outputs: Vec<_> = (0..rows.len()).map(|i| d.output(t, i)).collect();
+        let inputs: Vec<FpSlice> = outputs.iter().map(|o| o.as_slice()).collect();
+        crate::nassau::batch::apply_rows(h, t, &inputs, rows);
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (h, d, t, rows);
+        unreachable!("hd_batchable is false without the gpu feature");
+    }
+}
+
 pub trait SecondaryLift: Sync + Sized {
     type Algebra: PairAlgebra;
     type Source: FreeChainComplex<Algebra = Self::Algebra>;
@@ -806,13 +846,17 @@ pub trait SecondaryLift: Sync + Sized {
             );
         }
 
+        // h_{s-1} d g is added to every intermediate, in one batch where the GPU can take it.
+        let add_hd = b.s() > shift.s() + 1;
+        let batched = add_hd && hd_batchable(&self.homotopies()[b.s() - 1].homotopies);
+
         let tracing_span = tracing::Span::current();
         let get_intermediate = |i| {
             let _tracing_guard = tracing_span.enter();
 
             let g = BidegreeGenerator::new(b, i);
             let mut v = self.get_intermediate(g);
-            if g.s() > shift.s() + 1 {
+            if add_hd && !batched {
                 self.homotopies()[g.s() - 1].homotopies.apply(
                     v.as_slice_mut(),
                     1,
@@ -823,8 +867,16 @@ pub trait SecondaryLift: Sync + Sized {
             v
         };
 
-        let intermediates: Vec<FpVector> =
+        let mut intermediates: Vec<FpVector> =
             crate::utils::parallel::guarded_map(num_gens, get_intermediate);
+        if batched {
+            apply_hd_batched(
+                &self.homotopies()[b.s() - 1].homotopies,
+                &*d,
+                b.t(),
+                &mut intermediates,
+            );
+        }
 
         // The lift-validity check consumes the intermediates as they are *before* the solve, but
         // the batched driver moves them out to lift, so keep a copy where that check runs.

@@ -28,7 +28,7 @@ use once::OnceBiVec;
 use sseq::coordinates::{Bidegree, BidegreeGenerator};
 
 #[cfg(feature = "gpu")]
-mod batch;
+pub(crate) mod batch;
 
 use crate::{
     chain_complex::{AugmentedChainComplex, ChainComplex, FiniteChainComplex, FreeChainComplex},

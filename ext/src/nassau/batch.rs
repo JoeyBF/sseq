@@ -209,6 +209,121 @@ fn extract(
     (products, row)
 }
 
+/// Add `hom` applied to `inputs[r]`, an element of its source in `degree`, into `results[r]` for
+/// every `r`, evaluating the Milnor products in batches with [`multiply_batch`].
+///
+/// This is [`ModuleHomomorphism::apply`] with coefficient 1, row by row; the basis elements with
+/// `R = 0` are applied on the CPU. The algebra must satisfy [`batch_applicable`].
+pub(crate) fn apply_rows(
+    hom: &Differential,
+    degree: i32,
+    inputs: &[fp::vector::FpSlice],
+    results: &mut [FpVector],
+) {
+    assert_eq!(inputs.len(), results.len());
+    let target_dim = hom.target().dimension(degree - hom.degree_shift());
+    if target_dim == 0 || inputs.is_empty() {
+        return;
+    }
+    let algebra = hom.target().algebra();
+    algebra.compute_seqno_tables(degree - hom.degree_shift());
+    let row_bytes = target_dim.div_ceil(32) * size_of::<u32>();
+    let mut scratch = FpVector::new(hom.prime(), target_dim);
+    let mut buf = vec![0u8; target_dim.div_ceil(64) * size_of::<u64>()];
+    let mut start = 0;
+    while start < inputs.len() {
+        let (products, end) = extract_rows(hom, degree, inputs, start, results, row_bytes);
+        if !products.is_empty() {
+            let out = multiply_batch(&algebra, target_dim, None, end - start, &products);
+            for (row, limbs) in out.iter_rows().enumerate() {
+                read_row(&mut buf, limbs, target_dim);
+                scratch
+                    .update_from_bytes(&mut &buf[..])
+                    .expect("the buffer holds exactly the vector's limbs");
+                results[start + row].add(&scratch, 1);
+            }
+        }
+        start = end;
+    }
+}
+
+/// The products of [`apply_rows`] for the rows from `start` on, until a chunk is full, with row
+/// indices relative to `start`; the basis elements with `R = 0` are applied into `results`
+/// directly. Returns the products and the end of the chunk.
+fn extract_rows(
+    hom: &Differential,
+    degree: i32,
+    inputs: &[fp::vector::FpSlice],
+    start: usize,
+    results: &mut [FpVector],
+    row_bytes: usize,
+) -> (Vec<BatchProduct>, usize) {
+    let source = hom.source();
+    let target = hom.target();
+    let shift = hom.degree_shift();
+    let mut products = Vec::new();
+    // As in `extract`: the value on one generator restricted to one target generator block.
+    let mut lists: HashMap<(i32, usize, usize), Option<Terms>> = HashMap::new();
+    let mut list_bytes = 0;
+
+    let mut row = start;
+    while row < inputs.len() {
+        let r = row;
+        row += 1;
+        for (i, _) in inputs[r].iter_nonzero() {
+            let op_gen = source.index_to_op_gen(degree, i);
+            if op_gen.generator_degree < hom.min_degree() {
+                continue;
+            }
+            if op_gen.operation_degree == 0 {
+                hom.apply_to_basis_element(results[r].as_slice_mut(), 1, degree, i);
+                continue;
+            }
+            let output = hom.output(op_gen.generator_degree, op_gen.generator_index);
+            let input_degree = op_gen.generator_degree - shift;
+            for block in
+                target.iter_gen_offsets([input_degree, input_degree + op_gen.operation_degree])
+            {
+                let [input_start, output_start] = block.start;
+                if input_start >= output.len() {
+                    break;
+                }
+                let key = (op_gen.generator_degree, op_gen.generator_index, input_start);
+                let terms = lists
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let s = output.as_slice().restrict(input_start, block.end[0]);
+                        list_bytes += 64;
+                        (!s.is_zero()).then(|| {
+                            let t: Arc<[usize]> = s.iter_nonzero().map(|(i, _)| i).collect();
+                            list_bytes += size_of_val(&*t);
+                            Terms::from(t)
+                        })
+                    })
+                    .clone();
+                let Some(term_indices) = terms else {
+                    continue;
+                };
+                products.push(BatchProduct {
+                    r_degree: op_gen.operation_degree,
+                    r_idx: narrow(op_gen.operation_index),
+                    s_degree: input_degree - block.gen_deg,
+                    term_indices,
+                    row: narrow(r - start),
+                    out_offset: narrow(output_start),
+                });
+            }
+        }
+        // Whole rows per chunk: a row's products go in one batch.
+        if products.len() * size_of::<BatchProduct>() + list_bytes >= CHUNK_BYTES
+            || (row - start) * row_bytes >= CHUNK_BYTES
+        {
+            break;
+        }
+    }
+    (products, row)
+}
+
 #[cfg(test)]
 mod tests {
     use algebra::milnor_algebra::batch::{gpu_failures, gpu_launches};
