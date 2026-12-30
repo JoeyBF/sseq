@@ -1,8 +1,9 @@
 //! The minimal model of $\tilde K$: its unit entries cancelled by the perturbation lemma.
 
-use std::{collections::BTreeMap, sync::Arc};
-
-use dashmap::DashMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 use maybe_rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -49,6 +50,24 @@ fn xor(v: &mut [u64], w: &[u64]) {
 /// The set bits of `v`.
 fn ones(v: &[u64]) -> impl Iterator<Item = usize> + '_ {
     (0..v.len() * 64).filter(|&i| bit(v, i))
+}
+
+/// The values of [`Minimal::transfer`] and [`Minimal::target`], by generator of $\tilde K$, each
+/// computed once: a thread asking for one in progress waits for it.
+struct Memo {
+    r: Vec<OnceLock<Arc<[Cell]>>>,
+    t: Vec<OnceLock<Arc<[Cell]>>>,
+}
+
+impl Memo {
+    /// Nothing computed yet, for `n` generators.
+    fn new(n: usize) -> Self {
+        let empty = || (0..n).map(|_| OnceLock::new()).collect();
+        Self {
+            r: empty(),
+            t: empty(),
+        }
+    }
 }
 
 /// The minimal model $M$ of $\tilde K$ and the retraction relating them.
@@ -118,6 +137,9 @@ impl Minimal {
             .collect();
         // Column reduction of D_u out of each block: by block, the reduced images (fully
         // reduced, by lowest row) with their preimages, and the kernel vectors by free column.
+        // Blocks are in the order of the generators, so a pivot row is the last of its block,
+        // one of largest classical filtration `a`: the zig-zags that start from its preimage
+        // under h are the shortest of the orders tried.
         struct Reduced {
             pivots: Vec<(usize, Vec<u64>, Vec<u64>)>,
             kernel: Vec<(usize, Vec<u64>)>,
@@ -307,7 +329,7 @@ impl Minimal {
             cell,
             reached: 0,
         };
-        let memo = DashMap::default();
+        let memo = Memo::new(n_gens);
         out.d = (0..out.iota.len())
             .into_maybe_par_iter()
             .map(|m| {
@@ -318,7 +340,7 @@ impl Minimal {
                 }
             })
             .collect();
-        out.reached = memo.len();
+        out.reached = memo.r.iter().filter(|v| v.get().is_some()).count();
         out
     }
 
@@ -332,17 +354,8 @@ impl Minimal {
         y
     }
 
-    /// `map` on each generator of the cells of `x`.
-    fn apply(map: &[Vec<u32>], x: &[Cell]) -> Vec<Cell> {
-        let mut y: Vec<Cell> = (x.iter())
-            .flat_map(|&(g, b)| map[g as usize].iter().map(move |&j| (j, b)))
-            .collect();
-        normalize(&mut y);
-        y
-    }
-
     /// $D_M$ on generator `m`: $\sum_{g \in \iota(m)} R(g)$.
-    fn reduced_d(&self, k: &Ktilde, memo: &DashMap<u32, Arc<[Cell]>>, m: usize) -> Vec<Cell> {
+    fn reduced_d(&self, k: &Ktilde, memo: &Memo, m: usize) -> Vec<Cell> {
         let mut out: Vec<Cell> = (self.iota[m].iter())
             .flat_map(|&g| self.transfer(k, memo, g).to_vec())
             .collect();
@@ -351,45 +364,63 @@ impl Minimal {
     }
 
     /// $R(g) = p D_+ \sum_k (h D_+)^k g$ on a generator $g$ of $\tilde K$, an element of $M$ of the
-    /// degree of $g$, by $R(g) = p(D_+ g) + \sum b\, R(g')$ over the terms $b g'$ of $h D_+ g$:
-    /// $R$ is $A_\mathbb{C}$-linear, so each generator is reduced once however many paths reach
-    /// it.
-    fn transfer(&self, k: &Ktilde, memo: &DashMap<u32, Arc<[Cell]>>, g: u32) -> Arc<[Cell]> {
-        if let Some(v) = memo.get(&g) {
-            return Arc::clone(&v);
-        }
+    /// degree of $g$: $R(g) = \sum c\, T(g'')$ over the terms $c g''$ of $D_+ g$. $R$ is
+    /// $A_\mathbb{C}$-linear, so each generator is reduced once however many paths reach it.
+    fn transfer(&self, k: &Ktilde, memo: &Memo, g: u32) -> Arc<[Cell]> {
+        Arc::clone(memo.r[g as usize].get_or_init(|| self.compute_transfer(k, memo, g)))
+    }
+
+    /// [`Self::transfer`] computed.
+    fn compute_transfer(&self, k: &Ktilde, memo: &Memo, g: u32) -> Arc<[Cell]> {
         let deg = &k.lift.deg;
         let d = deg[g as usize];
         let y = self.d_plus(k, &[(g, 0)], d);
         // By generator of M, its coefficient in the basis of its degree.
         let mut sum: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
-        let mut add = |m: u32, idx: &[u32]| {
-            let len = k.ac.dim(d - self.deg[m as usize]).div_ceil(64);
-            let v = sum.entry(m).or_insert_with(|| vec![0; len]);
-            idx.iter().for_each(|&i| flip(v, i as usize));
-        };
-        for (m, b) in Self::apply(&self.p, &y) {
-            add(m, &[b]);
-        }
-        for (g2, b) in Self::apply(&self.h, &y) {
-            let bd = d - deg[g2 as usize];
-            for &(m, c) in self.transfer(k, memo, g2).iter() {
-                let cd = deg[g2 as usize] - self.deg[m as usize];
-                add(m, k.ac.mul(bd, b, cd, c));
+        // The terms of D_+ g and of T come sorted, so those on one generator are a run.
+        for run in y.chunk_by(|x, y| x.0 == y.0) {
+            let g2 = run[0].0;
+            let cd = d - deg[g2 as usize];
+            let t = self.target(k, memo, g2);
+            for terms in t.chunk_by(|x, y| x.0 == y.0) {
+                let m = terms[0].0;
+                let ed = deg[g2 as usize] - self.deg[m as usize];
+                let len = k.ac.dim(d - self.deg[m as usize]).div_ceil(64);
+                let v = sum.entry(m).or_insert_with(|| vec![0; len]);
+                for &(_, c) in run {
+                    for &(_, e) in terms {
+                        k.ac.mul(cd, c, ed, e)
+                            .iter()
+                            .for_each(|&i| flip(v, i as usize));
+                    }
+                }
             }
         }
-        let mut out: Vec<Cell> = (sum.into_iter())
-            .flat_map(|(m, v)| {
-                (0..v.len() * 64)
-                    .filter(move |&i| bit(&v, i))
-                    .map(move |i| (m, i as u32))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut out: Vec<Cell> = Vec::new();
+        for (m, v) in sum {
+            for (w, &word) in v.iter().enumerate() {
+                let mut x = word;
+                while x != 0 {
+                    out.push((m, (64 * w) as u32 + x.trailing_zeros()));
+                    x &= x - 1;
+                }
+            }
+        }
         out.sort_unstable();
-        let out: Arc<[Cell]> = out.into();
-        memo.insert(g, Arc::clone(&out));
-        out
+        out.into()
+    }
+
+    /// $T(g) = p(g) + \sum_{g' \in h(g)} R(g')$, what a term $c g$ of $D_+$ contributes $c$
+    /// times.
+    fn target(&self, k: &Ktilde, memo: &Memo, g: u32) -> Arc<[Cell]> {
+        Arc::clone(memo.t[g as usize].get_or_init(|| {
+            let mut out: Vec<Cell> = self.p[g as usize].iter().map(|&m| (m, 0)).collect();
+            for &g2 in &self.h[g as usize] {
+                out.extend_from_slice(&self.transfer(k, memo, g2));
+            }
+            normalize(&mut out);
+            out.into()
+        }))
     }
 
     /// The number of generators.
