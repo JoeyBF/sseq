@@ -361,15 +361,32 @@ impl Minimal {
         let deg = &k.lift.deg;
         let d = deg[g as usize];
         let y = self.d_plus(k, &[(g, 0)], d);
-        let mut out = Self::apply(&self.p, &y);
+        // By generator of M, its coefficient in the basis of its degree.
+        let mut sum: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
+        let mut add = |m: u32, idx: &[u32]| {
+            let len = k.ac.dim(d - self.deg[m as usize]).div_ceil(64);
+            let v = sum.entry(m).or_insert_with(|| vec![0; len]);
+            idx.iter().for_each(|&i| flip(v, i as usize));
+        };
+        for (m, b) in Self::apply(&self.p, &y) {
+            add(m, &[b]);
+        }
         for (g2, b) in Self::apply(&self.h, &y) {
             let bd = d - deg[g2 as usize];
             for &(m, c) in self.transfer(k, memo, g2).iter() {
                 let cd = deg[g2 as usize] - self.deg[m as usize];
-                out.extend(k.ac.mul(bd, b, cd, c).iter().map(|&i| (m, i)));
+                add(m, k.ac.mul(bd, b, cd, c));
             }
         }
-        normalize(&mut out);
+        let mut out: Vec<Cell> = (sum.into_iter())
+            .flat_map(|(m, v)| {
+                (0..v.len() * 64)
+                    .filter(move |&i| bit(&v, i))
+                    .map(move |i| (m, i as u32))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort_unstable();
         let out: Arc<[Cell]> = out.into();
         memo.insert(g, Arc::clone(&out));
         out
