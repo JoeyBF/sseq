@@ -919,14 +919,10 @@ fn main() -> anyhow::Result<()> {
                 by_a.entry(x.0).or_default().push(x);
             }
             let t = Instant::now();
-            if std::env::var("LEVELS").is_ok() {
-                for v in by_a.values() {
-                    v.as_slice().into_maybe_par_iter().for_each(|&x| {
-                        sums(&c, &bb, &memo, x);
-                    });
-                }
-            } else {
-                xs.as_slice()
+            // One filtration at a time: the sums of a generator read only those below it, which
+            // are then all there, so no two threads build the same one.
+            for v in by_a.values() {
+                v.as_slice()
                     .into_maybe_par_iter()
                     .with_max_len(1)
                     .for_each(|&x| {
@@ -1110,7 +1106,15 @@ fn main() -> anyhow::Result<()> {
         for &gi in gens {
             by_k.entry(lean.gens[gi].2).or_default().push(gi);
         }
-        let mut tasks: Vec<(L, Vec<usize>)> = by_k.into_iter().collect();
+        // Tasks of at most a share of the cells each, so that a few large gamma_K (all of them
+        // gamma_0 for the generators with K = 0) still spread over the threads.
+        let share = gens
+            .len()
+            .div_ceil(4 * maybe_rayon::current_num_threads())
+            .max(1);
+        let mut tasks: Vec<(L, Vec<usize>)> = (by_k.into_iter())
+            .flat_map(|(k, v)| v.chunks(share).map(|c| (k, c.to_vec())).collect::<Vec<_>>())
+            .collect();
         // The largest first, for the balance.
         tasks.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v.len()));
         let done: Vec<Vec<(usize, Vec<(u32, u16, u8)>)>> = tasks

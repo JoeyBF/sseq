@@ -66,6 +66,11 @@ where
     rayon::join(oper_a, oper_b)
 }
 
+/// The number of threads of the pool the caller runs in.
+pub fn current_num_threads() -> usize {
+    rayon::current_num_threads()
+}
+
 pub type Scope<'scope> = rayon::Scope<'scope>;
 
 pub fn scope<'scope, OP, R>(op: OP) -> R
