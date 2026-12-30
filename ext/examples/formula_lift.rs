@@ -2525,17 +2525,18 @@ fn model_report(
     ext: &TauExt,
     (max_n, max_h, max_t): (i32, i32, i32),
 ) -> anyhow::Result<()> {
-    let t0 = Instant::now();
+    let (t0, c0) = (Instant::now(), cpu_seconds());
     let m = ext::motivic_minimal::Minimal::new(k, delta, max_n, max_h);
     let terms: usize = m.d.iter().map(Vec::len).sum();
     let cells = (0..k.lift.gens.len())
         .filter(|&g| k.lift.deg[g] - k.level[g] <= max_n && k.level[g] <= max_h)
         .count();
     eprintln!(
-        "model: {} generators of {cells} cells through stem {max_n} ({} reached), D_M {terms} terms, {:.1?}",
+        "model: {} generators of {cells} cells through stem {max_n} ({} reached), D_M {terms} terms, {:.1?}, {:.0} s of CPU",
         m.len(),
         m.reached,
-        t0.elapsed()
+        t0.elapsed(),
+        cpu_seconds() - c0
     );
     let t1 = Instant::now();
     let bad = m.check(k, max_n);
@@ -2704,4 +2705,17 @@ fn model_report(
         sizes.last().copied().unwrap_or(0)
     );
     Ok(())
+}
+
+/// The CPU time of the process so far, user and system, in seconds.
+fn cpu_seconds() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The numeric fields after the command name (in parentheses) and the state: utime and stime
+    // are the 11th and 12th of them, in ticks of a hundredth of a second.
+    let rest = stat.rsplit(')').next().unwrap_or("");
+    let f: Vec<f64> = rest
+        .split_whitespace()
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    (f.get(10).copied().unwrap_or(0.0) + f.get(11).copied().unwrap_or(0.0)) / 100.0
 }

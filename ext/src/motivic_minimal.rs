@@ -212,16 +212,11 @@ impl Minimal {
             }
         }
         // The homology: the kernel modulo the images from the block above, in the coordinates
-        // of the free columns; p on each generator through those coordinates.
-        let mut iota = Vec::new();
-        let mut m_key = Vec::new();
-        let mut cell = Vec::new();
-        let mut p: Vec<Vec<u32>> = vec![Vec::new(); n_gens];
-        for key in &keys {
+        // of the free columns; p on each generator through those coordinates. By block: the
+        // cycles of its generators of M with the cell naming each, and p on each of its
+        // generators of K as positions in that list.
+        let homology = |key: &(i32, i32, i32)| -> (Vec<(Vec<u32>, u32)>, Vec<(u32, Vec<u32>)>) {
             let gens = &blocks[key];
-            if key.1 - key.0 > max_stem + 1 || key.0 > max_level {
-                continue;
-            }
             let r = &reduced[key];
             let free: Vec<usize> = r.kernel.iter().map(|(i, _)| *i).collect();
             let free_at: FxHashMap<usize, usize> =
@@ -239,7 +234,7 @@ impl Minimal {
             // Images from above in free coordinates, fully reduced by lowest entry.
             let mut img: Vec<(usize, Vec<u64>)> = Vec::new();
             if let Some(above) = reduced.get(&(key.0 + 1, key.1, key.2)) {
-                let mut by_low: Vec<(usize, Vec<u64>)> = Vec::new();
+                let mut by_low: FxHashMap<usize, Vec<u64>> = FxHashMap::default();
                 for (_, c, _) in &above.pivots {
                     let mut v = to_free(c);
                     loop {
@@ -247,15 +242,16 @@ impl Minimal {
                             panic!("{key:?}: an image of D_u is not a cycle");
                         };
                         let low = 64 * w + v[w].ilog2() as usize;
-                        match by_low.iter().find(|(l, _)| *l == low) {
-                            Some((_, u)) => xor(&mut v, &u.clone()),
+                        match by_low.get(&low) {
+                            Some(u) => xor(&mut v, u),
                             None => {
-                                by_low.push((low, v));
+                                by_low.insert(low, v);
                                 break;
                             }
                         }
                     }
                 }
+                let mut by_low: Vec<(usize, Vec<u64>)> = by_low.into_iter().collect();
                 by_low.sort_by_key(|(l, _)| *l);
                 for (low, mut v) in by_low {
                     for (l, u) in img.iter().rev() {
@@ -268,49 +264,62 @@ impl Minimal {
             }
             let hit: FxHashMap<usize, usize> =
                 img.iter().enumerate().map(|(a, (l, _))| (*l, a)).collect();
-            let first = iota.len() as u32;
+            let mut cycles = Vec::new();
             let mut m_of_free = vec![u32::MAX; free.len()];
-            for (a, (_, z)) in r.kernel.iter().enumerate() {
+            for (a, (i, z)) in r.kernel.iter().enumerate() {
                 if !hit.contains_key(&a) {
-                    m_of_free[a] = iota.len() as u32;
-                    iota.push(ones(z).map(|i| gens[i]).collect::<Vec<u32>>());
-                    m_key.push(*key);
-                    cell.push(gens[r.kernel[a].0]);
+                    m_of_free[a] = cycles.len() as u32;
+                    cycles.push((ones(z).map(|i| gens[i]).collect::<Vec<u32>>(), gens[*i]));
                 }
-            }
-            if iota.len() as u32 == first && gens.is_empty() {
-                continue;
             }
             // p(e_g): remove the preimages of the pivots g hits, read the free coordinates,
             // reduce by the images from above.
-            let below = blocks.get(&(key.0 - 1, key.1, key.2));
-            let row_of: FxHashMap<usize, usize> = r
-                .pivots
-                .iter()
-                .enumerate()
+            let row_of: FxHashMap<usize, usize> = (r.pivots.iter().enumerate())
                 .map(|(a, (l, _, _))| (*l, a))
                 .collect();
             let cwords = gens.len().div_ceil(64).max(1);
-            for (i, &g) in gens.iter().enumerate() {
-                let mut v = vec![0u64; cwords];
-                flip(&mut v, i);
-                if let Some(below) = below {
-                    let bpos: FxHashMap<u32, usize> =
-                        below.iter().enumerate().map(|(a, &x)| (x, a)).collect();
+            let ps = (gens.iter().enumerate())
+                .map(|(i, &g)| {
+                    let mut v = vec![0u64; cwords];
+                    flip(&mut v, i);
                     for &j in &unit[g as usize] {
-                        if let Some(a) = bpos.get(&j).and_then(|r| row_of.get(r)) {
-                            xor(&mut v, &r.pivots[*a].2);
+                        let at = pos.get(&j).and_then(|&r| row_of.get(&(r as usize)));
+                        if let Some(&a) = at {
+                            xor(&mut v, &r.pivots[a].2);
                         }
                     }
-                }
-                let mut f = to_free(&v);
-                for (l, u) in &img {
-                    if bit(&f, *l) {
-                        xor(&mut f, u);
+                    let mut f = to_free(&v);
+                    for (l, u) in &img {
+                        if bit(&f, *l) {
+                            xor(&mut f, u);
+                        }
                     }
-                }
-                p[g as usize] = ones(&f).map(|a| m_of_free[a]).collect();
-                debug_assert!(p[g as usize].iter().all(|&m| m != u32::MAX));
+                    (g, ones(&f).map(|a| m_of_free[a]).collect())
+                })
+                .collect();
+            (cycles, ps)
+        };
+        let kept: Vec<(i32, i32, i32)> = (keys.iter().copied())
+            .filter(|key| key.1 - key.0 <= max_stem + 1 && key.0 <= max_level)
+            .collect();
+        let found: Vec<_> = kept
+            .clone()
+            .into_maybe_par_iter()
+            .map(|key| homology(&key))
+            .collect();
+        let mut iota = Vec::new();
+        let mut m_key = Vec::new();
+        let mut cell = Vec::new();
+        let mut p: Vec<Vec<u32>> = vec![Vec::new(); n_gens];
+        for (key, (cycles, ps)) in kept.iter().zip(found) {
+            let first = iota.len() as u32;
+            for (z, c) in cycles {
+                iota.push(z);
+                m_key.push(*key);
+                cell.push(c);
+            }
+            for (g, ms) in ps {
+                p[g as usize] = ms.into_iter().map(|m| first + m).collect();
             }
         }
         let level: Vec<i32> = m_key.iter().map(|k| k.0).collect();
