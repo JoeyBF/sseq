@@ -2668,6 +2668,33 @@ fn model_report(
             t2.elapsed()
         );
     }
+    // RING=1: Lin's ring on M, in the classes of M.
+    if std::env::var("RING").is_ok() {
+        let mlean = m.lean(k);
+        let mext = TauExt::new(&mlean, max_h);
+        let km = Ktilde::new(&mlean, max_t, max_n);
+        let t3 = Instant::now();
+        let range = ext::ext_algebra::lin::LinRange {
+            min_n: 0,
+            max_n,
+            max_s: max_n + 1,
+        };
+        let mut ring = ext::ext_algebra::lin::Lin::ring(motivic_products::LiftedProducts::new(
+            &km, &mext, range,
+        ));
+        ring.extend(range, None)?;
+        let indecomposables = ring.gens.iter().filter(|g| g.s() > 0).count();
+        let mut by_stem: BTreeMap<i32, usize> = BTreeMap::new();
+        for g in ring.gens.iter().filter(|g| g.s() > 0) {
+            *by_stem.entry(g.n()).or_default() += 1;
+        }
+        eprintln!("indecomposables by stem: {by_stem:?}");
+        eprintln!(
+            "ring on M: {indecomposables} indecomposables, {} chain maps, {:.1?}",
+            ring.maps(),
+            t3.elapsed()
+        );
+    }
     let mut sizes: Vec<usize> = m.d.iter().map(Vec::len).collect();
     sizes.sort_unstable();
     eprintln!(
