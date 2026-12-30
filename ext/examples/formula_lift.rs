@@ -547,6 +547,7 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
     if let Some(v) = memo.get(&x) {
         return Arc::clone(&v);
     }
+    let _span = tracing::trace_span!("sums", a = x.0).entered();
     let (a, z) = x;
     let started = Instant::now();
     let mut serial = std::time::Duration::ZERO;
@@ -644,6 +645,7 @@ where
 const SAVE_CHUNKS: usize = 64;
 
 fn main() -> anyhow::Result<()> {
+    ext::utils::init_logging()?;
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(&args[1]);
     let max_n: i32 = args[2].parse()?;
@@ -1123,6 +1125,7 @@ fn main() -> anyhow::Result<()> {
             .map(|(k, cells)| {
                 // By the number of (b2, l), the numbered K' in chi(P(b2)) gamma_K gamma_l, valid
                 // for the entries with this task's stamp.
+                let _span = tracing::trace_span!("cells", n = cells.len()).entered();
                 let task = stamp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut table = ACT_TABLE.take();
                 if table.0.len() < n_ops {
@@ -2530,7 +2533,9 @@ fn model_report(
     (max_n, max_h, max_t): (i32, i32, i32),
 ) -> anyhow::Result<()> {
     let (t0, c0) = (Instant::now(), cpu_seconds());
-    let m = ext::motivic_minimal::Minimal::new(k, delta, max_n, max_h);
+    let m = tracing::info_span!("model")
+        .in_scope(|| ext::motivic_minimal::Minimal::new(k, delta, max_n, max_h));
+    ext::utils::finish_tracing();
     let terms: usize = m.d.iter().map(Vec::len).sum();
     let cells = (0..k.lift.gens.len())
         .filter(|&g| k.lift.deg[g] - k.level[g] <= max_n && k.level[g] <= max_h)

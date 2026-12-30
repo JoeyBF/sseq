@@ -652,13 +652,54 @@ mod logging {
                 .with_writer(std::sync::Mutex::new(file))
                 .with_filter(Targets::new().with_target("ext::lift::steps", tracing::Level::INFO))
         });
-        tracing_subscriber::registry().with(stderr).with(steps)
+        tracing_subscriber::registry()
+            .with(stderr)
+            .with(steps)
+            .with(chrome_layer())
+    }
+
+    /// The flush guard of the Chrome trace, dropped by [`finish_tracing`].
+    #[cfg(feature = "chrome-trace")]
+    static CHROME_GUARD: std::sync::Mutex<Option<tracing_chrome::FlushGuard>> =
+        std::sync::Mutex::new(None);
+
+    /// With `EXT_CHROME_TRACE=<file>`, a layer writing every span to that file as a Chrome trace,
+    /// one track per thread.
+    #[cfg(feature = "chrome-trace")]
+    fn chrome_layer<S>() -> Option<tracing_chrome::ChromeLayer<S>>
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync,
+    {
+        let path = std::env::var_os("EXT_CHROME_TRACE")?;
+        let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
+            .file(path)
+            .include_args(true)
+            .build();
+        *CHROME_GUARD.lock().unwrap() = Some(guard);
+        Some(layer)
+    }
+
+    /// No Chrome trace without the `chrome-trace` feature.
+    #[cfg(all(feature = "logging", not(feature = "chrome-trace")))]
+    fn chrome_layer() -> Option<tracing_subscriber::layer::Identity> {
+        None
+    }
+
+    /// Writes out the Chrome trace, if one is being recorded; spans closing later are lost.
+    #[cfg(feature = "logging")]
+    pub fn finish_tracing() {
+        #[cfg(feature = "chrome-trace")]
+        drop(CHROME_GUARD.lock().unwrap().take());
     }
 
     #[cfg(not(feature = "logging"))]
     pub fn ext_tracing_subscriber() -> impl tracing::Subscriber {
         tracing::subscriber::NoSubscriber::new()
     }
+
+    /// Nothing to write out without the `logging` feature.
+    #[cfg(not(feature = "logging"))]
+    pub fn finish_tracing() {}
 
     pub fn init_logging() -> anyhow::Result<()> {
         tracing::subscriber::set_global_default(ext_tracing_subscriber())?;
@@ -668,7 +709,7 @@ mod logging {
     }
 }
 
-pub use logging::{LogWriter, ext_tracing_subscriber, init_logging};
+pub use logging::{LogWriter, ext_tracing_subscriber, finish_tracing, init_logging};
 
 pub(crate) mod parallel {
 

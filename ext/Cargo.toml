@@ -38,6 +38,7 @@ rustc-hash = "2.1.1"
 serde_json = { version = "1.0.141", features = ["preserve_order"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+tracing-chrome = { version = "0.7.2", optional = true }
 
 zstd = { version = "0.13.3", optional = true }
 
@@ -78,6 +79,8 @@ concurrent = [
 ]
 odd-primes = ["fp/odd-primes", "algebra/odd-primes", "sseq/odd-primes"]
 logging = []
+# With EXT_CHROME_TRACE=<file>, every span written to <file> as a Chrome trace (Perfetto).
+chrome-trace = ["logging", "dep:tracing-chrome"]
 nassau = []
 # jemalloc with heap profiling, for _RJEM_MALLOC_CONF=prof:true,...
 heapprof = ["dep:tikv-jemallocator"]
