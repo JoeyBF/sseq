@@ -121,8 +121,9 @@ struct Split {
     td: i32,
 }
 
-/// The largest number of entries a memo of one thread holds before it is cleared.
-const LOCAL_LIMIT: usize = 1 << 21;
+/// The largest number of entries a memo of one thread holds before it is cleared: larger keeps
+/// more hits, against memory held by every thread for the rest of the run.
+const LOCAL_LIMIT: usize = 1 << 16;
 
 /// A memo private to a thread, keyed by the [`SplitTable::id`] of its owner, so that a hit takes
 /// no lock and no atomic: the shared memos behind it are read by every thread at once.
