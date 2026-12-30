@@ -1,0 +1,472 @@
+//! The minimal model of $\tilde K$: its unit entries cancelled by the perturbation lemma.
+
+use std::collections::BTreeMap;
+
+use maybe_rayon::prelude::*;
+use rustc_hash::FxHashMap;
+
+use crate::{
+    koszul_lift::LeanLift,
+    motivic_products::{Cell, Ktilde},
+};
+
+/// Sorts `v` and cancels equal entries in pairs.
+fn normalize<T: Ord + Copy>(v: &mut Vec<T>) {
+    v.sort_unstable();
+    let mut out = 0;
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j < v.len() && v[j] == v[i] {
+            j += 1;
+        }
+        if (j - i) % 2 == 1 {
+            v[out] = v[i];
+            out += 1;
+        }
+        i = j;
+    }
+    v.truncate(out);
+}
+
+/// Flips bit `i` of `v`.
+fn flip(v: &mut [u64], i: usize) {
+    v[i / 64] ^= 1 << (i % 64);
+}
+
+/// Bit `i` of `v`.
+fn bit(v: &[u64], i: usize) -> bool {
+    v[i / 64] >> (i % 64) & 1 == 1
+}
+
+/// `v ^= w`.
+fn xor(v: &mut [u64], w: &[u64]) {
+    v.iter_mut().zip(w).for_each(|(a, b)| *a ^= b);
+}
+
+/// The set bits of `v`.
+fn ones(v: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    (0..v.len() * 64).filter(|&i| bit(v, i))
+}
+
+/// The minimal model $M$ of $\tilde K$ and the retraction relating them.
+///
+/// Write $D = D_u + D_+$ with $D_u$ the entries $1 \cdot g'$, which keep degree and weight. On
+/// generators $D_u$ is a complex of $\mathbb{F}_2$-vector spaces in blocks of one level, degree and
+/// weight; a basis adapted to it gives a deformation retraction $(\iota, p, h)$ onto its homology,
+/// extended $A_\mathbb{C}$-linearly. By the perturbation lemma $M$ is free on that homology with
+/// $$D_M = p\, D_+ \textstyle\sum_k (h D_+)^k\, \iota,$$
+/// a finite sum: each $h D_+$ lowers the degree of the generator or adds a power of $\tau$, and
+/// weights are bounded in each degree. $D_M$ has no unit entries, so $M$ is minimal.
+pub struct Minimal {
+    /// Each generator of $M$ as a cycle of $D_u$ on the generators of $\tilde K$: $\iota$ on it.
+    pub iota: Vec<Vec<u32>>,
+    /// The level, degree and weight of each generator of $M$.
+    pub level: Vec<i32>,
+    pub deg: Vec<i32>,
+    pub weight: Vec<i32>,
+    /// $D_M$ on each generator of $M$, in its degree: terms $(m', b)$ with $b$ a Milnor basis
+    /// element, the power of $\tau$ implicit in the weight as for [`Cell`].
+    pub d: Vec<Vec<Cell>>,
+    /// $p$ on each generator of $\tilde K$, as generators of $M$.
+    pub p: Vec<Vec<u32>>,
+    /// $h$ on each generator of $\tilde K$, as generators of the level above.
+    pub h: Vec<Vec<u32>>,
+    /// The unit entries of $D$ on each generator of $\tilde K$.
+    pub unit: Vec<Vec<u32>>,
+    /// The entries $\tau^e g'$, $e > 0$, of $D$ on each generator of $\tilde K$: what is left of
+    /// $D_+$ on cochains.
+    pub tau: Vec<Vec<u32>>,
+    /// A generator of $\tilde K$ in the block of each generator of $M$, distinct for distinct
+    /// generators: the free column its cycle is read from.
+    pub cell: Vec<u32>,
+}
+
+impl Minimal {
+    /// The minimal model with $D_M$ on the generators of stem at most `max_stem` and level at
+    /// most `max_level`; $D$ must be complete through stem `max_stem + 1` and level
+    /// `max_level + 1`.
+    ///
+    /// The generators of stem `max_stem + 1` are those $D_M$ lands on; they carry no $D_M$.
+    pub fn new(lift: &LeanLift, k: &Ktilde, max_stem: i32, max_level: i32) -> Self {
+        let n_gens = lift.gens.len();
+        let deg = &lift.deg;
+        let stem = |g: usize| deg[g] - k.level[g];
+        let unit: Vec<Vec<u32>> = (0..n_gens)
+            .map(|g| {
+                let mut v: Vec<u32> = (lift.d[g].iter().flatten().chain(&lift.d0[g]))
+                    .filter(|&&(j, c, e)| deg[j as usize] == deg[g] && c == 0 && e == 0)
+                    .map(|&(j, _, _)| j)
+                    .collect();
+                normalize(&mut v);
+                v
+            })
+            .collect();
+        // The blocks of D_u: generators by (level, degree, weight), through stem max_stem + 1.
+        let mut blocks: BTreeMap<(i32, i32, i32), Vec<u32>> = BTreeMap::new();
+        for g in 0..n_gens {
+            if stem(g) <= max_stem + 2 && k.level[g] <= max_level + 1 {
+                blocks
+                    .entry((k.level[g], deg[g], k.weight[g]))
+                    .or_default()
+                    .push(g as u32);
+            }
+        }
+        let pos: FxHashMap<u32, u32> = (blocks.values())
+            .flat_map(|v| (0..).zip(v).map(|(i, &g)| (g, i)))
+            .collect();
+        // Column reduction of D_u out of each block: by block, the reduced images (fully
+        // reduced, by lowest row) with their preimages, and the kernel vectors by free column.
+        struct Reduced {
+            pivots: Vec<(usize, Vec<u64>, Vec<u64>)>,
+            kernel: Vec<(usize, Vec<u64>)>,
+        }
+        let reduce = |key: &(i32, i32, i32), gens: &Vec<u32>| -> Reduced {
+            let below = blocks.get(&(key.0 - 1, key.1, key.2));
+            let rows = below.map_or(0, Vec::len);
+            let words = rows.div_ceil(64).max(1);
+            let cwords = gens.len().div_ceil(64).max(1);
+            let mut by_low: FxHashMap<usize, (Vec<u64>, Vec<u64>)> = FxHashMap::default();
+            let mut kernel = Vec::new();
+            for (i, &g) in gens.iter().enumerate() {
+                let mut col = vec![0u64; words];
+                for &j in &unit[g as usize] {
+                    if let Some(&r) = pos.get(&j) {
+                        flip(&mut col, r as usize);
+                    }
+                }
+                let mut pre = vec![0u64; cwords];
+                flip(&mut pre, i);
+                loop {
+                    let Some(low) = (0..words).rev().find(|&w| col[w] != 0) else {
+                        kernel.push((i, pre));
+                        break;
+                    };
+                    let low = 64 * low + col[low].ilog2() as usize;
+                    match by_low.get(&low) {
+                        Some((c, p)) => {
+                            xor(&mut col, c);
+                            xor(&mut pre, p);
+                        }
+                        None => {
+                            by_low.insert(low, (col, pre));
+                            break;
+                        }
+                    }
+                }
+            }
+            // Fully reduce, by increasing low: each pivot row is then in one image only.
+            let mut lows: Vec<usize> = by_low.keys().copied().collect();
+            lows.sort_unstable();
+            let mut pivots: Vec<(usize, Vec<u64>, Vec<u64>)> = Vec::new();
+            for &low in &lows {
+                let (mut c, mut p) = by_low.remove(&low).unwrap();
+                for (l, c2, p2) in pivots.iter().rev() {
+                    if bit(&c, *l) {
+                        xor(&mut c, c2);
+                        xor(&mut p, p2);
+                    }
+                }
+                pivots.push((low, c, p));
+            }
+            Reduced { pivots, kernel }
+        };
+        let keys: Vec<(i32, i32, i32)> = blocks.keys().copied().collect();
+        let reduced: FxHashMap<(i32, i32, i32), Reduced> = keys
+            .clone()
+            .into_maybe_par_iter()
+            .map(|key| (key, reduce(&key, &blocks[&key])))
+            .collect();
+        // h on each pivot row: its preimage.
+        let mut h: Vec<Vec<u32>> = vec![Vec::new(); n_gens];
+        for (key, r) in &reduced {
+            let gens = &blocks[key];
+            let Some(below) = blocks.get(&(key.0 - 1, key.1, key.2)) else {
+                continue;
+            };
+            for (low, _, pre) in &r.pivots {
+                h[below[*low] as usize] = ones(pre).map(|i| gens[i]).collect();
+            }
+        }
+        // The homology: the kernel modulo the images from the block above, in the coordinates
+        // of the free columns; p on each generator through those coordinates.
+        let mut iota = Vec::new();
+        let mut m_key = Vec::new();
+        let mut cell = Vec::new();
+        let mut p: Vec<Vec<u32>> = vec![Vec::new(); n_gens];
+        for key in &keys {
+            let gens = &blocks[key];
+            if key.1 - key.0 > max_stem + 1 || key.0 > max_level {
+                continue;
+            }
+            let r = &reduced[key];
+            let free: Vec<usize> = r.kernel.iter().map(|(i, _)| *i).collect();
+            let free_at: FxHashMap<usize, usize> =
+                free.iter().enumerate().map(|(a, &i)| (i, a)).collect();
+            let fwords = free.len().div_ceil(64).max(1);
+            let to_free = |v: &[u64]| {
+                let mut out = vec![0u64; fwords];
+                for i in ones(v) {
+                    if let Some(&a) = free_at.get(&i) {
+                        flip(&mut out, a);
+                    }
+                }
+                out
+            };
+            // Images from above in free coordinates, fully reduced by lowest entry.
+            let mut img: Vec<(usize, Vec<u64>)> = Vec::new();
+            if let Some(above) = reduced.get(&(key.0 + 1, key.1, key.2)) {
+                let mut by_low: Vec<(usize, Vec<u64>)> = Vec::new();
+                for (_, c, _) in &above.pivots {
+                    let mut v = to_free(c);
+                    loop {
+                        let Some(w) = (0..fwords).rev().find(|&w| v[w] != 0) else {
+                            panic!("{key:?}: an image of D_u is not a cycle");
+                        };
+                        let low = 64 * w + v[w].ilog2() as usize;
+                        match by_low.iter().find(|(l, _)| *l == low) {
+                            Some((_, u)) => xor(&mut v, &u.clone()),
+                            None => {
+                                by_low.push((low, v));
+                                break;
+                            }
+                        }
+                    }
+                }
+                by_low.sort_by_key(|(l, _)| *l);
+                for (low, mut v) in by_low {
+                    for (l, u) in img.iter().rev() {
+                        if bit(&v, *l) {
+                            xor(&mut v, u);
+                        }
+                    }
+                    img.push((low, v));
+                }
+            }
+            let hit: FxHashMap<usize, usize> =
+                img.iter().enumerate().map(|(a, (l, _))| (*l, a)).collect();
+            let first = iota.len() as u32;
+            let mut m_of_free = vec![u32::MAX; free.len()];
+            for (a, (_, z)) in r.kernel.iter().enumerate() {
+                if !hit.contains_key(&a) {
+                    m_of_free[a] = iota.len() as u32;
+                    iota.push(ones(z).map(|i| gens[i]).collect::<Vec<u32>>());
+                    m_key.push(*key);
+                    cell.push(gens[r.kernel[a].0]);
+                }
+            }
+            if iota.len() as u32 == first && gens.is_empty() {
+                continue;
+            }
+            // p(e_g): remove the preimages of the pivots g hits, read the free coordinates,
+            // reduce by the images from above.
+            let below = blocks.get(&(key.0 - 1, key.1, key.2));
+            let row_of: FxHashMap<usize, usize> = r
+                .pivots
+                .iter()
+                .enumerate()
+                .map(|(a, (l, _, _))| (*l, a))
+                .collect();
+            let cwords = gens.len().div_ceil(64).max(1);
+            for (i, &g) in gens.iter().enumerate() {
+                let mut v = vec![0u64; cwords];
+                flip(&mut v, i);
+                if let Some(below) = below {
+                    let bpos: FxHashMap<u32, usize> =
+                        below.iter().enumerate().map(|(a, &x)| (x, a)).collect();
+                    for &j in &unit[g as usize] {
+                        if let Some(a) = bpos.get(&j).and_then(|r| row_of.get(r)) {
+                            xor(&mut v, &r.pivots[*a].2);
+                        }
+                    }
+                }
+                let mut f = to_free(&v);
+                for (l, u) in &img {
+                    if bit(&f, *l) {
+                        xor(&mut f, u);
+                    }
+                }
+                p[g as usize] = ones(&f).map(|a| m_of_free[a]).collect();
+                debug_assert!(p[g as usize].iter().all(|&m| m != u32::MAX));
+            }
+        }
+        let level: Vec<i32> = m_key.iter().map(|k| k.0).collect();
+        let mdeg: Vec<i32> = m_key.iter().map(|k| k.1).collect();
+        let weight: Vec<i32> = m_key.iter().map(|k| k.2).collect();
+        let tau: Vec<Vec<u32>> = (0..n_gens)
+            .map(|g| {
+                let mut v: Vec<u32> = (lift.d[g].iter().flatten().chain(&lift.d0[g]))
+                    .filter(|&&(j, c, e)| deg[j as usize] == deg[g] && c == 0 && e > 0)
+                    .map(|&(j, _, _)| j)
+                    .collect();
+                normalize(&mut v);
+                v
+            })
+            .collect();
+        let mut out = Self {
+            iota,
+            level,
+            deg: mdeg,
+            weight,
+            d: Vec::new(),
+            p,
+            h,
+            unit,
+            tau,
+            cell,
+        };
+        out.d = (0..out.iota.len())
+            .into_maybe_par_iter()
+            .map(|m| {
+                if out.deg[m] - out.level[m] <= max_stem {
+                    out.reduced_d(k, m)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        out
+    }
+
+    /// $D_+ x$ for `x` of degree `d`.
+    fn d_plus(&self, k: &Ktilde, x: &[Cell], d: i32) -> Vec<Cell> {
+        let mut y = k.apply_d(x, d);
+        for &(g, b) in x {
+            y.extend(self.unit[g as usize].iter().map(|&j| (j, b)));
+        }
+        normalize(&mut y);
+        y
+    }
+
+    /// `map` on each generator of the cells of `x`.
+    fn apply(map: &[Vec<u32>], x: &[Cell]) -> Vec<Cell> {
+        let mut y: Vec<Cell> = (x.iter())
+            .flat_map(|&(g, b)| map[g as usize].iter().map(move |&j| (j, b)))
+            .collect();
+        normalize(&mut y);
+        y
+    }
+
+    /// $D_M$ on generator `m`.
+    fn reduced_d(&self, k: &Ktilde, m: usize) -> Vec<Cell> {
+        let d = self.deg[m];
+        let mut x: Vec<Cell> = self.iota[m].iter().map(|&g| (g, 0)).collect();
+        let mut acc = Vec::new();
+        while !x.is_empty() {
+            let y = self.d_plus(k, &x, d);
+            x = Self::apply(&self.h, &y);
+            acc.extend(y);
+        }
+        normalize(&mut acc);
+        Self::apply(&self.p, &acc)
+    }
+
+    /// The number of generators.
+    pub fn len(&self) -> usize {
+        self.iota.len()
+    }
+
+    /// Whether there are no generators.
+    pub fn is_empty(&self) -> bool {
+        self.iota.is_empty()
+    }
+
+    /// $D_M^2$ on each generator of stem below `max_stem`: the generators where it fails.
+    pub fn check(&self, k: &Ktilde, max_stem: i32) -> Vec<u32> {
+        (0..self.len() as u32)
+            .into_maybe_par_iter()
+            .filter(|&m| {
+                let m = m as usize;
+                if self.deg[m] - self.level[m] >= max_stem {
+                    return false;
+                }
+                let mut y = Vec::new();
+                for &(m2, b) in &self.d[m] {
+                    let bd = self.deg[m] - self.deg[m2 as usize];
+                    for &(m3, c) in &self.d[m2 as usize] {
+                        let cd = self.deg[m2 as usize] - self.deg[m3 as usize];
+                        y.extend(k.ac.mul(bd, b, cd, c).iter().map(|&i| (m3, i)));
+                    }
+                }
+                normalize(&mut y);
+                !y.is_empty()
+            })
+            .collect()
+    }
+
+    /// $M$ as a lift: each generator named by [`Self::cell`], $D_M$ in one part.
+    pub fn lean(&self, lift: &LeanLift, k: &Ktilde) -> LeanLift {
+        let gens: Vec<_> = self.cell.iter().map(|&c| lift.gens[c as usize]).collect();
+        let id = (0..).zip(&gens).map(|(i, g)| (*g, i)).collect();
+        let d = (0..self.len())
+            .map(|m| {
+                let terms = self.d[m].iter().map(|&(m2, b)| {
+                    let w = k.term_weight((self.cell[m2 as usize], b), self.deg[m]);
+                    let e = u8::try_from(self.weight[m] - w).expect("a negative power of tau");
+                    (m2, u16::try_from(b).expect("index too large"), e)
+                });
+                vec![terms.collect()]
+            })
+            .collect();
+        LeanLift {
+            gens,
+            id,
+            deg: self.deg.clone(),
+            d,
+            d0: vec![Vec::new(); self.len()],
+        }
+    }
+
+    /// $\sum_k (h \delta)^k$ or $\sum_k (\delta h)^k$ on the generators `x` of one degree, with
+    /// $\delta$ the entries of $D$ by powers of $\tau$: the part of $\tilde\iota$ or of
+    /// $\tilde p$ cochains see.
+    fn series(&self, x: Vec<u32>, h_first: bool) -> Vec<u32> {
+        let (mut x, mut acc) = (x, Vec::new());
+        let step = |v: &[u32], map: &[Vec<u32>]| {
+            let mut y: Vec<u32> = v
+                .iter()
+                .flat_map(|&g| map[g as usize].iter().copied())
+                .collect();
+            normalize(&mut y);
+            y
+        };
+        while !x.is_empty() {
+            acc.extend_from_slice(&x);
+            x = if h_first {
+                step(&step(&x, &self.tau), &self.h)
+            } else {
+                step(&step(&x, &self.h), &self.tau)
+            };
+        }
+        normalize(&mut acc);
+        acc
+    }
+
+    /// The cocycle $c \tilde\iota$ on $M$ of the cocycle with generators `rep` on $\tilde K$, of
+    /// level `s` and degree `t`.
+    pub fn restrict(&self, rep: &[u32], s: i32, t: i32) -> Vec<u32> {
+        let rep: rustc_hash::FxHashSet<u32> = rep.iter().copied().collect();
+        (0..self.len() as u32)
+            .filter(|&m| self.level[m as usize] == s && self.deg[m as usize] == t)
+            .filter(|&m| {
+                let x = self.series(self.iota[m as usize].clone(), true);
+                x.iter().filter(|g| rep.contains(g)).count() % 2 == 1
+            })
+            .collect()
+    }
+
+    /// The cocycle $c \tilde p$ on $\tilde K$ of the cocycle with generators `rep` on $M$, of
+    /// level `s` and degree `t`.
+    pub fn extend(&self, k: &Ktilde, rep: &[u32], s: i32, t: i32) -> Vec<u32> {
+        let rep: rustc_hash::FxHashSet<u32> = rep.iter().copied().collect();
+        let mut out: Vec<u32> = (k.cells_to(s, t, t, i32::MAX))
+            .filter(|&g| {
+                let x = self.series(vec![g], false);
+                let ms = x.iter().flat_map(|&g| self.p[g as usize].iter());
+                ms.filter(|m| rep.contains(m)).count() % 2 == 1
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}

@@ -185,6 +185,7 @@ pub mod ext_algebra;
 pub mod koszul_lift;
 pub mod lift;
 pub mod motivic;
+pub mod motivic_minimal;
 pub mod motivic_products;
 pub mod motivic_sphere;
 pub mod motivic_twisted;

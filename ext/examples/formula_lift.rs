@@ -1649,6 +1649,163 @@ fn main() -> anyhow::Result<()> {
             );
         }
     }
+    // MODEL=1: the minimal model by the perturbation lemma: its size and build time, D_M^2 = 0,
+    // and its generators by stem against the classes (a tau-torsion class gives two).
+    if std::env::var("MODEL").is_ok() {
+        let k = Ktilde::new(&formula, max_t, box_n - 2);
+        let t0 = Instant::now();
+        let m = ext::motivic_minimal::Minimal::new(&formula, &k, max_n, max_h);
+        let terms: usize = m.d.iter().map(Vec::len).sum();
+        let cells = (0..formula.gens.len())
+            .filter(|&g| formula.deg[g] - k.level[g] <= max_n && k.level[g] <= max_h)
+            .count();
+        eprintln!(
+            "model: {} generators of {cells} cells through stem {max_n}, D_M {terms} terms, {:.1?}",
+            m.len(),
+            t0.elapsed()
+        );
+        let t1 = Instant::now();
+        let bad = m.check(&k, max_n);
+        eprintln!("D_M^2: {} generators fail, {:.1?}", bad.len(), t1.elapsed());
+        for &g in bad.iter().take(10) {
+            let g = g as usize;
+            eprintln!(
+                "  fails: stem {} level {} deg {} weight {}, D_M {:?}",
+                m.deg[g] - m.level[g],
+                m.level[g],
+                m.deg[g],
+                m.weight[g],
+                m.d[g]
+            );
+        }
+        let ext = TauExt::new(&formula, max_h);
+        let mut by_stem: BTreeMap<i32, (usize, usize)> = BTreeMap::new();
+        for c in &ext.classes {
+            let n = c.n();
+            if c.order.is_some() || c.known != u32::MAX {
+                by_stem.entry(n).or_default().1 += 1;
+                by_stem.entry(n + 1).or_default().1 += 1;
+            } else {
+                by_stem.entry(n).or_default().1 += 1;
+            }
+        }
+        for g in 0..m.len() {
+            by_stem.entry(m.deg[g] - m.level[g]).or_default().0 += 1;
+        }
+        for n in 0..=-1.min(max_n) {
+            let mut v: Vec<_> = (ext.classes.iter())
+                .filter(|c| c.n() == n)
+                .map(|c| (c.h, c.w, c.order, c.known))
+                .collect();
+            v.sort();
+            let mut g: Vec<_> = (0..m.len())
+                .filter(|&g| m.deg[g] - m.level[g] == n)
+                .map(|g| (m.level[g], m.weight[g]))
+                .collect();
+            g.sort();
+            eprintln!("  stem {n}: classes {v:?}; generators {g:?}");
+        }
+        let differ: Vec<_> = (by_stem.iter())
+            .filter(|(n, (a, b))| **n <= max_n && a != b)
+            .collect();
+        eprintln!("generators vs classes by stem, differing: {differ:?}");
+        // REF=<table>: every row of a product table (from TWISTED) through chain maps on M, the
+        // classes carried over by the retraction; against the table.
+        if let Ok(path) = std::env::var("REF") {
+            let mlean = m.lean(&formula, &k);
+            let mext = TauExt::new(&mlean, max_h);
+            let key = |e: &TauExt| {
+                let mut v: Vec<_> = (e.classes.iter())
+                    .filter(|c| c.n() <= max_n)
+                    .map(|c| (c.n(), c.h, c.w, c.order))
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            eprintln!(
+                "Ext of M: {} classes, the same tridegrees and orders as K: {}",
+                mext.classes.len(),
+                key(&mext) == key(&ext)
+            );
+            let km = Ktilde::new(&mlean, max_t, max_n);
+            let text = std::fs::read_to_string(&path)?;
+            let mut rows: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+            for line in text.lines() {
+                let mut it = line.split(' ');
+                let y: u32 = it.next().unwrap().parse()?;
+                let x: u32 = it.next().unwrap().parse()?;
+                rows.entry(y)
+                    .or_default()
+                    .push((x, it.next().unwrap().to_string()));
+            }
+            let t2 = Instant::now();
+            let (mut same, mut differ, mut total) = (0usize, 0usize, 0usize);
+            let results: Vec<(usize, usize, usize)> = (rows.iter().collect::<Vec<_>>())
+                .into_maybe_par_iter()
+                .map(|(&y, xs)| {
+                    let cy = &ext.classes[y as usize];
+                    let rep = m.restrict(&cy.rep, cy.h, cy.t);
+                    let mut map = km.chain_map(&rep, (cy.h, cy.t, cy.w));
+                    let mut degrees: Vec<(i32, i32)> = (xs.iter())
+                        .map(|(x, _)| (ext.classes[*x as usize].n(), ext.classes[*x as usize].h))
+                        .collect();
+                    degrees.sort_unstable_by_key(|&(n, s)| (-n, -s));
+                    degrees.dedup();
+                    for d in degrees {
+                        km.extend(&mut map, d);
+                    }
+                    let (mut same, mut differ) = (0, 0);
+                    for (x, want) in xs {
+                        let cx = &ext.classes[*x as usize];
+                        let rx = m.restrict(&cx.rep, cx.h, cx.t);
+                        let cells = km.product(&map, &rx, cx.h, cx.t);
+                        let kc = m.extend(&k, &cells, cy.h + cx.h, cy.t + cx.t);
+                        let got = match ext.classify(&kc, cy.w + cx.w) {
+                            None => "!".to_string(),
+                            Some(mut v) if !v.is_empty() => {
+                                v.sort_unstable();
+                                (v.iter())
+                                    .map(|(c, e)| format!("{c}:{e}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            }
+                            Some(_) => "0".to_string(),
+                        };
+                        let mut w: Vec<&str> = want.split(',').collect();
+                        w.sort_unstable();
+                        let mut g: Vec<&str> = got.split(',').collect();
+                        g.sort_unstable();
+                        if w == g {
+                            same += 1;
+                        } else {
+                            if differ < 3 {
+                                eprintln!("  {y} {x}: table {want}, M {got}");
+                            }
+                            differ += 1;
+                        }
+                    }
+                    (same, differ, xs.len())
+                })
+                .collect();
+            for (a, b, c) in results {
+                same += a;
+                differ += b;
+                total += c;
+            }
+            eprintln!(
+                "products through M: {total} rows, {same} agree, {differ} differ, {:.1?}",
+                t2.elapsed()
+            );
+        }
+        let mut sizes: Vec<usize> = m.d.iter().map(Vec::len).collect();
+        sizes.sort_unstable();
+        eprintln!(
+            "D_M terms per generator: median {}, max {}",
+            sizes.get(sizes.len() / 2).copied().unwrap_or(0),
+            sizes.last().copied().unwrap_or(0)
+        );
+        return Ok(());
+    }
     // MINIMAL=1: the size of the minimal resolution reached by cancelling the unit entries of
     // D (coefficient 1 in degree 0, no tau), against the cells and the classes.
     if std::env::var("MINIMAL").is_ok() {
