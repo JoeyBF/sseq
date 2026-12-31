@@ -2560,6 +2560,10 @@ fn model_report(
     ext: &TauExt,
     (max_n, max_h, max_t): (i32, i32, i32),
 ) -> anyhow::Result<()> {
+    // E1_PRODUCTS=<table>: the same rows on the E_1 page, evaluated on its chains only.
+    if let Ok(path) = std::env::var("E1_PRODUCTS") {
+        return e1_products(k, ext, max_n, &path);
+    }
     // PATHS=<table>: the rows of a product table by a class of small degree, by path sums.
     if let Ok(path) = std::env::var("PATHS") {
         return path_products(k, ext, &path);
@@ -3078,6 +3082,298 @@ fn path_products(k: &Ktilde, ext: &TauExt, path: &str) -> anyhow::Result<()> {
         differ += b;
     }
     eprintln!("paths: {same} agree, {differ} differ");
+    Ok(())
+}
+
+/// The rows of a product table (as for [`path_products`]) on the $E_1$ page of the same $D$: each
+/// class of $\tilde K$ goes to $E_1$ by pairing its cocycle with the chains $p_\infty^T \psi$ of
+/// the functionals, and $\beta x$ is evaluated on the cells of those chains only, as $\beta$ of the
+/// chain map of $x$ lifted as deep as the filtration of $\beta$ ([`Ktilde::homotopy`] on the cells
+/// below each, read lazily). Its class in the homology of the transferred complex is checked
+/// against that of the table's product.
+fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Result<()> {
+    use ext::{
+        ctau::{OpTable, QAlgebra},
+        ctau_dual::{DualOptions, Maps},
+        ctau_scale::{
+            BackboneSource, Complex, OpTables, ScaledExt, StreamedBackbone, needed_operations,
+            set_keep_combos,
+        },
+        koszul_lift::Prepared,
+        motivic::{
+            partial::PartialComplex,
+            tensored::theta::Thetas,
+            transfer::{Elements, Transfer},
+        },
+        save::ZarrSaveStore,
+    };
+    let dir = PathBuf::from(std::env::args().nth(1).unwrap());
+    let max_s_beta: i32 = std::env::var("PATHS_MAX_S").map_or(Ok(5), |v| v.parse())?;
+    let max_t_beta: i32 = std::env::var("PATHS_MAX_T").map_or(Ok(24), |v| v.parse())?;
+    let first: u32 = std::env::var("E1_FIRST").map_or(Ok(16), |v| v.parse())?;
+    let start = Instant::now();
+    let n_e1 = max_n + 1;
+    let cx = Complex::sphere();
+    let mut shifts: Vec<u128> = vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12];
+    shifts.extend((0..4).map(|j| 1u128 << j));
+    shifts.sort_unstable();
+    shifts.dedup();
+    set_keep_combos(true);
+    let store = ZarrSaveStore::create(&dir)?;
+    let algebra = Arc::new(MilnorAlgebra::new(TWO, false));
+    let ops = OpTable::new(Arc::clone(&algebra));
+    let (max_a, max_ta) = ScaledExt::backbone_range(n_e1);
+    let sbb = StreamedBackbone::read(&store, &algebra, &ops, max_a, &max_ta)?;
+    let q_degree = n_e1 / 2 + 2;
+    let mut q = QAlgebra::new(q_degree, q_degree as u32);
+    q.set_memo_limit(1 << 31);
+    let tables = OpTables::new(
+        &q,
+        Some(&needed_operations(
+            sbb.operations(ScaledExt::reach(n_e1)),
+            &shifts,
+        )),
+        q_degree,
+    );
+    q.clear_memo();
+    let e1 = ScaledExt::new(&q, &sbb, &tables, cx.clone(), n_e1);
+    let max_stem = n_e1 + 3;
+    let max_h = n_e1 + 2;
+    let max_t = max_stem + max_h + 1;
+    let bb = SavedBackbone::read(&dir, max_h + 1, |a| max_t.min((max_stem + a) / 2 + 2))?;
+    let source = D1Source::new(&bb, max_h, max_t);
+    let thetas = Thetas::new(&source, &bb, max_t / 2, max_stem);
+    let max_s = max_n + 2;
+    let elements = Elements::new(&e1, max_s, |_| true);
+    let mut complex = PartialComplex::new(
+        elements.weights(),
+        elements.filtrations(),
+        elements.degrees(),
+        first,
+    );
+    let dual = {
+        let bsource = BackboneSource::open(&store, &algebra, &ops, max_a, &max_ta, None)?;
+        let scratch = std::env::temp_dir().join(format!("e1_products_{}", std::process::id()));
+        std::fs::create_dir_all(&scratch)?;
+        let (dual, _) = ext::ctau_dual::export(
+            &q,
+            &bsource,
+            &tables,
+            &cx,
+            n_e1,
+            &Maps::Products,
+            &|_| true,
+            &scratch,
+            &DualOptions {
+                in_flight: 8,
+                products: Vec::new(),
+                max_h: 4,
+            },
+        )?;
+        std::fs::remove_dir_all(&scratch)?;
+        dual
+    };
+    // The terms tau^p P(R) g, p >= 1, of D(x (x) 1) of the lift k is built on.
+    let lean = &*k.lift;
+    let lifts = |x: ext::koszul_lift::Classical| -> Prepared {
+        let g0: Gen = (x.0, x.1, Default::default());
+        let Some(&g) = lean.id.get(&g0) else {
+            return Prepared::new(Vec::new());
+        };
+        let d = lean.deg[g as usize];
+        let mut terms = Vec::new();
+        for (g2, b) in k.apply_d(&[(g, 0)], d) {
+            let cd = d - lean.deg[g2 as usize];
+            let e = k.weight[g as usize] - k.term_weight((g2, b), d);
+            let m = k.ac.basis_element(cd, b);
+            if e < 1 || m.q_part != 0 {
+                continue;
+            }
+            let r: Vec<u32> = m.p_part.iter().map(|x| x as u32).collect();
+            terms.push((pack(r.iter().copied()), lean.gens[g2 as usize], e as u32));
+        }
+        Prepared::new(terms)
+    };
+    let mut transfer =
+        Transfer::new((&q, &sbb, &cx, &e1), &source, &thetas, &dual).with_lifts(lifts);
+    let all: Vec<usize> = (0..elements.len()).collect();
+    for (x, column) in transfer.columns(&elements, &all, 1, &complex.known) {
+        complex.columns[x].extend(column);
+    }
+    let homology = complex.homology(max_n + 2);
+    eprintln!(
+        "E_1: {} elements, {} classes, {:.1?}",
+        elements.len(),
+        homology.classes.len(),
+        start.elapsed()
+    );
+    // The chains of the functionals at each key, as cells of K~.
+    let chains: DashMap<(i32, i32, i32), Arc<Vec<Vec<u32>>>> = DashMap::new();
+    let chains_at = |key: (i32, i32, i32)| -> Arc<Vec<Vec<u32>>> {
+        if let Some(c) = chains.get(&key) {
+            return Arc::clone(&c);
+        }
+        let cells = transfer.projection_cells(key, first);
+        let v: Arc<Vec<Vec<u32>>> = Arc::new(
+            cells
+                .into_iter()
+                .map(|c| {
+                    let mut v: Vec<u32> =
+                        c.iter().filter_map(|g| lean.id.get(g).copied()).collect();
+                    v.sort_unstable();
+                    v
+                })
+                .collect(),
+        );
+        chains.insert(key, Arc::clone(&v));
+        v
+    };
+    // The keys of a filtration and degree.
+    let keys = |s: i32, t: i32| -> Vec<(i32, i32, i32)> {
+        (0..=s)
+            .filter(|&kk| (t - kk) % 2 == 0)
+            .map(|kk| (s - kk, (t - kk) / 2, kk))
+            .collect()
+    };
+    // The E_1 cocycle of the values `value` on the cells of the chains at a filtration and degree.
+    let e1_cocycle = |s: i32, t: i32, value: &dyn Fn(u32) -> bool| -> Vec<u32> {
+        let mut out = Vec::new();
+        for key in keys(s, t) {
+            let ch = chains_at(key);
+            if ch.is_empty() {
+                continue;
+            }
+            let vals: Vec<bool> = ch
+                .iter()
+                .map(|c| c.iter().filter(|&&g| value(g)).count() % 2 == 1)
+                .collect();
+            out.extend(transfer.elements_of(&elements, key, &vals));
+        }
+        out.sort_unstable();
+        out
+    };
+    let text = std::fs::read_to_string(path)?;
+    let mut rows: Vec<(u32, u32, String)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split(' ');
+        let y: u32 = it.next().unwrap().parse()?;
+        let x: u32 = it.next().unwrap().parse()?;
+        // The factor of smaller degree acts.
+        let (cy, cx) = (&kext.classes[y as usize], &kext.classes[x as usize]);
+        let (y, x) = if (cx.t, cx.h) < (cy.t, cy.h) && cx.h >= 1 {
+            (x, y)
+        } else {
+            (y, x)
+        };
+        let c = &kext.classes[y as usize];
+        if c.h >= 1 && c.h <= max_s_beta && c.t <= max_t_beta {
+            rows.push((y, x, it.next().unwrap().to_string()));
+        }
+    }
+    let deg = &lean.deg;
+    let mut by_beta: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    for (y, _, _) in &rows {
+        let c = &kext.classes[*y as usize];
+        *by_beta.entry((c.h, c.t)).or_default() += 1;
+    }
+    eprintln!("rows by (s, t) of the factor that acts: {by_beta:?}");
+    let t1 = Instant::now();
+    let reached = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(bool, bool)> = (&rows)
+        .into_maybe_par_iter()
+        .map(|(y, x, want)| {
+            let (cy, cx) = (&kext.classes[*y as usize], &kext.classes[*x as usize]);
+            let (s, t, w) = (cy.h + cx.h, cy.t + cx.t, cy.w + cx.w);
+            let rep_x: FxHashSet<u32> = cx.rep.iter().copied().collect();
+            let rep_b: FxHashSet<u32> = cy.rep.iter().copied().collect();
+            // G(z): the chain map of x lifted to the level of z, on z, memoized.
+            let memo: std::cell::RefCell<FxHashMap<u32, Vec<motivic_products::Cell>>> =
+                Default::default();
+            fn g_of(
+                k: &Ktilde,
+                rep_x: &FxHashSet<u32>,
+                (sx, tx): (i32, i32),
+                memo: &mut FxHashMap<u32, Vec<motivic_products::Cell>>,
+                z: u32,
+            ) -> Vec<motivic_products::Cell> {
+                let deg = &k.lift.deg;
+                let (lz, dz) = (k.level[z as usize], deg[z as usize]);
+                if lz == sx {
+                    return if dz == tx && rep_x.contains(&z) {
+                        vec![(k.unit, 0)]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                if let Some(v) = memo.get(&z) {
+                    return v.clone();
+                }
+                let mut sum: Vec<motivic_products::Cell> = Vec::new();
+                for (z2, c) in k.apply_d_once(&[(z, 0)], dz) {
+                    let cd = dz - deg[z2 as usize];
+                    let left = k.level[z2 as usize] - sx;
+                    // Each step lowers the degree by at least one.
+                    if cd < 1 || deg[z2 as usize] - tx < left {
+                        continue;
+                    }
+                    let below = g_of(k, rep_x, (sx, tx), memo, z2);
+                    let db = deg[z2 as usize] - tx;
+                    for &(u, b) in &below {
+                        let bu = db - deg[u as usize];
+                        sum.extend(k.ac.mul(cd, c, bu, b).iter().map(|&i| (u, i)));
+                    }
+                }
+                sum.sort_unstable();
+                let mut odd = Vec::new();
+                for run in sum.chunk_by(|a, b| a == b) {
+                    if run.len() % 2 == 1 {
+                        odd.push(run[0]);
+                    }
+                }
+                let v = k.homotopy(lz - sx, dz - tx, i32::MAX, &odd);
+                memo.insert(z, v.clone());
+                v
+            }
+            let value = |g: u32| -> bool {
+                let v = g_of(k, &rep_x, (cx.h, cx.t), &mut memo.borrow_mut(), g);
+                (v.iter())
+                    .filter(|&&(c, i)| i == 0 && deg[c as usize] == cy.t && rep_b.contains(&c))
+                    .count()
+                    % 2
+                    == 1
+            };
+            let got = e1_cocycle(s, t, &|g| {
+                k.level[g as usize] == s && deg[g as usize] == t && value(g)
+            });
+            reached.fetch_add(memo.borrow().len(), std::sync::atomic::Ordering::Relaxed);
+            // The table's product as a cocycle of K~, then on E_1.
+            let mut zc: Vec<u32> = Vec::new();
+            if want != "0" {
+                for term in want.split(',') {
+                    let c: u32 = term.split(':').next().unwrap().parse().unwrap();
+                    zc.extend(&kext.classes[c as usize].rep);
+                }
+            }
+            zc.sort_unstable();
+            let zc: FxHashSet<u32> = (zc.chunk_by(|a, b| a == b))
+                .filter(|r| r.len() % 2 == 1)
+                .map(|r| r[0])
+                .collect();
+            let wantc = e1_cocycle(s, t, &|g| zc.contains(&g));
+            let a = homology.classify(&got, w);
+            let b = homology.classify(&wantc, w);
+            (a.is_some() && a == b, a.is_none())
+        })
+        .collect();
+    let same = results.iter().filter(|r| r.0).count();
+    let unread = results.iter().filter(|r| r.1).count();
+    eprintln!(
+        "E1 products: {} rows, {same} agree, {} differ ({unread} not classified), {} cells read, {:.1?}",
+        rows.len(),
+        rows.len() - same,
+        reached.into_inner(),
+        t1.elapsed()
+    );
     Ok(())
 }
 

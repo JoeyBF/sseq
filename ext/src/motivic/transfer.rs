@@ -122,6 +122,9 @@ pub struct Transfer<'a, B> {
     /// Coordinates pushed, and coordinates $h^T$ produced.
     pushed: usize,
     transposed: usize,
+    /// The terms $\tau^p P(R) g$, $p \geq 1$, of $D(x \otimes 1)$ from another lift than
+    /// [`Thetas`], so that this transfers the same $D$ as that lift.
+    lifts: Option<Box<dyn Fn(Classical) -> Prepared + Sync + 'a>>,
 }
 
 impl<'a, B: Backbone + Sync> Transfer<'a, B> {
@@ -152,7 +155,15 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
             basis: Default::default(),
             pushed: 0,
             transposed: 0,
+            lifts: None,
         }
+    }
+
+    /// The same transfer, with the terms of $D(x \otimes 1)$ with a power of $\tau$ from `lifts`
+    /// (all of them, each power at least one), in place of [`Thetas`].
+    pub fn with_lifts(mut self, lifts: impl Fn(Classical) -> Prepared + Sync + 'a) -> Self {
+        self.lifts = Some(Box::new(lifts));
+        self
     }
 
     /// The columns of the differential on the elements `xs`, as `(y, e)` for $\tau^e y$, for the $e$
@@ -263,6 +274,11 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
         if let Some(b) = self.lifted.get(&x).filter(|b| b.1 >= pow) {
             return Arc::clone(&b.0);
         }
+        if let Some(lifts) = &self.lifts {
+            let b = Arc::new(lifts(x));
+            self.lifted.insert(x, (Arc::clone(&b), u32::MAX));
+            return b;
+        }
         let b = Arc::new(self.thetas.prepared(x, pow));
         self.lifted.insert(x, (Arc::clone(&b), pow));
         b
@@ -271,6 +287,9 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     /// Has [`Thetas`] compute what [`Self::push`] reads for each `(key, chain, f)`, through
     /// $\delta_f$.
     fn fill<'c>(&self, pushes: impl Iterator<Item = (Key, &'c [u32], u32)>) {
+        if self.lifts.is_some() {
+            return;
+        }
         let mut want: FxHashMap<Classical, u32> = FxHashMap::default();
         for ((a, u, k), chain, f) in pushes {
             let space = self.space(a, u);
