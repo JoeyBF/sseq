@@ -2817,6 +2817,136 @@ fn path_products(k: &Ktilde, ext: &TauExt, path: &str) -> anyhow::Result<()> {
         let c = &ext.classes[y as usize];
         c.h >= 1 && c.h <= max_s && c.t <= max_t
     });
+    // PATHS_REACH=1: from cells of the top stems, how many cells the paths of at most `s` steps
+    // through terms of positive degree, of total degree at most `t`, reach, by (s, t).
+    if std::env::var("PATHS_REACH").is_ok() {
+        let deg = &k.lift.deg;
+        let top = (0..k.lift.gens.len() as u32)
+            .map(|g| deg[g as usize] - k.level[g as usize])
+            .max()
+            .unwrap_or(0);
+        let mut starts: Vec<u32> = (0..k.lift.gens.len() as u32)
+            .filter(|&g| deg[g as usize] - k.level[g as usize] >= top - 2)
+            .collect();
+        let step = (starts.len() / 64).max(1);
+        starts = starts.into_iter().step_by(step).collect();
+        let total = k.lift.gens.len();
+        for (sb, tb) in [(3, 11), (5, 24), (8, 40), (12, 60), (16, 80)] {
+            let t0 = Instant::now();
+            let sizes: Vec<usize> = (&starts)
+                .into_maybe_par_iter()
+                .map(|&g| {
+                    // the least degree used to reach each cell at each depth
+                    let mut best: FxHashMap<(u32, i32), i32> = FxHashMap::default();
+                    let mut frontier = vec![(g, 0i32)];
+                    let mut seen: FxHashSet<u32> = FxHashSet::default();
+                    for depth in 0..sb {
+                        let mut next = Vec::new();
+                        for (z, used) in frontier {
+                            for (z2, _) in k.apply_d_once(&[(z, 0)], deg[z as usize]) {
+                                let cd = deg[z as usize] - deg[z2 as usize];
+                                let u = used + cd;
+                                if cd < 1 || u + (sb - depth - 1) > tb {
+                                    continue;
+                                }
+                                let e = best.entry((z2, depth)).or_insert(i32::MAX);
+                                if u < *e {
+                                    *e = u;
+                                    next.push((z2, u));
+                                    seen.insert(z2);
+                                }
+                            }
+                        }
+                        frontier = next;
+                    }
+                    seen.len()
+                })
+                .collect();
+            let mut v = sizes.clone();
+            v.sort_unstable();
+            eprintln!(
+                "reach s {sb} t {tb}: {} starts, median {}, max {}, of {total} cells; {:.1?}",
+                v.len(),
+                v[v.len() / 2],
+                v[v.len() - 1],
+                t0.elapsed()
+            );
+        }
+        return Ok(());
+    }
+    // PATHS_SWAP=1: the same sums as the chain map of x lifted only as deep as the filtration of
+    // beta: phi of what lies below a cell obeys the recursion of Ktilde::chain_map.
+    if std::env::var("PATHS_SWAP").is_ok() {
+        let mut by_x: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+        for (&y, xs) in &rows {
+            for (x, want) in xs {
+                by_x.entry(*x).or_default().push((y, want.clone()));
+            }
+        }
+        let start = Instant::now();
+        let results: Vec<(usize, usize, f64, i32)> = (by_x.iter().collect::<Vec<_>>())
+            .into_maybe_par_iter()
+            .map(|(&x, ys)| {
+                let t0 = Instant::now();
+                let cx = &ext.classes[x as usize];
+                let mut map = k.chain_map(&cx.rep, (cx.h, cx.t, cx.w));
+                let mut degrees: Vec<(i32, i32)> = (ys.iter())
+                    .map(|(y, _)| (ext.classes[*y as usize].n(), ext.classes[*y as usize].h))
+                    .collect();
+                degrees.sort_unstable_by_key(|&(n, s)| (-n, -s));
+                degrees.dedup();
+                let depth = degrees.iter().map(|d| d.1).max().unwrap_or(0);
+                for d in degrees {
+                    k.extend(&mut map, d);
+                }
+                let (mut same, mut differ) = (0, 0);
+                for (y, want) in ys {
+                    let cy = &ext.classes[*y as usize];
+                    let mut ry = cy.rep.clone();
+                    ry.sort_unstable();
+                    let cells = k.product(&map, &ry, cy.h, cy.t);
+                    let got = match ext.classify(&cells, cy.w + cx.w) {
+                        None => "!".to_string(),
+                        Some(mut v) if !v.is_empty() => {
+                            v.sort_unstable();
+                            (v.iter())
+                                .map(|(c, e)| format!("{c}:{e}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                        Some(_) => "0".to_string(),
+                    };
+                    let mut w: Vec<&str> = want.split(',').collect();
+                    w.sort_unstable();
+                    let mut g: Vec<&str> = got.split(',').collect();
+                    g.sort_unstable();
+                    if w == g {
+                        same += 1;
+                    } else {
+                        if differ < 2 {
+                            eprintln!("  {y} {x}: table {want}, shallow map {got}");
+                        }
+                        differ += 1;
+                    }
+                }
+                (same, differ, t0.elapsed().as_secs_f64(), depth)
+            })
+            .collect();
+        let (same, differ): (usize, usize) =
+            (results.iter()).fold((0, 0), |a, r| (a.0 + r.0, a.1 + r.1));
+        let mut by_depth: BTreeMap<i32, (usize, f64)> = BTreeMap::new();
+        for r in &results {
+            let e = by_depth.entry(r.3).or_default();
+            e.0 += 1;
+            e.1 += r.2;
+        }
+        eprintln!(
+            "shallow maps: {} classes x, {same} agree, {differ} differ, {:.1?}; (maps, seconds) by depth {by_depth:?}",
+            by_x.len(),
+            start.elapsed()
+        );
+        return Ok(());
+    }
     let deg = &k.lift.deg;
     let results: Vec<(u32, usize, usize, usize, f64)> = (rows.iter().collect::<Vec<_>>())
         .into_maybe_par_iter()
