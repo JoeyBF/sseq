@@ -109,6 +109,27 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         Ok(found)
     }
 
+    /// What is left of the obstruction to $X_p$ on cells of degree at most `max_t` once reduced
+    /// modulo coboundaries: zero exactly when [`Self::find_start`] has a solution, and linear in the
+    /// obstruction.
+    pub(super) fn residual(&self, p: u32, max_t: i32) -> FpVector {
+        let a = self.shift().0 + 2 * p as i32;
+        let [from, to] = [a, a + 1].map(|a| self.cochains(p, a, max_t));
+        self.fill_for(p, &to);
+        let want: Vec<Vec<usize>> = (to.by_cell.iter())
+            .map(|x| x.0)
+            .collect::<Vec<_>>()
+            .into_maybe_par_iter()
+            .map(|y| {
+                let hit = self.obstruction(p, y).into_iter();
+                hit.map(|k| to.index[&(y, k)]).collect()
+            })
+            .collect();
+        let entries = self.coboundary(&from, &to);
+        let dims = (from.elements.len(), to.elements.len());
+        cochain::solve(dims, &entries, want.into_iter().flatten()).residual
+    }
+
     /// The dimension of the classes [`Self::find_start`] chooses between on cells of degree at most
     /// `max_t`, restricted to those of degree at most `low`.
     pub fn choices(&self, p: u32, max_t: i32, low: i32) -> usize {

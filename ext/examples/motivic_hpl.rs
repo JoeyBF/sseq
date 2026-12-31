@@ -22,7 +22,10 @@ use ext::{
     motivic::{
         partial::PartialComplex,
         tau_one::{Lazy, TauOne, unpack_exponents},
-        tensored::{map::CellMap, theta::Thetas},
+        tensored::{
+            map::{CellMap, choose_thetas},
+            theta::Thetas,
+        },
         transfer::{Element, Elements, Transfer},
     },
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
@@ -301,6 +304,33 @@ fn main() -> anyhow::Result<()> {
     };
     eprintln!("functionals: {:.1?}", begin.elapsed());
     let mut transfer = Transfer::new((&q, &bb, &options.cx, &ext), &source, &thetas, &dual);
+    // HPL_THETA_MAPS=<cap>: theta chosen so that the maps of the E_1 cocycles of level at most
+    // one extend, before anything reads it.
+    if let Ok(cap) = std::env::var("HPL_THETA_MAPS") {
+        let cap: i32 = cap.parse()?;
+        let begin = Instant::now();
+        let max_s = options.max_n + 2;
+        let maps: Vec<CellMap<'_, SavedBackbone>> = (0..elements.len() as u32)
+            .filter(|&x| {
+                let (a, u, _, k) = elements.get(x);
+                k <= 1 && a + k >= 1 && 2 * (2 * u - a) <= options.max_n
+            })
+            .filter_map(|x| {
+                let cells = transfer.element_cells(&elements, x);
+                let top = cells.iter().map(|g| g.0).max()?;
+                Some(CellMap::new(&thetas, cells, max_s.min(top + 2 * cap)))
+            })
+            .collect();
+        let max_p = cap as u32;
+        for c in choose_thetas(&thetas, &maps, max_p, solved) {
+            eprintln!("  {c:?}");
+        }
+        eprintln!(
+            "theta chosen for {} maps of level at most one: {:.1?}",
+            maps.len(),
+            begin.elapsed()
+        );
+    }
     // Computes the differential of the elements `xs` from the power `low` to those known.
     let mut compute = |complex: &mut PartialComplex, xs: &[usize], low: u32| {
         let (start, cpu) = (Instant::now(), cpu_secs());

@@ -4,7 +4,7 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 use super::{
     doubled::{Context, DoubledLift, Elt, Values, ones, operation_degree},
-    start::Found,
+    start::{Found, NoSolution},
 };
 use crate::{
     koszul_lift::{Classical, D1Source, Prepared},
@@ -88,9 +88,7 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 continue;
             }
             let start = std::time::Instant::now();
-            let max_t = self.solved_through(p);
-            // theta_1 is the class that is not zero.
-            let found = self.lift().find_start(p, max_t, |_| p == 1);
+            let found = self.prepare_power(p, |_| false);
             let Found {
                 unknowns,
                 classes,
@@ -102,6 +100,18 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 start.elapsed()
             );
         }
+    }
+
+    /// Solves for $\theta_p$ again, adding the class $i$ to the default if `toggle(i)`. The default
+    /// is the class that is not zero for $p = 1$, and no class above.
+    pub(super) fn prepare_power(
+        &self,
+        p: u32,
+        toggle: impl Fn(usize) -> bool,
+    ) -> Result<Found, NoSolution> {
+        self.values.forget(p);
+        let choose = |i| (p == 1) != toggle(i);
+        self.lift().find_start(p, self.solved_through(p), choose)
     }
 
     /// The dimension of the choices of $\theta_p$ the equation leaves on generators of degree at most

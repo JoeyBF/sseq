@@ -13,6 +13,9 @@ pub(super) type Entries = Vec<(usize, usize)>;
 pub(super) struct Solution {
     pub(super) cochain: Option<FpVector>,
     pub(super) cocycles: Subspace,
+    /// What is left of the coboundary asked for: zero on the pivots of the image, so a normal
+    /// form modulo it, linear in what was asked for.
+    pub(super) residual: FpVector,
 }
 
 /// Solves $\delta c = w$ for $w$ the sum of the basis elements in `want`, where $\delta$ is `entries`
@@ -45,6 +48,7 @@ pub(super) fn solve(
     Solution {
         cochain: left.is_zero().then_some(cochain),
         cocycles: m.compute_kernel(),
+        residual: left,
     }
 }
 

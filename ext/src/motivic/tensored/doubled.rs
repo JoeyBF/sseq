@@ -563,6 +563,15 @@ pub struct Values {
     pub(crate) starts: DashMap<u32, Arc<Start>>,
 }
 
+impl Values {
+    /// Forgets every value at a power from `p` on, to solve for them again.
+    pub(crate) fn forget(&self, p: u32) {
+        self.base.retain(|k, _| k.0 < p);
+        self.cells.retain(|k, _| k.0 < p);
+        self.starts.retain(|&q, _| q < p);
+    }
+}
+
 /// A series $X = \sum \tau^p X_p$ of maps
 /// $X_p \colon P_a \to \Gamma_{2p} \otimes P'_{a - 2p - s}$ on the classical resolutions, extended
 /// to $\Gamma \otimes P$ by the Cartan formula, that solves [`Self::equation`].

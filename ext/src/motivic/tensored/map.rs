@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use fp::vector::FpVector;
+
 use super::{
     doubled::{Context, DoubledLift, Elt, Sum, Values, collect},
     start::NoSolution,
@@ -10,7 +12,7 @@ use super::{
 use crate::{
     algebraic_novikov::{QMono, qmono_len},
     koszul_lift::gen_degree,
-    motivic::equation::Equation,
+    motivic::{cochain, equation::Equation},
     tau_lift::{Backbone, Gen},
 };
 
@@ -105,6 +107,31 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
         (counts, None)
     }
 
+    /// The degree through which $\Phi_p$ is solved for to be read through stem `max_n`.
+    fn through(&self, p: u32, max_n: i32) -> i32 {
+        2 * ((max_n + self.shift.0 + 2 * p as i32 + 1) / 2)
+    }
+
+    /// The first power solved for: zero for a map of order one, where $\Phi_0$ is not the given
+    /// unit alone.
+    fn first_power(&self) -> u32 {
+        u32::from(self.order == 0)
+    }
+
+    /// Solves for the default $\Phi_p$ through stem `max_n` again.
+    fn solve_power(&self, p: u32, max_n: i32) -> Result<(), NoSolution> {
+        self.values.forget(p);
+        self.lift()
+            .find_start(p, self.through(p, max_n), |_| false)?;
+        Ok(())
+    }
+
+    /// What is left of the obstruction to $\Phi_p$ through stem `max_n` modulo coboundaries.
+    fn residual(&self, p: u32, max_n: i32) -> FpVector {
+        self.values.forget(p);
+        self.lift().residual(p, self.through(p, max_n))
+    }
+
     /// [`Self::prepare`], adding to $\Phi_p$ the class $i$ if `choose(p, i)`. Returns how many there
     /// are for each $p$.
     fn prepare_with(
@@ -119,6 +146,110 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
             })
             .collect()
     }
+}
+
+/// How [`choose_thetas`] went at one power.
+#[derive(Debug)]
+pub struct Chosen {
+    pub p: u32,
+    /// The number of classes $\theta_p$ can be changed by.
+    pub classes: usize,
+    /// Those added to the default.
+    pub toggled: Vec<usize>,
+    /// The maps solved for at this power, and those with no $\Phi_p$ for the $\theta_p$ chosen.
+    pub solved: usize,
+    pub failed: Vec<usize>,
+}
+
+/// Chooses each $\theta_p$, $p$ at most `max_p`, so that the maps extend through stem `max_n`, and
+/// solves for those maps through it; a map left with no solution is dropped from the
+/// constraints above. Not to be called from several threads at once, nor once anything has read
+/// a $\theta_p$ with $p \leq$ `max_p`.
+///
+/// Given every value below $p$, the obstruction to $\Phi_p$ is affine in $\theta_p$, as $\theta_p$
+/// enters the part at $\tau^p$ of $D \Phi = \Phi D$ only through $\theta_p \Phi_0$ and
+/// $\Phi_0 \theta_p$. So the classes added to the default solve a linear system, the reductions of
+/// the obstructions modulo coboundaries being linear. The maps are taken in order, each kept as a
+/// constraint if the system stays solvable with it, and the solution is the one the quasi-inverse
+/// gives, so that the choice is determined by the order of the maps alone.
+pub fn choose_thetas<B: Backbone + Sync>(
+    thetas: &Thetas<'_, B>,
+    maps: &[CellMap<'_, B>],
+    max_p: u32,
+    max_n: i32,
+) -> Vec<Chosen> {
+    let mut alive: Vec<bool> = (maps.iter())
+        .map(|m| m.first_power() > 0 || m.solve_power(0, max_n).is_ok())
+        .collect();
+    let mut out = Vec::new();
+    for p in 1..=max_p {
+        let found = thetas.prepare_power(p, |_| false);
+        let classes = found
+            .unwrap_or_else(|_| panic!("theta_{p} has no solution"))
+            .classes;
+        let active: Vec<usize> = (0..maps.len())
+            .filter(|&i| alive[i] && maps[i].max_p >= p)
+            .collect();
+        let base: Vec<FpVector> = active.iter().map(|&i| maps[i].residual(p, max_n)).collect();
+        let mut toggled = Vec::new();
+        if classes > 0 && base.iter().any(|r| !r.is_zero()) {
+            // The change in each residual by each class.
+            let by_class: Vec<Vec<FpVector>> = (0..classes)
+                .map(|k| {
+                    thetas
+                        .prepare_power(p, |i| i == k)
+                        .expect("a class keeps a solution");
+                    let rs = active.iter().map(|&i| maps[i].residual(p, max_n));
+                    (rs.zip(&base))
+                        .map(|(mut r, r0)| {
+                            r.add(r0, 1);
+                            r
+                        })
+                        .collect()
+                })
+                .collect();
+            let solve = |kept: &[usize]| -> Option<FpVector> {
+                let mut entries = Vec::new();
+                let mut want = Vec::new();
+                let mut offset = 0;
+                for &j in kept {
+                    for (k, changes) in by_class.iter().enumerate() {
+                        entries.extend(changes[j].iter_nonzero().map(|(c, _)| (k, offset + c)));
+                    }
+                    want.extend(base[j].iter_nonzero().map(|(c, _)| offset + c));
+                    offset += base[j].len();
+                }
+                cochain::solve((classes, offset), &entries, want).cochain
+            };
+            let mut kept: Vec<usize> = Vec::new();
+            for j in 0..active.len() {
+                kept.push(j);
+                if solve(&kept).is_none() {
+                    kept.pop();
+                }
+            }
+            let c = solve(&kept).expect("the constraints kept are solvable");
+            toggled = c.iter_nonzero().map(|(k, _)| k).collect();
+        }
+        thetas
+            .prepare_power(p, |i| toggled.contains(&i))
+            .expect("the classes chosen keep a solution");
+        let mut failed = Vec::new();
+        for &i in &active {
+            if maps[i].solve_power(p, max_n).is_err() {
+                alive[i] = false;
+                failed.push(i);
+            }
+        }
+        out.push(Chosen {
+            p,
+            classes,
+            toggled,
+            solved: active.len(),
+            failed,
+        });
+    }
+    out
 }
 
 impl<B: Backbone + Sync> DoubledLift<B> for CellMap<'_, B> {
