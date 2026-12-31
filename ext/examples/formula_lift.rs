@@ -2560,6 +2560,10 @@ fn model_report(
     ext: &TauExt,
     (max_n, max_h, max_t): (i32, i32, i32),
 ) -> anyhow::Result<()> {
+    // PATHS=<table>: the rows of a product table by a class of small degree, by path sums.
+    if let Ok(path) = std::env::var("PATHS") {
+        return path_products(k, ext, &path);
+    }
     let (t0, c0) = (Instant::now(), cpu_seconds());
     // MODEL_TRUNC=T: the model with the coefficients of D_M of degree at most T only, timed, and
     // with MODEL_TRUNC_CHECK=1 compared with the terms of degree at most T of the full one.
@@ -2787,6 +2791,163 @@ fn model_report(
         sizes.get(sizes.len() / 2).copied().unwrap_or(0),
         sizes.last().copied().unwrap_or(0)
     );
+    Ok(())
+}
+
+/// The products $\beta x$ of the rows of a product table (`y x product`, classes of `ext`) whose
+/// $\beta$ (class `y`) has filtration at most `PATHS_MAX_S` and degree at most `PATHS_MAX_T`, by
+/// $H_b(x)(g) = \sum b([a_1 | \dots | a_s])\, x(g_s)$ over the paths $g \to g_1 \to \dots \to g_s$
+/// of $D$ through terms of positive degree, $s$ the filtration of $\beta$, with the cobar cocycle
+/// $b = \beta \varphi$, $\varphi([a_1 | \dots | a_k]) = s(a_1 \varphi([a_2 | \dots | a_k]))$
+/// along [`Ktilde::homotopy`]; against the table.
+fn path_products(k: &Ktilde, ext: &TauExt, path: &str) -> anyhow::Result<()> {
+    let max_s: i32 = std::env::var("PATHS_MAX_S").map_or(Ok(3), |v| v.parse())?;
+    let max_t: i32 = std::env::var("PATHS_MAX_T").map_or(Ok(16), |v| v.parse())?;
+    let text = std::fs::read_to_string(path)?;
+    let mut rows: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+    for line in text.lines() {
+        let mut it = line.split(' ');
+        let y: u32 = it.next().unwrap().parse()?;
+        let x: u32 = it.next().unwrap().parse()?;
+        rows.entry(y)
+            .or_default()
+            .push((x, it.next().unwrap().to_string()));
+    }
+    rows.retain(|&y, _| {
+        let c = &ext.classes[y as usize];
+        c.h >= 1 && c.h <= max_s && c.t <= max_t
+    });
+    let deg = &k.lift.deg;
+    let results: Vec<(u32, usize, usize, usize, f64)> = (rows.iter().collect::<Vec<_>>())
+        .into_maybe_par_iter()
+        .map(|(&y, xs)| {
+            let start = Instant::now();
+            let cy = &ext.classes[y as usize];
+            let (sb, tb) = (cy.h, cy.t);
+            let rep_b: FxHashSet<u32> = cy.rep.iter().copied().collect();
+            // phi of a sequence of (degree, index) of Milnor basis elements, first factor first.
+            let mut phi: FxHashMap<Vec<(i32, u32)>, Vec<motivic_products::Cell>> =
+                FxHashMap::default();
+            fn phi_of(
+                k: &Ktilde,
+                memo: &mut FxHashMap<Vec<(i32, u32)>, Vec<motivic_products::Cell>>,
+                seq: &[(i32, u32)],
+            ) -> Vec<motivic_products::Cell> {
+                if seq.is_empty() {
+                    return vec![(k.unit, 0)];
+                }
+                if let Some(v) = memo.get(seq) {
+                    return v.clone();
+                }
+                let rest = phi_of(k, memo, &seq[1..]);
+                let d_rest: i32 = seq[1..].iter().map(|x| x.0).sum();
+                let (d1, c1) = seq[0];
+                let mut prod: Vec<motivic_products::Cell> = Vec::new();
+                for &(g, b) in &rest {
+                    let db = d_rest - k.lift.deg[g as usize];
+                    prod.extend(k.ac.mul(d1, c1, db, b).iter().map(|&i| (g, i)));
+                }
+                prod.sort_unstable();
+                let mut out = Vec::new();
+                for run in prod.chunk_by(|a, b| a == b) {
+                    if run.len() % 2 == 1 {
+                        out.push(run[0]);
+                    }
+                }
+                let v = k.homotopy(seq.len() as i32, d1 + d_rest, i32::MAX, &out);
+                memo.insert(seq.to_vec(), v.clone());
+                v
+            }
+            let mut b_memo: FxHashMap<Vec<(i32, u32)>, bool> = FxHashMap::default();
+            let mut d_memo: FxHashMap<u32, Vec<motivic_products::Cell>> = FxHashMap::default();
+            let (mut same, mut differ) = (0, 0);
+            for (x, want) in xs {
+                let cx = &ext.classes[*x as usize];
+                let rep_x: FxHashSet<u32> = cx.rep.iter().copied().collect();
+                let (h, t) = (cx.h + sb, cx.t + tb);
+                let mut cells = Vec::new();
+                for g in k.cells(h, t, t) {
+                    // Depth-first over the paths, with the sequence so far.
+                    let mut odd_count = false;
+                    let mut stack: Vec<(u32, Vec<(i32, u32)>)> = vec![(g, Vec::new())];
+                    while let Some((z, seq)) = stack.pop() {
+                        let used: i32 = seq.iter().map(|x| x.0).sum();
+                        if seq.len() as i32 == sb {
+                            if used == tb && rep_x.contains(&z) {
+                                let b = *b_memo.entry(seq.clone()).or_insert_with(|| {
+                                    let v = phi_of(k, &mut phi, &seq);
+                                    (v.iter())
+                                        .filter(|&&(c, i)| {
+                                            deg[c as usize] == tb && i == 0 && rep_b.contains(&c)
+                                        })
+                                        .count()
+                                        % 2
+                                        == 1
+                                });
+                                odd_count ^= b;
+                            }
+                            continue;
+                        }
+                        let dz = d_memo
+                            .entry(z)
+                            .or_insert_with(|| k.apply_d(&[(z, 0)], deg[z as usize]))
+                            .clone();
+                        let left = sb - seq.len() as i32;
+                        for (z2, c) in dz {
+                            let cd = deg[z as usize] - deg[z2 as usize];
+                            // Each later step needs degree at least one.
+                            if cd < 1 || used + cd + (left - 1) > tb {
+                                continue;
+                            }
+                            let mut s2 = seq.clone();
+                            s2.push((cd, c));
+                            stack.push((z2, s2));
+                        }
+                    }
+                    if odd_count {
+                        cells.push(g);
+                    }
+                }
+                let got = match ext.classify(&cells, cy.w + cx.w) {
+                    None => "!".to_string(),
+                    Some(mut v) if !v.is_empty() => {
+                        v.sort_unstable();
+                        (v.iter())
+                            .map(|(c, e)| format!("{c}:{e}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    }
+                    Some(_) => "0".to_string(),
+                };
+                let mut w: Vec<&str> = want.split(',').collect();
+                w.sort_unstable();
+                let mut g: Vec<&str> = got.split(',').collect();
+                g.sort_unstable();
+                if w == g {
+                    same += 1;
+                } else {
+                    if differ < 3 {
+                        eprintln!("  {y} (s {sb}, t {tb}) {x}: table {want}, paths {got}");
+                    }
+                    differ += 1;
+                }
+            }
+            (y, same, differ, phi.len(), start.elapsed().as_secs_f64())
+        })
+        .collect();
+    let (mut same, mut differ) = (0, 0);
+    for (y, a, b, p, secs) in &results {
+        let c = &ext.classes[*y as usize];
+        eprintln!(
+            "  beta {y} (n {}, s {}, w {}): {a} agree, {b} differ, {p} bar elements, {secs:.1} s",
+            c.n(),
+            c.h,
+            c.w
+        );
+        same += a;
+        differ += b;
+    }
+    eprintln!("paths: {same} agree, {differ} differ");
     Ok(())
 }
 
