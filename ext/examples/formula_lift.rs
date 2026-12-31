@@ -3279,14 +3279,17 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
     eprintln!("rows by (s, t) of the factor that acts: {by_beta:?}");
     let t1 = Instant::now();
     let reached = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<(bool, bool)> = (&rows)
+    let mut by_x: BTreeMap<u32, Vec<(u32, &String)>> = BTreeMap::new();
+    for (y, x, want) in &rows {
+        by_x.entry(*x).or_default().push((*y, want));
+    }
+    let results: Vec<(bool, bool)> = (by_x.iter().collect::<Vec<_>>())
         .into_maybe_par_iter()
-        .map(|(y, x, want)| {
-            let (cy, cx) = (&kext.classes[*y as usize], &kext.classes[*x as usize]);
-            let (s, t, w) = (cy.h + cx.h, cy.t + cx.t, cy.w + cx.w);
+        .flat_map_iter(|(&x, ys)| {
+            let cx = &kext.classes[x as usize];
             let rep_x: FxHashSet<u32> = cx.rep.iter().copied().collect();
-            let rep_b: FxHashSet<u32> = cy.rep.iter().copied().collect();
-            // G(z): the chain map of x lifted to the level of z, on z, memoized.
+            // G(z): the chain map of x lifted to the level of z, on z, memoized; it does not
+            // depend on the factor that acts.
             let memo: std::cell::RefCell<FxHashMap<u32, Vec<motivic_products::Cell>>> =
                 Default::default();
             fn g_of(
@@ -3309,7 +3312,7 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
                     return v.clone();
                 }
                 let mut sum: Vec<motivic_products::Cell> = Vec::new();
-                for (z2, c) in k.apply_d_once(&[(z, 0)], dz) {
+                for (z2, c) in k.apply_d(&[(z, 0)], dz) {
                     let cd = dz - deg[z2 as usize];
                     let left = k.level[z2 as usize] - sx;
                     // Each step lowers the degree by at least one.
@@ -3334,35 +3337,43 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
                 memo.insert(z, v.clone());
                 v
             }
-            let value = |g: u32| -> bool {
-                let v = g_of(k, &rep_x, (cx.h, cx.t), &mut memo.borrow_mut(), g);
-                (v.iter())
-                    .filter(|&&(c, i)| i == 0 && deg[c as usize] == cy.t && rep_b.contains(&c))
-                    .count()
-                    % 2
-                    == 1
-            };
-            let got = e1_cocycle(s, t, &|g| {
-                k.level[g as usize] == s && deg[g as usize] == t && value(g)
-            });
-            reached.fetch_add(memo.borrow().len(), std::sync::atomic::Ordering::Relaxed);
-            // The table's product as a cocycle of K~, then on E_1.
-            let mut zc: Vec<u32> = Vec::new();
-            if want != "0" {
-                for term in want.split(',') {
-                    let c: u32 = term.split(':').next().unwrap().parse().unwrap();
-                    zc.extend(&kext.classes[c as usize].rep);
+            let mut out = Vec::new();
+            for &(y, want) in ys {
+                let cy = &kext.classes[y as usize];
+                let (s, t, w) = (cy.h + cx.h, cy.t + cx.t, cy.w + cx.w);
+                let rep_b: FxHashSet<u32> = cy.rep.iter().copied().collect();
+                let value = |g: u32| -> bool {
+                    let v = g_of(k, &rep_x, (cx.h, cx.t), &mut memo.borrow_mut(), g);
+                    (v.iter())
+                        .filter(|&&(c, i)| i == 0 && deg[c as usize] == cy.t && rep_b.contains(&c))
+                        .count()
+                        % 2
+                        == 1
+                };
+                let got = e1_cocycle(s, t, &|g| {
+                    k.level[g as usize] == s && deg[g as usize] == t && value(g)
+                });
+
+                // The table's product as a cocycle of K~, then on E_1.
+                let mut zc: Vec<u32> = Vec::new();
+                if want != "0" {
+                    for term in want.split(',') {
+                        let c: u32 = term.split(':').next().unwrap().parse().unwrap();
+                        zc.extend(&kext.classes[c as usize].rep);
+                    }
                 }
+                zc.sort_unstable();
+                let zc: FxHashSet<u32> = (zc.chunk_by(|a, b| a == b))
+                    .filter(|r| r.len() % 2 == 1)
+                    .map(|r| r[0])
+                    .collect();
+                let wantc = e1_cocycle(s, t, &|g| zc.contains(&g));
+                let a = homology.classify(&got, w);
+                let b = homology.classify(&wantc, w);
+                out.push((a.is_some() && a == b, a.is_none()));
             }
-            zc.sort_unstable();
-            let zc: FxHashSet<u32> = (zc.chunk_by(|a, b| a == b))
-                .filter(|r| r.len() % 2 == 1)
-                .map(|r| r[0])
-                .collect();
-            let wantc = e1_cocycle(s, t, &|g| zc.contains(&g));
-            let a = homology.classify(&got, w);
-            let b = homology.classify(&wantc, w);
-            (a.is_some() && a == b, a.is_none())
+            reached.fetch_add(memo.borrow().len(), std::sync::atomic::Ordering::Relaxed);
+            out
         })
         .collect();
     let same = results.iter().filter(|r| r.0).count();
