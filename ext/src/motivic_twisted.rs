@@ -224,11 +224,15 @@ fn right_gamma<B: Backbone>(
     d: i32,
     kk: &QMono,
     dk: i32,
+    max_coefficient: i32,
 ) -> Vec<(u32, u32, u8)> {
     let mut out: Vec<(u32, u32, u8)> = Vec::new();
     for (c, idx, e) in x {
         let gc = lift.gens[c as usize];
         for sp in table.get(ac, d - lift.deg[c as usize], idx).iter() {
+            if sp.opd > max_coefficient {
+                continue;
+            }
             for k2 in act(table.id, d1, sp.t, *kk).iter() {
                 let Some(sum) = gamma_mul(&gc.2, k2) else {
                     continue;
@@ -273,6 +277,9 @@ pub struct GammaLinear<'s, 'r, B> {
     ac: AcMul,
     table: SplitTable,
     d1: &'s D1Source<'r, B>,
+    /// The largest degree of a coefficient [`Self::terms_of`] gives on cells with $K \ne 0$;
+    /// those of higher degree are left out.
+    max_coefficient: i32,
 }
 
 impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
@@ -283,7 +290,16 @@ impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
             ac: AcMul::new(max_t),
             table: SplitTable::default(),
             d1,
+            max_coefficient: i32::MAX,
         }
+    }
+
+    /// The same source, giving on cells with $K \ne 0$ only the terms whose coefficient has
+    /// degree at most `max`: each comes from the splits $P(R) = P(R_1) P(R_2)$ with
+    /// $|Q(E) P(R_1)| \le$ `max`, so the others are not enumerated.
+    pub fn with_max_coefficient(mut self, max: i32) -> Self {
+        self.max_coefficient = max;
+        self
     }
 
     /// The terms of $D_m$, $m \ge 1$, on `g`, as one list.
@@ -299,11 +315,20 @@ impl<'s, 'r, B: Backbone + Sync> GammaLinear<'s, 'r, B> {
         let dx = lift.deg[x as usize];
         let base = (lift.d[x as usize].iter().flatten()).map(|&(c, i, e)| (c, u32::from(i), e));
         let dk = lift.deg[g as usize] - dx;
-        let mut v: Vec<Term> =
-            right_gamma(lift, &self.ac, &self.table, self.d1, base, dx, &gen_.2, dk)
-                .into_iter()
-                .map(|(c, i, e)| (c, i as u16, e))
-                .collect();
+        let mut v: Vec<Term> = right_gamma(
+            lift,
+            &self.ac,
+            &self.table,
+            self.d1,
+            base,
+            dx,
+            &gen_.2,
+            dk,
+            self.max_coefficient,
+        )
+        .into_iter()
+        .map(|(c, i, e)| (c, i as u16, e))
+        .collect();
         v.sort_unstable();
         v
     }
@@ -559,7 +584,17 @@ impl<'k, 'a, 'r, B: Backbone + Sync> Twisted<'k, 'a, 'r, B> {
     fn times_gamma(&self, x: &[Cell], d: i32, kk: &QMono) -> Vec<Cell> {
         let terms = x.iter().map(|&(c, i)| (c, i, 0u8));
         let (lift, ac, table) = (&self.k.lift, &self.k.ac, &self.table);
-        let out = right_gamma(lift, ac, table, self.d1, terms, d, kk, self.gdeg[kk]);
+        let out = right_gamma(
+            lift,
+            ac,
+            table,
+            self.d1,
+            terms,
+            d,
+            kk,
+            self.gdeg[kk],
+            i32::MAX,
+        );
         out.into_iter().map(|(c, i, _)| (c, i)).collect()
     }
 

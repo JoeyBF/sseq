@@ -1288,6 +1288,28 @@ fn main() -> anyhow::Result<()> {
         let all: Vec<u32> = (0..n as u32).collect();
         let delta = gl.delta(&all);
         eprintln!("delta: {} terms, {:.1?}", delta.len(), start.elapsed());
+        if std::env::var("DELTA_STATS").is_ok() {
+            // By power of tau: entries keeping K, keeping |K| only, and changing |K|.
+            let mut by_e: BTreeMap<u8, [usize; 3]> = BTreeMap::new();
+            for &(g, j, e) in &delta {
+                let (kg, kj) = (&lean.gens[g as usize].2, &lean.gens[j as usize].2);
+                let len = |k: &L| k.iter().map(|&x| x as u32).sum::<u32>();
+                let slot = if kg == kj {
+                    0
+                } else if len(kg) == len(kj) {
+                    1
+                } else {
+                    2
+                };
+                by_e.entry(e).or_default()[slot] += 1;
+            }
+            for (e, c) in by_e {
+                eprintln!(
+                    "DELTA tau^{e}: same K {}, same |K| other K {}, |K| changed {}",
+                    c[0], c[1], c[2]
+                );
+            }
+        }
         let skeleton = ext::motivic_sphere::skeleton(lean.gens.clone());
         let ext = TauExt::with_delta(&skeleton, delta.clone(), max_h);
         eprintln!(
@@ -1298,6 +1320,12 @@ fn main() -> anyhow::Result<()> {
         let probe: Vec<u32> = plain.iter().map(|&g| g as u32).collect();
         // MODEL=1 too: the minimal model on the lazy complex, D read only where it is needed.
         if std::env::var("MODEL").is_ok() {
+            let gl = match std::env::var("MODEL_TRUNC") {
+                Ok(t) if std::env::var("MODEL_TRUNC_CHECK").is_err() => {
+                    gl.with_max_coefficient(t.parse()?)
+                }
+                _ => gl,
+            };
             let k = Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &probe);
             return model_report(&k, &delta, &ext, (max_n, max_h, max_t));
         }
@@ -2533,6 +2561,52 @@ fn model_report(
     (max_n, max_h, max_t): (i32, i32, i32),
 ) -> anyhow::Result<()> {
     let (t0, c0) = (Instant::now(), cpu_seconds());
+    // MODEL_TRUNC=T: the model with the coefficients of D_M of degree at most T only, timed, and
+    // with MODEL_TRUNC_CHECK=1 compared with the terms of degree at most T of the full one.
+    if let Ok(tr) = std::env::var("MODEL_TRUNC") {
+        let tr: i32 = tr.parse()?;
+        let (t1, c1) = (Instant::now(), cpu_seconds());
+        let mt = ext::motivic_minimal::Minimal::truncated(k, delta, max_n, max_h, tr);
+        let terms: usize = mt.d.iter().map(Vec::len).sum();
+        let digest = |d: &[Vec<(u32, u32)>]| {
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            d.hash(&mut h);
+            h.finish()
+        };
+        eprintln!("truncated D_M digest {:016x}", digest(&mt.d));
+        eprintln!(
+            "truncated model, coefficients of degree <= {tr}: {} generators ({} reached), D_M {terms} terms, {:.1?}, {:.0} s of CPU",
+            mt.len(),
+            mt.reached,
+            t1.elapsed(),
+            cpu_seconds() - c1
+        );
+        if std::env::var("MODEL_TRUNC_CHECK").is_err() {
+            return Ok(());
+        }
+        let full = ext::motivic_minimal::Minimal::new(k, delta, max_n, max_h);
+        let mut differ = 0usize;
+        let mut kept = 0usize;
+        let mut lows: Vec<Vec<(u32, u32)>> = Vec::new();
+        for m in 0..full.len() {
+            let low: Vec<_> = (full.d[m].iter())
+                .filter(|&&(m2, _)| full.deg[m] - full.deg[m2 as usize] <= tr)
+                .copied()
+                .collect();
+            kept += low.len();
+            if low != mt.d[m] {
+                differ += 1;
+            }
+            lows.push(low);
+        }
+        let all: usize = full.d.iter().map(Vec::len).sum();
+        eprintln!("full D_M below the bound, digest {:016x}", digest(&lows));
+        eprintln!(
+            "truncation check: {differ} generators differ; the full D_M has {kept} of its {all} terms in degree <= {tr}"
+        );
+        return Ok(());
+    }
     let m = tracing::info_span!("model")
         .in_scope(|| ext::motivic_minimal::Minimal::new(k, delta, max_n, max_h));
     ext::utils::finish_tracing();

@@ -162,6 +162,9 @@ pub struct Minimal {
     /// A generator of $\tilde K$ in the block of each generator of $M$, distinct for distinct
     /// generators: the free column its cycle is read from.
     pub cell: Vec<u32>,
+    /// The largest degree of a coefficient of $D_M$ computed: the terms of higher degree are
+    /// dropped, which changes none of lower degree, since degrees add under composition.
+    pub max_coefficient: i32,
 }
 
 impl Minimal {
@@ -172,6 +175,17 @@ impl Minimal {
     ///
     /// The generators of stem `max_stem + 1` are those $D_M$ lands on; they carry no $D_M$.
     pub fn new(k: &Ktilde, delta: &[(u32, u32, u8)], max_stem: i32, max_level: i32) -> Self {
+        Self::truncated(k, delta, max_stem, max_level, i32::MAX)
+    }
+
+    /// [`Self::new`] with the terms of $D_M$ of coefficient degree at most `max_coefficient`.
+    pub fn truncated(
+        k: &Ktilde,
+        delta: &[(u32, u32, u8)],
+        max_stem: i32,
+        max_level: i32,
+        max_coefficient: i32,
+    ) -> Self {
         let n_gens = k.lift.gens.len();
         let deg = &k.lift.deg;
         let stem = |g: usize| deg[g] - k.level[g];
@@ -396,6 +410,7 @@ impl Minimal {
             tau,
             cell,
             reached: 0,
+            max_coefficient,
         };
         let memo = Memo::new(n_gens);
         let roots: Vec<u32> = (0..out.iota.len())
@@ -419,8 +434,13 @@ impl Minimal {
 
     /// $D_+ g$ on a generator, computed once.
     fn d_plus_of<'m>(&self, k: &Ktilde, memo: &'m Memo, g: u32) -> &'m [Cell] {
-        memo.d_plus[g as usize]
-            .get_or_init(|| self.d_plus(k, &[(g, 0)], k.lift.deg[g as usize]).into())
+        memo.d_plus[g as usize].get_or_init(|| {
+            let deg = &k.lift.deg;
+            let d = deg[g as usize];
+            let mut y = self.d_plus(k, &[(g, 0)], d);
+            y.retain(|&(g2, _)| d - deg[g2 as usize] <= self.max_coefficient);
+            y.into()
+        })
     }
 
     /// The generators $g'$ whose $R(g')$ the value $R(g)$ reads: those of $h g''$ for the terms
@@ -552,6 +572,9 @@ impl Minimal {
             let t = self.target(k, memo, g2);
             for terms in t.chunk_by(|x, y| x.0 == y.0) {
                 let m = terms[0].0;
+                if d - self.deg[m as usize] > self.max_coefficient {
+                    continue;
+                }
                 let ed = deg[g2 as usize] - self.deg[m as usize];
                 let len = k.ac.dim(d - self.deg[m as usize]).div_ceil(64);
                 let v = sum.entry(m).or_insert_with(|| vec![0; len]);
