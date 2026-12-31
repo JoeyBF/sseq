@@ -13,9 +13,6 @@ pub(super) type Entries = Vec<(usize, usize)>;
 pub(super) struct Solution {
     pub(super) cochain: Option<FpVector>,
     pub(super) cocycles: Subspace,
-    /// What is left of the coboundary asked for: zero on the pivots of the image, so a normal
-    /// form modulo it, linear in what was asked for.
-    pub(super) residual: FpVector,
 }
 
 /// Solves $\delta c = w$ for $w$ the sum of the basis elements in `want`, where $\delta$ is `entries`
@@ -48,8 +45,17 @@ pub(super) fn solve(
     Solution {
         cochain: left.is_zero().then_some(cochain),
         cocycles: m.compute_kernel(),
-        residual: left,
     }
+}
+
+/// The image of a coboundary given as in [`solve`]: reducing by it gives the normal form
+/// modulo it vanishing on its pivots, linear in what is reduced.
+pub(super) fn image((source, target): (usize, usize), entries: &Entries) -> Subspace {
+    let mut image = Matrix::new(TWO, source, target);
+    for &(i, j) in entries {
+        image.row_mut(i).add_basis_element(j, 1);
+    }
+    Subspace::from_matrix(image)
 }
 
 /// Representatives of a basis of the span of `cocycles` modulo the image of a coboundary, given as
@@ -59,11 +65,7 @@ pub(super) fn classes(
     (source, target): (usize, usize),
     entries: &Entries,
 ) -> Vec<FpVector> {
-    let mut image = Matrix::new(TWO, source, target);
-    for &(i, j) in entries {
-        image.row_mut(i).add_basis_element(j, 1);
-    }
-    let image = Subspace::from_matrix(image);
+    let image = image((source, target), entries);
     let mut rest: Vec<FpVector> = cocycles.into_iter().collect();
     for z in &mut rest {
         image.reduce(z.as_slice_mut());

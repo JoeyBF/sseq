@@ -2,7 +2,7 @@
 
 use std::{ops::Range, sync::Arc};
 
-use fp::{prime::TWO, vector::FpVector};
+use fp::{matrix::Subspace, prime::TWO, vector::FpVector};
 use maybe_rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -40,6 +40,12 @@ struct Basis {
     by_cell: Vec<(Gen, Range<usize>)>,
     elements: Vec<(Gen, QMono)>,
     index: FxHashMap<(Gen, QMono), usize>,
+}
+
+/// The cochains the obstruction to $X_p$ lives in, and the image of the coboundary into them.
+pub struct Reduction {
+    to: Basis,
+    image: Subspace,
 }
 
 /// There is no $X_p$ given those before.
@@ -109,13 +115,11 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
         Ok(found)
     }
 
-    /// What is left of the obstruction to $X_p$ on cells of degree at most `max_t` once reduced
-    /// modulo coboundaries: zero exactly when [`Self::find_start`] has a solution, and linear in the
+    /// What is left of the obstruction to $X_p$ once reduced modulo coboundaries: zero exactly when [`Self::find_start`] has a solution, and linear in the
     /// obstruction.
-    pub(super) fn residual(&self, p: u32, max_t: i32) -> FpVector {
-        let a = self.shift().0 + 2 * p as i32;
-        let [from, to] = [a, a + 1].map(|a| self.cochains(p, a, max_t));
-        self.fill_for(p, &to);
+    pub(super) fn residual(&self, p: u32, reduction: &Reduction) -> FpVector {
+        let to = &reduction.to;
+        self.fill_for(p, to);
         let want: Vec<Vec<usize>> = (to.by_cell.iter())
             .map(|x| x.0)
             .collect::<Vec<_>>()
@@ -125,9 +129,22 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
                 hit.map(|k| to.index[&(y, k)]).collect()
             })
             .collect();
+        let mut out = FpVector::new(TWO, to.elements.len());
+        for i in want.into_iter().flatten() {
+            out.add_basis_element(i, 1);
+        }
+        reduction.image.reduce(out.as_slice_mut());
+        out
+    }
+
+    /// What [`Self::residual`] reduces by for $X_p$ on cells of degree at most `max_t`, which does
+    /// not depend on the values.
+    pub(super) fn reduction(&self, p: u32, max_t: i32) -> Reduction {
+        let a = self.shift().0 + 2 * p as i32;
+        let [from, to] = [a, a + 1].map(|a| self.cochains(p, a, max_t));
         let entries = self.coboundary(&from, &to);
-        let dims = (from.elements.len(), to.elements.len());
-        cochain::solve(dims, &entries, want.into_iter().flatten()).residual
+        let image = cochain::image((from.elements.len(), to.elements.len()), &entries);
+        Reduction { to, image }
     }
 
     /// The dimension of the classes [`Self::find_start`] chooses between on cells of degree at most

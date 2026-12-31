@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use fp::vector::FpVector;
+use maybe_rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use super::{
     doubled::{Context, DoubledLift, Elt, Sum, Values, collect},
-    start::NoSolution,
+    start::{NoSolution, Reduction},
     theta::Thetas,
 };
 use crate::{
@@ -126,10 +128,10 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
         Ok(())
     }
 
-    /// What is left of the obstruction to $\Phi_p$ through stem `max_n` modulo coboundaries.
-    fn residual(&self, p: u32, max_n: i32) -> FpVector {
+    /// What is left of the obstruction to $\Phi_p$ modulo coboundaries.
+    fn residual(&self, p: u32, reduction: &Reduction) -> FpVector {
         self.values.forget(p);
-        self.lift().residual(p, self.through(p, max_n))
+        self.lift().residual(p, reduction)
     }
 
     /// [`Self::prepare`], adding to $\Phi_p$ the class $i$ if `choose(p, i)`. Returns how many there
@@ -169,16 +171,18 @@ pub struct Chosen {
 /// Given every value below $p$, the obstruction to $\Phi_p$ is affine in $\theta_p$, as $\theta_p$
 /// enters the part at $\tau^p$ of $D \Phi = \Phi D$ only through $\theta_p \Phi_0$ and
 /// $\Phi_0 \theta_p$. So the classes added to the default solve a linear system, the reductions of
-/// the obstructions modulo coboundaries being linear. The maps are taken in order, each kept as a
-/// constraint if the system stays solvable with it, and the solution is the one the quasi-inverse
-/// gives, so that the choice is determined by the order of the maps alone.
+/// the obstructions modulo coboundaries being linear. The constraints are the maps the default
+/// obstructs, then those the solution so far obstructs, until it obstructs no other; they are
+/// taken in order, each kept if the system stays solvable with it, and the solution is the one the
+/// quasi-inverse gives, so that the choice is determined by the order of the maps alone.
 pub fn choose_thetas<B: Backbone + Sync>(
     thetas: &Thetas<'_, B>,
     maps: &[CellMap<'_, B>],
     max_p: u32,
     max_n: i32,
 ) -> Vec<Chosen> {
-    let mut alive: Vec<bool> = (maps.iter())
+    let mut alive: Vec<bool> = maps
+        .into_maybe_par_iter()
         .map(|m| m.first_power() > 0 || m.solve_power(0, max_n).is_ok())
         .collect();
     let mut out = Vec::new();
@@ -190,31 +194,45 @@ pub fn choose_thetas<B: Backbone + Sync>(
         let active: Vec<usize> = (0..maps.len())
             .filter(|&i| alive[i] && maps[i].max_p >= p)
             .collect();
-        let base: Vec<FpVector> = active.iter().map(|&i| maps[i].residual(p, max_n)).collect();
+        let reductions: Vec<Reduction> = (active.as_slice().into_maybe_par_iter())
+            .map(|&i| maps[i].lift().reduction(p, maps[i].through(p, max_n)))
+            .collect();
+        let residual = |j: usize| maps[active[j]].residual(p, &reductions[j]);
+        let base: Vec<FpVector> = (0..active.len())
+            .into_maybe_par_iter()
+            .map(residual)
+            .collect();
+        // The maps constrained, those obstructed by the default or by a choice tried, and the
+        // change in their residuals by each class.
+        let mut constrained: Vec<usize> =
+            (0..active.len()).filter(|&j| !base[j].is_zero()).collect();
+        let mut changes: FxHashMap<usize, Vec<FpVector>> = FxHashMap::default();
         let mut toggled = Vec::new();
-        if classes > 0 && base.iter().any(|r| !r.is_zero()) {
-            // The change in each residual by each class.
-            let by_class: Vec<Vec<FpVector>> = (0..classes)
-                .map(|k| {
-                    thetas
-                        .prepare_power(p, |i| i == k)
-                        .expect("a class keeps a solution");
-                    let rs = active.iter().map(|&i| maps[i].residual(p, max_n));
-                    (rs.zip(&base))
-                        .map(|(mut r, r0)| {
-                            r.add(r0, 1);
-                            r
-                        })
-                        .collect()
-                })
+        while classes > 0 && !constrained.is_empty() {
+            let new: Vec<usize> = (constrained.iter().copied())
+                .filter(|j| !changes.contains_key(j))
                 .collect();
+            for k in (0..classes).filter(|_| !new.is_empty()) {
+                thetas
+                    .prepare_power(p, |i| i == k)
+                    .expect("a class keeps a solution");
+                let rs: Vec<FpVector> = new
+                    .as_slice()
+                    .into_maybe_par_iter()
+                    .map(|&j| residual(j))
+                    .collect();
+                for (&j, mut r) in new.iter().zip(rs) {
+                    r.add(&base[j], 1);
+                    changes.entry(j).or_default().push(r);
+                }
+            }
             let solve = |kept: &[usize]| -> Option<FpVector> {
                 let mut entries = Vec::new();
                 let mut want = Vec::new();
                 let mut offset = 0;
                 for &j in kept {
-                    for (k, changes) in by_class.iter().enumerate() {
-                        entries.extend(changes[j].iter_nonzero().map(|(c, _)| (k, offset + c)));
+                    for (k, change) in changes[&j].iter().enumerate() {
+                        entries.extend(change.iter_nonzero().map(|(c, _)| (k, offset + c)));
                     }
                     want.extend(base[j].iter_nonzero().map(|(c, _)| offset + c));
                     offset += base[j].len();
@@ -222,7 +240,7 @@ pub fn choose_thetas<B: Backbone + Sync>(
                 cochain::solve((classes, offset), &entries, want).cochain
             };
             let mut kept: Vec<usize> = Vec::new();
-            for j in 0..active.len() {
+            for &j in &constrained {
                 kept.push(j);
                 if solve(&kept).is_none() {
                     kept.pop();
@@ -230,16 +248,29 @@ pub fn choose_thetas<B: Backbone + Sync>(
             }
             let c = solve(&kept).expect("the constraints kept are solvable");
             toggled = c.iter_nonzero().map(|(k, _)| k).collect();
+            thetas
+                .prepare_power(p, |i| toggled.contains(&i))
+                .expect("the classes chosen keep a solution");
+            let broken: Vec<usize> = (0..active.len())
+                .into_maybe_par_iter()
+                .filter(|j| !constrained.contains(j))
+                .filter(|&j| !residual(j).is_zero())
+                .collect();
+            if broken.is_empty() {
+                break;
+            }
+            constrained.extend(broken);
+            constrained.sort_unstable();
         }
         thetas
             .prepare_power(p, |i| toggled.contains(&i))
             .expect("the classes chosen keep a solution");
-        let mut failed = Vec::new();
-        for &i in &active {
-            if maps[i].solve_power(p, max_n).is_err() {
-                alive[i] = false;
-                failed.push(i);
-            }
+        let failed: Vec<usize> = (active.as_slice().into_maybe_par_iter())
+            .copied()
+            .filter(|&i| maps[i].solve_power(p, max_n).is_err())
+            .collect();
+        for &i in &failed {
+            alive[i] = false;
         }
         out.push(Chosen {
             p,
