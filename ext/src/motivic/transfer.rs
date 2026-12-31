@@ -629,6 +629,240 @@ impl<'a, B: Backbone + Sync> Transfer<'a, B> {
     }
 }
 
+impl<B: Backbone + Sync> Transfer<'_, B> {
+    /// The part of $H_j^T$ with $\tau^b$ of the chain with coordinates `chain` at `key`, for
+    /// $H_j$ the product by $h_j$, $j \geq 1$, on cochains: it reads the coefficient
+    /// $\tau^b P^{2^{j-1}}$ of each term of $D$, so it reaches filtration `a - 2b - 1`, weight
+    /// `u - b - 2^(j-1)`, level `k + 2b`.
+    fn push_h(&self, key: Key, chain: &[u32], j: u32, b: u32) -> Vec<u32> {
+        let (a, u, k) = key;
+        let tgt = self.space(a, u);
+        let src = self.space(a - 2 * b as i32 - 1, u - b as i32 - (1 << (j - 1)));
+        let s = crate::ctau::pack([1u32 << (j - 1)]);
+        let mut out = Vec::new();
+        for &p in chain {
+            let (g, c) = cell(self.q, &tgt, a, p, k);
+            let lifted = self.lifted((g.0, g.1), b);
+            for (g2, e) in self.source.transport(&lifted, g, s) {
+                if e == b {
+                    out.push(position(self.q, &src, &g2, c));
+                }
+            }
+        }
+        out.sort_unstable();
+        cancel_pairs(&mut out);
+        out
+    }
+
+    /// The columns of $H_j^E = p_\infty H_j \iota_\infty$, the product by $h_j$ that homological
+    /// perturbation transfers to $E_1$, on the elements that `keep` keeps, as `(y, e)` for
+    /// $\tau^e y$, for $e$ through `cap`.
+    ///
+    /// $H_j$ commutes with $D$ since $P^{2^{j-1}}$ is dual to a primitive, so this is a chain map
+    /// of the transferred complex. A functional $\psi$ at the target pulls back to the chain
+    /// $\iota_\infty^T H_j^T p_\infty^T \psi$, built like that of [`Self::sweep`]: $p_\infty^T$
+    /// takes $(a, u, k)$ to $(a - 2F, u - F, k + 2F)$ by the steps $h^T \delta_f^T$, then
+    /// [`Self::push_h`], then $\iota_\infty^T$ down to the source.
+    pub fn h_columns(
+        &self,
+        elements: &Elements,
+        j: u32,
+        cap: u32,
+        keep: impl Fn(Element) -> bool,
+    ) -> Vec<(u32, Vec<(u32, u32)>)> {
+        assert!(j >= 1, "h_0 reads Q_0, which the lifts leave out");
+        assert!(
+            self.cx.actions.is_empty(),
+            "products by h_j on the sphere only"
+        );
+        self.thetas.prepare(cap);
+        let hw = 1i32 << (j - 1);
+        let mut keys: Vec<Key> = (0..elements.len() as u32)
+            .map(|i| elements.get(i))
+            .filter(|&x| keep(x))
+            .map(|(a, u, _, k)| (a, u, k))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        // A job: source key, power, functional number at the target, and the chains at each
+        // F of p_infty^T.
+        struct Job {
+            key: Key,
+            e: u32,
+            psi: usize,
+            p: Vec<Vec<u32>>,
+            c: Vec<Vec<u32>>,
+        }
+        let target = |(a, u, k): Key, e: u32| -> Key {
+            let e = e as i32;
+            (a + 2 * e + 1, u + hw + e, k - 2 * e)
+        };
+        let mut jobs: Vec<Job> = Vec::new();
+        for &key in &keys {
+            for e in 0..=cap {
+                let (ta, tu, tk) = target(key, e);
+                if tk < 0 || self.ext.reduced(ta, tu).is_none() {
+                    continue;
+                }
+                let tspace = self.space(ta, tu);
+                for (n, z) in self.dual.towers_at(ta, tu).iter().enumerate() {
+                    let birth = tspace.level(z.psi()[0]) as i32;
+                    if !(birth <= tk && tk < z.death() as i32) {
+                        continue;
+                    }
+                    let psi: Vec<u32> = (z.psi().iter().copied())
+                        .filter(|&p| tspace.level(p) as i32 <= tk)
+                        .collect();
+                    let mut p = vec![Vec::new(); e as usize + 1];
+                    p[0] = psi;
+                    jobs.push(Job {
+                        key,
+                        e,
+                        psi: n,
+                        p,
+                        c: vec![Vec::new(); e as usize + 1],
+                    });
+                }
+            }
+        }
+        let at = |job: &Job, f: u32| -> Key {
+            let (ta, tu, tk) = target(job.key, job.e);
+            (ta - 2 * f as i32, tu - f as i32, tk + 2 * f as i32)
+        };
+        // p_infty^T: the chain at F gathers h^T delta_f^T of those at F - f.
+        let top = jobs.iter().map(|x| x.e).max().unwrap_or(0);
+        for big_f in 1..=top {
+            self.fill(jobs.iter().filter(|x| x.e >= big_f).flat_map(|x| {
+                (1..=big_f).map(move |f| (at(x, big_f - f), &x.p[(big_f - f) as usize][..], f))
+            }));
+            let new: Vec<Vec<u32>> = (&jobs)
+                .into_maybe_par_iter()
+                .map(|x| {
+                    if x.e < big_f {
+                        return Vec::new();
+                    }
+                    let mut acc = Vec::new();
+                    for f in 1..=big_f {
+                        let from = at(x, big_f - f);
+                        let chain = &x.p[(big_f - f) as usize];
+                        if chain.is_empty()
+                            || self
+                                .ext
+                                .reduced(from.0 - 2 * f as i32, from.1 - f as i32)
+                                .is_none()
+                        {
+                            continue;
+                        }
+                        let pushed = self.push(from, chain, f);
+                        let to = at(x, big_f);
+                        acc = xor(&acc, &self.h_transpose(to, &pushed));
+                    }
+                    acc
+                })
+                .collect();
+            for (x, v) in jobs.iter_mut().zip(new) {
+                if x.e >= big_f {
+                    x.p[big_f as usize] = v;
+                }
+            }
+        }
+        // H_j^T at tau^b from F lands on the chain C_{e - F - b} of the source.
+        self.fill(jobs.iter().flat_map(|x| {
+            (0..=x.e)
+                .flat_map(move |f| (0..=x.e - f).map(move |b| (at(x, f), &x.p[f as usize][..], b)))
+        }));
+        let hs: Vec<Vec<Vec<u32>>> = (&jobs)
+            .into_maybe_par_iter()
+            .map(|x| {
+                let mut c = vec![Vec::new(); x.e as usize + 1];
+                for f in 0..=x.e {
+                    if x.p[f as usize].is_empty() {
+                        continue;
+                    }
+                    for b in 0..=x.e - f {
+                        let v = self.push_h(at(x, f), &x.p[f as usize], j, b);
+                        let m = (x.e - f - b) as usize;
+                        c[m] = xor(&c[m], &v);
+                    }
+                }
+                c
+            })
+            .collect();
+        for (x, c) in jobs.iter_mut().zip(hs) {
+            x.c = c;
+        }
+        // iota_infty^T: from m down, C_{m - n} gathers delta_n^T h^T C_m.
+        for m in (1..=top).rev() {
+            let lifted: Vec<(usize, Key, Vec<u32>)> = (0..jobs.len())
+                .filter(|&i| jobs[i].c.get(m as usize).is_some_and(|c| !c.is_empty()))
+                .collect::<Vec<_>>()
+                .into_maybe_par_iter()
+                .map(|i| {
+                    let (a, u, k) = jobs[i].key;
+                    let key = (a + 2 * m as i32 + 1, u + m as i32, k - 2 * m as i32);
+                    (i, key, self.h_transpose(key, &jobs[i].c[m as usize]))
+                })
+                .collect();
+            self.fill(
+                lifted
+                    .iter()
+                    .flat_map(|(_, key, hv)| (1..=m).map(move |n| (*key, &hv[..], n))),
+            );
+            let pushes: Vec<(usize, Vec<Vec<u32>>)> = lifted
+                .into_maybe_par_iter()
+                .map(|(i, key, hv)| (i, (1..=m).map(|n| self.push(key, &hv, n)).collect()))
+                .collect();
+            for (i, vs) in pushes {
+                for (n, v) in (1..=m).zip(vs) {
+                    let slot = &mut jobs[i].c[(m - n) as usize];
+                    *slot = xor(slot, &v);
+                }
+            }
+        }
+        // The values of the functionals on each element of a source key, taken to towers.
+        let mut by: FxHashMap<(Key, u32), Vec<(usize, Vec<u32>)>> = FxHashMap::default();
+        for x in jobs {
+            by.entry((x.key, x.e))
+                .or_default()
+                .push((x.psi, std::mem::take(&mut x.c.into_iter().next().unwrap())));
+        }
+        let mut out = Vec::new();
+        for x in 0..elements.len() as u32 {
+            let el = elements.get(x);
+            if !keep(el) {
+                continue;
+            }
+            let (a, u, i, k) = el;
+            let red = self.ext.reduced(a, u).expect("a tower's space");
+            let u0: FxHashSet<u32> = red.generator(i as usize).iter().copied().collect();
+            let mut column = Vec::new();
+            for e in 0..=cap {
+                let Some(list) = by.get(&((a, u, k), e)) else {
+                    continue;
+                };
+                let (ta, tu, tk) = target((a, u, k), e);
+                let mut list = list.clone();
+                list.sort_unstable_by_key(|x| x.0);
+                let values: Vec<bool> = (list.iter())
+                    .map(|(_, c)| c.iter().filter(|p| u0.contains(p)).count() % 2 == 1)
+                    .collect();
+                for t in self.towers((ta, tu, tk), &values) {
+                    match elements.index(&(ta, tu, t as u32, tk)) {
+                        Some(y) => column.push((y, e)),
+                        None => assert!(
+                            ta + tk > elements.max_s,
+                            "h_{j} tau^{e} of {el:?} reached tower {t} of {:?}, not an element",
+                            (ta, tu, tk)
+                        ),
+                    }
+                }
+            }
+            out.push((x, column));
+        }
+        out
+    }
+}
+
 /// How the functionals alive at a key pair with the towers there.
 struct Pairing {
     /// The functionals alive, by their number in the export.

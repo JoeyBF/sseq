@@ -381,6 +381,13 @@ fn main() -> anyhow::Result<()> {
                     &mut table,
                 )?;
                 let h = read_h(&options.out.join("ctau_export"))?;
+                // HPL_H_TRANSFER=<cap>: the products by h_1..h_4 that perturbation transfers to
+                // E_1 through tau^cap, checked against the export's products mod tau and as chain
+                // maps of the transferred complex; nothing after
+                if let Ok(cap) = std::env::var("HPL_H_TRANSFER") {
+                    h_transfer_check(&options, cap.parse()?, &elements, &complex, &transfer, &h);
+                    break;
+                }
                 let mut factors = factors(&elements, &complex, &homology, options.factor_n);
                 // HPL_MAX_LEVEL=K: only the factors reducing mod tau to levels at most K, which
                 // generate a subring; at level 0 these are classical classes, whose chain maps are
@@ -516,6 +523,96 @@ fn main() -> anyhow::Result<()> {
     }
     eprintln!("done, {:.1?}", begin.elapsed());
     Ok(())
+}
+
+/// Checks the products by $h_j$, $1 \leq j \leq 4$, that [`Transfer::h_columns`] transfers
+/// through $\tau^{\mathrm{cap}}$: modulo $\tau$ against the export's products, and as chain maps,
+/// $\delta^E H + H \delta^E = 0$ in each power where every term it reads is known.
+fn h_transfer_check(
+    options: &Options,
+    cap: u32,
+    elements: &Elements,
+    complex: &PartialComplex,
+    transfer: &Transfer<'_, SavedBackbone>,
+    h: &[FxHashMap<Tower, Vec<Tower>>],
+) {
+    let max_s = options.max_n + 2;
+    for j in 1..h.len().min(5) as u32 {
+        let start = Instant::now();
+        let stem = |(a, u, _, _): Element| 2 * u - a;
+        let filtration = |(a, _, _, k): Element| a + k;
+        // The source of a term of the check is two filtrations below its target.
+        let keep = |x: Element| stem(x) + (1 << j) <= options.max_n && filtration(x) + 2 <= max_s;
+        let cols = transfer.h_columns(elements, j, cap, keep);
+        let mut hx: FxHashMap<u32, Vec<(u32, u32)>> = cols.into_iter().collect();
+        // HPL_H_CONTROL=1: the corrections dropped, which the chain map check must catch
+        if std::env::var("HPL_H_CONTROL").is_ok() {
+            hx.values_mut().for_each(|c| c.retain(|t| t.1 == 0));
+        }
+        let (mut leading, mut leading_bad) = (0usize, 0usize);
+        let mut corrections: BTreeMap<u32, usize> = BTreeMap::new();
+        for (&x, col) in &hx {
+            let mut got: Vec<u32> = col.iter().filter(|t| t.1 == 0).map(|t| t.0).collect();
+            got.sort_unstable();
+            let mut want = transfer.product(elements, &h[j as usize], elements.get(x), 0);
+            want.sort_unstable();
+            leading += 1;
+            if got != want {
+                if leading_bad < 5 {
+                    eprintln!(
+                        "  h_{j} mod tau on {:?}: transferred {got:?}, export {want:?}",
+                        elements.get(x)
+                    );
+                }
+                leading_bad += 1;
+            }
+            for &(_, e) in col.iter().filter(|t| t.1 > 0) {
+                *corrections.entry(e).or_default() += 1;
+            }
+        }
+        // (delta H + H delta)(x) in power e.
+        let (mut checked, mut bad, mut skipped) = (0usize, 0usize, 0usize);
+        for (&x, hcol) in &hx {
+            let dcol = &complex.columns[x as usize];
+            for e in 1..=cap {
+                let mut sum: Vec<u32> = Vec::new();
+                let mut known = complex.known[x as usize] >= e;
+                for &(z, f) in dcol.iter().filter(|t| t.1 <= e) {
+                    match hx.get(&z) {
+                        Some(hz) => sum.extend(hz.iter().filter(|t| t.1 == e - f).map(|t| t.0)),
+                        None => known = false,
+                    }
+                }
+                for &(z, f) in hcol.iter().filter(|t| t.1 < e) {
+                    known &= complex.known[z as usize] >= e - f;
+                    let dz = &complex.columns[z as usize];
+                    sum.extend(dz.iter().filter(|t| t.1 == e - f).map(|t| t.0));
+                }
+                if !known {
+                    skipped += 1;
+                    continue;
+                }
+                let sum = odd(sum);
+                checked += 1;
+                if !sum.is_empty() {
+                    if bad < 5 {
+                        eprintln!(
+                            "  h_{j} not a chain map at {:?}, tau^{e}: {sum:?}",
+                            elements.get(x)
+                        );
+                    }
+                    bad += 1;
+                }
+            }
+        }
+        eprintln!(
+            "h_{j}: {} elements, mod tau {leading_bad} of {leading} differ from the export; \
+             corrections by power {corrections:?}; chain map: {bad} of {checked} fail \
+             ({skipped} not known); {:.1?}",
+            hx.len(),
+            start.elapsed()
+        );
+    }
 }
 
 /// Adds the sorted list `v` to the reduced rows `rows`, keyed by their first entry; false if it is
