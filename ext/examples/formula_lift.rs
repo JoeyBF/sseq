@@ -1290,6 +1290,12 @@ fn main() -> anyhow::Result<()> {
             let skeleton = ext::motivic_sphere::skeleton(lean.gens.clone());
             let probe: Vec<u32> = plain.iter().map(|&g| g as u32).collect();
             let k = Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &probe);
+            // E1_KOSZUL=1: the homotopy through the Koszul contraction and the classical σ.
+            let k = if std::env::var("E1_KOSZUL").is_ok() {
+                k.with_koszul()
+            } else {
+                k
+            };
             return e1_products(&k, None, max_n);
         }
         let all: Vec<u32> = (0..n as u32).collect();
@@ -3303,110 +3309,109 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
     // A factor: its cocycle and (h, t, w).
     type Factor = (Arc<Cocycle>, (i32, i32, i32));
     let reached = std::sync::atomic::AtomicUsize::new(0);
-    // The classes of beta x for each row (id, beta) of each group (x, rows): beta of the chain
-    // map of x lifted to the filtration of beta, read on the cells of the chains of E_1 only.
-    let products =
-        |groups: Vec<(Factor, Vec<(usize, Factor)>)>| -> Vec<(usize, Option<Vec<(u32, u32)>>)> {
-            groups
-                .into_maybe_par_iter()
-                .flat_map_iter(|(fx, rows)| {
-                    let (ux, (sx, tx, wx)) = fx;
-                    let rep_x = |z: u32| value_of(&ux, z);
-                    // G(z): the chain map of x lifted to the level of z, on z, memoized; it does not
-                    // depend on the factor that acts.
-                    let memo: std::cell::RefCell<FxHashMap<u32, Vec<motivic_products::Cell>>> =
-                        Default::default();
-                    fn g_of(
-                        k: &Ktilde,
-                        rep_x: &dyn Fn(u32) -> bool,
-                        (sx, tx): (i32, i32),
-                        memo: &mut FxHashMap<u32, Vec<motivic_products::Cell>>,
-                        z: u32,
-                    ) -> Vec<motivic_products::Cell> {
-                        let deg = &k.lift.deg;
-                        let (lz, dz) = (k.level[z as usize], deg[z as usize]);
-                        if lz == sx {
-                            return if dz == tx && rep_x(z) {
-                                vec![(k.unit, 0)]
-                            } else {
-                                Vec::new()
-                            };
+    // The contracting homotopy on one term (u, b) of degree d, kept: s is linear, and the terms
+    // are shared by the chain maps of every class.
+    let s_memo: DashMap<(motivic_products::Cell, i32), Arc<Vec<motivic_products::Cell>>> =
+        DashMap::new();
+    let s_of = |e: motivic_products::Cell, d: i32| -> Arc<Vec<motivic_products::Cell>> {
+        if let Some(v) = s_memo.get(&(e, d)) {
+            return Arc::clone(&v);
+        }
+        let v = Arc::new(k.homotopy(k.level[e.0 as usize] + 1, d, i32::MAX, &[e]));
+        s_memo.insert((e, d), Arc::clone(&v));
+        v
+    };
+    // The classes of b x for each row (b, x) of indices into `factors`: b of the chain map of x
+    // lifted to the filtration of b, read on the cells of the chains of E_1 only. The chain maps
+    // of the classes x of one (h, t) are lifted together, each term carrying its coefficients for
+    // all of them as bits.
+    let products = |factors: &[Factor], rows: &[(u32, u32)]| -> Vec<Option<Vec<(u32, u32)>>> {
+        let mut groups: BTreeMap<(i32, i32), (Vec<u32>, Vec<(usize, u32, usize)>)> =
+            BTreeMap::new();
+        let mut slot_of: FxHashMap<u32, usize> = FxHashMap::default();
+        for (id, &(b, x)) in rows.iter().enumerate() {
+            let (sx, tx, _) = factors[x as usize].1;
+            let g = groups.entry((sx, tx)).or_default();
+            let j = *slot_of.entry(x).or_insert_with(|| {
+                g.0.push(x);
+                g.0.len() - 1
+            });
+            g.1.push((id, b, j));
+        }
+        let groups: Vec<_> = groups.into_iter().collect();
+        let got: Vec<Vec<(usize, Option<Vec<(u32, u32)>>)>> = groups
+            .into_maybe_par_iter()
+            .map(|((sx, tx), (xs, mut rows))| {
+                let words = xs.len().div_ceil(64);
+                // The x whose cocycles take the value one on a cell of the bottom level.
+                let bottom = |z: u32| -> Bits {
+                    let mut bits = vec![0u64; words];
+                    for (j, &x) in xs.iter().enumerate() {
+                        if value_of(&factors[x as usize].0, z) {
+                            bits[j / 64] |= 1 << (j % 64);
                         }
-                        if let Some(v) = memo.get(&z) {
-                            return v.clone();
-                        }
-                        let mut sum: Vec<motivic_products::Cell> = Vec::new();
-                        for (z2, c) in k.apply_d(&[(z, 0)], dz) {
-                            let cd = dz - deg[z2 as usize];
-                            let left = k.level[z2 as usize] - sx;
-                            // Each step lowers the degree by at least one.
-                            if cd < 1 || deg[z2 as usize] - tx < left {
-                                continue;
-                            }
-                            let below = g_of(k, rep_x, (sx, tx), memo, z2);
-                            let db = deg[z2 as usize] - tx;
-                            for &(u, b) in &below {
-                                let bu = db - deg[u as usize];
-                                sum.extend(k.ac.mul(cd, c, bu, b).iter().map(|&i| (u, i)));
-                            }
-                        }
-                        sum.sort_unstable();
-                        let mut odd = Vec::new();
-                        for run in sum.chunk_by(|a, b| a == b) {
-                            if run.len() % 2 == 1 {
-                                odd.push(run[0]);
-                            }
-                        }
-                        let v = k.homotopy(lz - sx, dz - tx, i32::MAX, &odd);
-                        memo.insert(z, v.clone());
-                        v
                     }
-                    let mut out = Vec::new();
-                    for (id, (ub, (sb, tb, wb))) in rows {
-                        let (s, t, w) = (sb + sx, tb + tx, wb + wx);
-                        let value = |g: u32| -> bool {
-                            let v = g_of(k, &rep_x, (sx, tx), &mut memo.borrow_mut(), g);
-                            (v.iter())
-                                .filter(|&&(c, i)| {
-                                    i == 0 && deg[c as usize] == tb && value_of(&ub, c)
-                                })
-                                .count()
-                                % 2
-                                == 1
-                        };
+                    bits
+                };
+                let mut lift = BatchLift {
+                    k,
+                    at: (sx, tx),
+                    words,
+                    bottom: &bottom,
+                    s_of: &s_of,
+                    memo: FxHashMap::default(),
+                };
+                rows.sort_unstable_by_key(|r| r.1);
+                let mut out = Vec::new();
+                for same in rows.chunk_by(|a, b| a.1 == b.1) {
+                    let b = same[0].1;
+                    let (ub, (sb, tb, wb)) = &factors[b as usize];
+                    let (s, t) = (sb + sx, tb + tx);
+                    // b x on each cell of the chains at (s, t), for every x.
+                    let mut on: FxHashMap<u32, Bits> = FxHashMap::default();
+                    for key in keys(s, t) {
+                        for chain in chains_at(key).iter() {
+                            for &g in chain {
+                                if on.contains_key(&g) {
+                                    continue;
+                                }
+                                let mut bits = vec![0u64; words];
+                                if k.level[g as usize] == s && deg[g as usize] == t {
+                                    for ((c, i), v) in lift.of(g).iter() {
+                                        if *i == 0 && deg[*c as usize] == *tb && value_of(ub, *c) {
+                                            xor_bits(&mut bits, v);
+                                        }
+                                    }
+                                }
+                                on.insert(g, bits);
+                            }
+                        }
+                    }
+                    for &(id, _, j) in same {
+                        let w = wb + factors[xs[j] as usize].1.2;
                         let got = e1_cocycle(s, t, &|g| {
-                            k.level[g as usize] == s && deg[g as usize] == t && value(g)
+                            on.get(&g).is_some_and(|v| v[j / 64] >> (j % 64) & 1 == 1)
                         });
                         out.push((id, homology.classify(&got, w)));
                     }
-                    reached.fetch_add(memo.borrow().len(), std::sync::atomic::Ordering::Relaxed);
-                    out
-                })
-                .collect()
-        };
+                }
+                reached.fetch_add(lift.memo.len(), std::sync::atomic::Ordering::Relaxed);
+                out
+            })
+            .collect();
+        let mut out: Vec<Option<Vec<(u32, u32)>>> = vec![None; rows.len()];
+        for (id, v) in got.into_iter().flatten() {
+            out[id] = v;
+        }
+        out
+    };
     let t1 = Instant::now();
     let Some((kext, path)) = table else {
         return e1_ring(&homology, max_n, &|classes, pairs| {
-            // Group by the class acted on.
-            let mut by_x: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
-            for (id, &(b, x)) in pairs.iter().enumerate() {
-                by_x.entry(x).or_default().push((id, b));
-            }
-            let factor = |c: u32| -> Factor {
-                let c = &classes[c as usize];
-                (Arc::new(on_e1(&c.rep)), (c.h, c.t, c.w))
-            };
-            let groups = (by_x.into_iter())
-                .map(|(x, rows)| {
-                    (
-                        factor(x),
-                        rows.into_iter().map(|(id, b)| (id, factor(b))).collect(),
-                    )
-                })
+            let factors: Vec<Factor> = (classes.iter())
+                .map(|c| (Arc::new(on_e1(&c.rep)), (c.h, c.t, c.w)))
                 .collect();
-            let mut got = products(groups);
-            got.sort_unstable_by_key(|r| r.0);
-            got.into_iter().map(|r| r.1).collect()
+            products(&factors, pairs)
         });
     };
     let text = std::fs::read_to_string(path)?;
@@ -3440,19 +3445,21 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
         let e = e1_cocycle(c.h, c.t, &|g| rep.contains(&g));
         (Arc::new(on_e1(&e)), (c.h, c.t, c.w))
     };
-    let mut by_x: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
-    for (id, (y, x, _)) in rows.iter().enumerate() {
-        by_x.entry(*x).or_default().push((id, *y));
+    let mut index: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut factors: Vec<Factor> = Vec::new();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for (y, x, _) in &rows {
+        let mut at = |c: u32| {
+            *index.entry(c).or_insert_with(|| {
+                factors.push(factor(c));
+                factors.len() as u32 - 1
+            })
+        };
+        let (y, x) = (at(*y), at(*x));
+        pairs.push((y, x));
     }
-    let groups: Vec<(Factor, Vec<(usize, Factor)>)> = (by_x.into_iter())
-        .map(|(x, ys)| {
-            (
-                factor(x),
-                ys.into_iter().map(|(id, y)| (id, factor(y))).collect(),
-            )
-        })
-        .collect();
-    let got = products(groups);
+    let got: Vec<(usize, Option<Vec<(u32, u32)>>)> =
+        products(&factors, &pairs).into_iter().enumerate().collect();
     // The table's product as a cocycle of K~, then on E_1.
     let results: Vec<(bool, bool)> = (got.into_maybe_par_iter())
         .map(|(id, a)| {
@@ -3489,6 +3496,90 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
         t1.elapsed()
     );
     Ok(())
+}
+
+/// Coefficients over a set of classes, one bit each.
+type Bits = Vec<u64>;
+
+/// Adds `b` to `a`.
+fn xor_bits(a: &mut Bits, b: &Bits) {
+    a.iter_mut().zip(b).for_each(|(a, b)| *a ^= b);
+}
+
+/// The chain maps $G$ of the classes of one $(h, t)$ of [`Ktilde`], lifted together along
+/// [`Ktilde::homotopy`]: $G(z) = s\bigl(\sum \theta\, G(z')\bigr)$ over the terms $\theta z'$ of
+/// $D z$ with $\theta$ of positive degree, each term of $G(z)$ carrying its coefficient for every
+/// class as a bit.
+struct BatchLift<'c> {
+    k: &'c Ktilde<'c>,
+    /// The filtration and degree of the classes.
+    at: (i32, i32),
+    /// The words of [`Bits`] for the classes.
+    words: usize,
+    /// The classes whose cocycles take the value one on a cell of their level.
+    bottom: &'c dyn Fn(u32) -> Bits,
+    /// The contracting homotopy on one term of a degree.
+    s_of: &'c dyn Fn(motivic_products::Cell, i32) -> Arc<Vec<motivic_products::Cell>>,
+    /// $G$ on the cells lifted.
+    memo: FxHashMap<u32, Arc<Vec<(motivic_products::Cell, Bits)>>>,
+}
+
+impl BatchLift<'_> {
+    /// $G(z)$ for every class, by term.
+    fn of(&mut self, z: u32) -> Arc<Vec<(motivic_products::Cell, Bits)>> {
+        let (k, (sx, tx)) = (self.k, self.at);
+        let deg = &k.lift.deg;
+        let (lz, dz) = (k.level[z as usize], deg[z as usize]);
+        if lz == sx {
+            if dz != tx {
+                return Arc::new(Vec::new());
+            }
+            let bits = (self.bottom)(z);
+            return Arc::new(if bits.iter().any(|&w| w != 0) {
+                vec![((k.unit, 0), bits)]
+            } else {
+                Vec::new()
+            });
+        }
+        if let Some(v) = self.memo.get(&z) {
+            return Arc::clone(v);
+        }
+        let mut sum: FxHashMap<motivic_products::Cell, Bits> = FxHashMap::default();
+        for (z2, c) in k.apply_d(&[(z, 0)], dz) {
+            let cd = dz - deg[z2 as usize];
+            let left = k.level[z2 as usize] - sx;
+            // Each step lowers the degree by at least one.
+            if cd < 1 || deg[z2 as usize] - tx < left {
+                continue;
+            }
+            let below = self.of(z2);
+            let db = deg[z2 as usize] - tx;
+            for ((u, b), bits) in below.iter() {
+                let bu = db - deg[*u as usize];
+                for &i in k.ac.mul(cd, c, bu, *b).iter() {
+                    let e = sum.entry((*u, i)).or_insert_with(|| vec![0; self.words]);
+                    xor_bits(e, bits);
+                }
+            }
+        }
+        let mut lifted: FxHashMap<motivic_products::Cell, Bits> = FxHashMap::default();
+        for (e, bits) in sum {
+            if bits.iter().all(|&w| w == 0) {
+                continue;
+            }
+            for &c in (self.s_of)(e, dz - tx).iter() {
+                let v = lifted.entry(c).or_insert_with(|| vec![0; self.words]);
+                xor_bits(v, &bits);
+            }
+        }
+        let mut v: Vec<_> = (lifted.into_iter())
+            .filter(|(_, b)| b.iter().any(|&w| w != 0))
+            .collect();
+        v.sort_unstable_by_key(|e| e.0);
+        let v = Arc::new(v);
+        self.memo.insert(z, Arc::clone(&v));
+        v
+    }
 }
 
 /// The products of the classes of `homology` (of the page of stems through `max_n`) by its algebra
