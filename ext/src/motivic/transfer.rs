@@ -673,6 +673,65 @@ impl<B: Backbone + Sync> Transfer<'_, B> {
         out
     }
 
+    /// $\iota_\infty^T$ of the chain with coordinates `chain` at `key`: the chains at
+    /// $(a - 2j, u - j, k + 2j)$ for each $j \geq 0$, so that the value on the chain of
+    /// $\iota_\infty u$, for $u$ a cocycle of $E_1$, is the sum of those of the parts of $u$ there
+    /// on them. $\iota_\infty = \sum (h \delta')^n \iota$, so each step is $h^T$ at
+    /// $(a + 1, u, k)$ and then $\delta_n^T$.
+    pub fn iota_transpose(&self, key: Key, chain: &[u32]) -> Vec<(Key, Vec<u32>)> {
+        let (a, u, k) = key;
+        let depth = (a.max(0) / 2) as usize;
+        let mut chains: Vec<Vec<u32>> = vec![Vec::new(); depth + 1];
+        chains[0] = chain.to_vec();
+        let at = |j: usize| (a - 2 * j as i32, u - j as i32, k + 2 * j as i32);
+        for j in 0..depth {
+            if chains[j].is_empty() {
+                continue;
+            }
+            let (aj, uj, kj) = at(j);
+            let up = (aj + 1, uj, kj);
+            let hv = self.h_transpose(up, &chains[j]);
+            if hv.is_empty() {
+                continue;
+            }
+            for n in 1..=(depth - j) as u32 {
+                self.fill(std::iter::once((up, &hv[..], n)));
+                let v = self.push(up, &hv, n);
+                let slot = &mut chains[j + n as usize];
+                *slot = xor(slot, &v);
+            }
+        }
+        (chains.into_iter().enumerate())
+            .filter(|(_, c)| !c.is_empty())
+            .map(|(j, c)| (at(j), c))
+            .collect()
+    }
+
+    /// The key and coordinate of a cell of the sphere's complex: its space has the filtration of
+    /// its classical generator, and the level is the length of its monomial.
+    pub fn locate(&self, g: &Gen, deg: i32) -> Option<(Key, u32)> {
+        let k: i32 = g.2.iter().map(|&e| e as i32).sum();
+        if (deg - k) % 2 != 0 {
+            return None;
+        }
+        let key = (g.0, (deg - k) / 2, k);
+        self.ext.reduced(key.0, key.1)?;
+        let space = self.space(key.0, key.1);
+        Some((key, position(self.q, &space, g, 0)))
+    }
+
+    /// The coordinates of the cocycle of the element `x`: its tower's generator.
+    pub fn element_cochain(&self, elements: &Elements, x: u32) -> (Key, Vec<u32>) {
+        let (a, u, i, k) = elements.get(x);
+        let red = self.ext.reduced(a, u).expect("a tower's space");
+        let space = self.space(a, u);
+        let mut v: Vec<u32> = (red.generator(i as usize).iter().copied())
+            .filter(|&p| space.level(p) as i32 <= k)
+            .collect();
+        v.sort_unstable();
+        ((a, u, k), v)
+    }
+
     /// The columns of $H_j^E = p_\infty H_j \iota_\infty$, the product by $h_j$ that homological
     /// perturbation transfers to $E_1$, on the elements that `keep` keeps, as `(y, e)` for
     /// $\tau^e y$, for $e$ through `cap`.

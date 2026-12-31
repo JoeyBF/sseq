@@ -3271,6 +3271,45 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
         }
     }
     let deg = &lean.deg;
+    // E1_ONLY=1: x and beta as cocycles of E_1 (those of the table's classes), read on a cell z
+    // of K~ as the cocycle iota_infty u there, through iota_infty^T of z.
+    let e1_only = std::env::var("E1_ONLY").is_ok();
+    let iota: DashMap<u32, Arc<Vec<((i32, i32, i32), Vec<u32>)>>> = DashMap::new();
+    let on_e1 = |els: &[u32]| -> FxHashMap<(i32, i32, i32), FxHashSet<u32>> {
+        let mut out: FxHashMap<(i32, i32, i32), FxHashSet<u32>> = FxHashMap::default();
+        for &e in els {
+            let (key, v) = transfer.element_cochain(&elements, e);
+            let slot = out.entry(key).or_default();
+            for p in v {
+                if !slot.insert(p) {
+                    slot.remove(&p);
+                }
+            }
+        }
+        out
+    };
+    let value_of = |u: &FxHashMap<(i32, i32, i32), FxHashSet<u32>>, z: u32| -> bool {
+        let chains = match iota.get(&z) {
+            Some(c) => Arc::clone(&c),
+            None => {
+                let c = match transfer.locate(&lean.gens[z as usize], deg[z as usize]) {
+                    Some((key, p)) => transfer.iota_transpose(key, &[p]),
+                    None => Vec::new(),
+                };
+                let c = Arc::new(c);
+                iota.insert(z, Arc::clone(&c));
+                c
+            }
+        };
+        (chains.iter())
+            .map(|(key, c)| {
+                u.get(key)
+                    .map_or(0, |set| c.iter().filter(|p| set.contains(p)).count())
+            })
+            .sum::<usize>()
+            % 2
+            == 1
+    };
     let mut by_beta: BTreeMap<(i32, i32), usize> = BTreeMap::new();
     for (y, _, _) in &rows {
         let c = &kext.classes[*y as usize];
@@ -3287,14 +3326,19 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
         .into_maybe_par_iter()
         .flat_map_iter(|(&x, ys)| {
             let cx = &kext.classes[x as usize];
-            let rep_x: FxHashSet<u32> = cx.rep.iter().copied().collect();
+            let rep_kx: FxHashSet<u32> = cx.rep.iter().copied().collect();
+            let ux = e1_only.then(|| on_e1(&e1_cocycle(cx.h, cx.t, &|g| rep_kx.contains(&g))));
+            let rep_x = |z: u32| match &ux {
+                Some(u) => value_of(u, z),
+                None => rep_kx.contains(&z),
+            };
             // G(z): the chain map of x lifted to the level of z, on z, memoized; it does not
             // depend on the factor that acts.
             let memo: std::cell::RefCell<FxHashMap<u32, Vec<motivic_products::Cell>>> =
                 Default::default();
             fn g_of(
                 k: &Ktilde,
-                rep_x: &FxHashSet<u32>,
+                rep_x: &dyn Fn(u32) -> bool,
                 (sx, tx): (i32, i32),
                 memo: &mut FxHashMap<u32, Vec<motivic_products::Cell>>,
                 z: u32,
@@ -3302,7 +3346,7 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
                 let deg = &k.lift.deg;
                 let (lz, dz) = (k.level[z as usize], deg[z as usize]);
                 if lz == sx {
-                    return if dz == tx && rep_x.contains(&z) {
+                    return if dz == tx && rep_x(z) {
                         vec![(k.unit, 0)]
                     } else {
                         Vec::new()
@@ -3341,11 +3385,16 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
             for &(y, want) in ys {
                 let cy = &kext.classes[y as usize];
                 let (s, t, w) = (cy.h + cx.h, cy.t + cx.t, cy.w + cx.w);
-                let rep_b: FxHashSet<u32> = cy.rep.iter().copied().collect();
+                let rep_kb: FxHashSet<u32> = cy.rep.iter().copied().collect();
+                let ub = e1_only.then(|| on_e1(&e1_cocycle(cy.h, cy.t, &|g| rep_kb.contains(&g))));
+                let rep_b = |c: u32| match &ub {
+                    Some(u) => value_of(u, c),
+                    None => rep_kb.contains(&c),
+                };
                 let value = |g: u32| -> bool {
                     let v = g_of(k, &rep_x, (cx.h, cx.t), &mut memo.borrow_mut(), g);
                     (v.iter())
-                        .filter(|&&(c, i)| i == 0 && deg[c as usize] == cy.t && rep_b.contains(&c))
+                        .filter(|&&(c, i)| i == 0 && deg[c as usize] == cy.t && rep_b(c))
                         .count()
                         % 2
                         == 1
