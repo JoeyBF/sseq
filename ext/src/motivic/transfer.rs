@@ -11,12 +11,15 @@ use std::{
 use maybe_rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::tensored::{doubled::DashMap, theta::Thetas};
+use super::tensored::{
+    doubled::{DashMap, DoubledLift},
+    theta::Thetas,
+};
 use crate::{
     ctau::{QAlgebra, QMono as CtauMono},
     ctau_dual::Exported,
     ctau_scale::{Complex, NEVER, ScaledExt, Space, StreamedBackbone, cancel_pairs},
-    koszul_lift::{Classical, D1Source, Prepared},
+    koszul_lift::{Classical, D1Source, Prepared, gen_degree},
     tau_lift::{Backbone, Gen},
 };
 
@@ -732,6 +735,15 @@ impl<B: Backbone + Sync> Transfer<'_, B> {
         ((a, u, k), v)
     }
 
+    /// The cells of the cocycle of the element `x` (its tower's generator), as a cocycle of the
+    /// sphere's complex: an element of level at most one has no corrections from
+    /// $\iota_\infty$.
+    pub fn element_cells(&self, elements: &Elements, x: u32) -> Vec<Gen> {
+        let ((a, u, k), v) = self.element_cochain(elements, x);
+        let space = self.space(a, u);
+        v.iter().map(|&p| cell(self.q, &space, a, p, k).0).collect()
+    }
+
     /// The columns of $H_j^E = p_\infty H_j \iota_\infty$, the product by $h_j$ that homological
     /// perturbation transfers to $E_1$, on the elements that `keep` keeps, as `(y, e)` for
     /// $\tau^e y$, for $e$ through `cap`.
@@ -749,12 +761,80 @@ impl<B: Backbone + Sync> Transfer<'_, B> {
         keep: impl Fn(Element) -> bool,
     ) -> Vec<(u32, Vec<(u32, u32)>)> {
         assert!(j >= 1, "h_0 reads Q_0, which the lifts leave out");
-        assert!(
-            self.cx.actions.is_empty(),
-            "products by h_j on the sphere only"
-        );
+        let push = |key: Key, chain: &[u32], b: u32| self.push_h(key, chain, j, b);
+        self.columns_by(elements, (1, 1 << (j - 1), 0), &push, cap, keep)
+    }
+
+    /// The part of $H_g^T$ with $	au^b$ of the chain with coordinates `chain` at `key`, for
+    /// $H_g$ the pullback along the map $\Phi$ of `map`: the constant terms of $\Phi_b$ on each
+    /// cell, of degree that of the cell less `t`.
+    fn push_map(
+        &self,
+        key: Key,
+        chain: &[u32],
+        map: &(dyn DoubledLift<B> + '_),
+        t: i32,
+        b: u32,
+    ) -> Vec<u32> {
+        let (a, u, k) = key;
+        let tgt = self.space(a, u);
+        let mut out = Vec::new();
+        let mut src: Option<(Key, Arc<Space>)> = None;
+        for &p in chain {
+            let (g, c) = cell(self.q, &tgt, a, p, k);
+            for (g2, _) in map.on_cell(b, g).iter() {
+                let d2 = gen_degree(g2);
+                if d2 != gen_degree(&g) - t {
+                    continue;
+                }
+                let k2: i32 = g2.2.iter().map(|&e| e as i32).sum();
+                let key2 = (g2.0, (d2 - k2) / 2, k2);
+                let space = match &src {
+                    Some((key, space)) if *key == key2 => Arc::clone(space),
+                    Some((key, _)) => panic!("a map into {key:?} and {key2:?}"),
+                    None => {
+                        let space = self.space(key2.0, key2.1);
+                        src = Some((key2, Arc::clone(&space)));
+                        space
+                    }
+                };
+                out.push(position(self.q, &space, g2, c));
+            }
+        }
+        out.sort_unstable();
+        cancel_pairs(&mut out);
+        out
+    }
+
+    /// The columns of $H_g^E = p_\infty H_g \iota_\infty$, for $H_g$ the pullback along the map of
+    /// `map` (a [`super::tensored::map::CellMap`] of a class of filtration `s`, degree `t` and
+    /// level `k`), as [`Self::h_columns`] gives them for $h_j$.
+    pub fn map_columns(
+        &self,
+        elements: &Elements,
+        map: &(dyn DoubledLift<B> + '_),
+        (s, t, k): (i32, i32, i32),
+        cap: u32,
+        keep: impl Fn(Element) -> bool,
+    ) -> Vec<(u32, Vec<(u32, u32)>)> {
+        let push = |key: Key, chain: &[u32], b: u32| self.push_map(key, chain, map, t, b);
+        self.columns_by(elements, (s - k, (t - k) / 2, k), &push, cap, keep)
+    }
+
+    /// The columns of $p_\infty H \iota_\infty$ for an $H$ on cochains that raises the key
+    /// $(a, u, k)$ with no power of $\tau$ by `shift` and is pulled back by `push` (the part
+    /// with $\tau^b$ of $H^T$ on a chain), on the elements that `keep` keeps, as `(y, e)` for
+    /// $\tau^e y$, for $e$ through `cap`.
+    fn columns_by(
+        &self,
+        elements: &Elements,
+        (da, du, dk): Key,
+        push: &(dyn Fn(Key, &[u32], u32) -> Vec<u32> + Sync),
+        cap: u32,
+        keep: impl Fn(Element) -> bool,
+    ) -> Vec<(u32, Vec<(u32, u32)>)> {
+        assert!(self.cx.actions.is_empty(), "products on the sphere only");
         self.thetas.prepare(cap);
-        let hw = 1i32 << (j - 1);
         let mut keys: Vec<Key> = (0..elements.len() as u32)
             .map(|i| elements.get(i))
             .filter(|&x| keep(x))
@@ -773,7 +853,7 @@ impl<B: Backbone + Sync> Transfer<'_, B> {
         }
         let target = |(a, u, k): Key, e: u32| -> Key {
             let e = e as i32;
-            (a + 2 * e + 1, u + hw + e, k - 2 * e)
+            (a + da + 2 * e, u + du + e, k + dk - 2 * e)
         };
         let mut jobs: Vec<Job> = Vec::new();
         for &key in &keys {
@@ -858,7 +938,7 @@ impl<B: Backbone + Sync> Transfer<'_, B> {
                         continue;
                     }
                     for b in 0..=x.e - f {
-                        let v = self.push_h(at(x, f), &x.p[f as usize], j, b);
+                        let v = push(at(x, f), &x.p[f as usize], b);
                         let m = (x.e - f - b) as usize;
                         c[m] = xor(&c[m], &v);
                     }
@@ -929,7 +1009,7 @@ impl<B: Backbone + Sync> Transfer<'_, B> {
                         Some(y) => column.push((y, e)),
                         None => assert!(
                             ta + tk > elements.max_s,
-                            "h_{j} tau^{e} of {el:?} reached tower {t} of {:?}, not an element",
+                            "tau^{e} of {el:?} reached tower {t} of {:?}, not an element",
                             (ta, tu, tk)
                         ),
                     }

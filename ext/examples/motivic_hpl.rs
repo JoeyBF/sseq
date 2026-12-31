@@ -22,7 +22,7 @@ use ext::{
     motivic::{
         partial::PartialComplex,
         tau_one::{Lazy, TauOne, unpack_exponents},
-        tensored::theta::Thetas,
+        tensored::{map::CellMap, theta::Thetas},
         transfer::{Element, Elements, Transfer},
     },
     motivic_sphere::{SavedBackbone, TauClass, TauExt},
@@ -384,6 +384,18 @@ fn main() -> anyhow::Result<()> {
                 // HPL_H_TRANSFER=<cap>: the products by h_1..h_4 that perturbation transfers to
                 // E_1 through tau^cap, checked against the export's products mod tau and as chain
                 // maps of the transferred complex; nothing after
+                // HPL_MAP_TRANSFER=<cap>: the products by h_1..h_4 again, through the chain maps
+                // of their cocycles over the classical algebra, against those of HPL_H_TRANSFER
+                if let Ok(cap) = std::env::var("HPL_MAP_TRANSFER") {
+                    map_transfer_check(
+                        &options,
+                        (cap.parse()?, solved),
+                        (&elements, &complex, &homology),
+                        &transfer,
+                        &thetas,
+                    )?;
+                    break;
+                }
                 if let Ok(cap) = std::env::var("HPL_H_TRANSFER") {
                     h_transfer_check(
                         &options,
@@ -536,6 +548,123 @@ fn main() -> anyhow::Result<()> {
 /// $\delta^E H + H \delta^E = 0$ in each power where every term it reads is known. On the
 /// kernel of $\tau$, against the Bockstein: $h_j \partial u = \partial (h_j u)$, the class of $H$
 /// on the cocycles of $\partial u$ against $\partial$ of the product mod $\tau$.
+/// The products by $h_1, \ldots, h_4$ by [`Transfer::map_columns`], on the chain maps
+/// ([`CellMap`]) of their cocycles, checked as chain maps of the transferred complex and against
+/// [`Transfer::h_columns`] on every class whose cocycle they reach: the two are chain maps for the
+/// same product, so they agree on classes.
+fn map_transfer_check(
+    options: &Options,
+    (cap, max_n): (u32, i32),
+    (elements, complex, homology): (&Elements, &PartialComplex, &TauExt),
+    transfer: &Transfer<'_, SavedBackbone>,
+    thetas: &Thetas<'_, SavedBackbone>,
+) -> anyhow::Result<()> {
+    let max_s = options.max_n + 2;
+    for j in 1..=4u32 {
+        let hw = 1i32 << (j - 1);
+        let stem = |(a, u, _, _): Element| 2 * u - a;
+        let filtration = |(a, _, _, k): Element| a + k;
+        let keep = |x: Element| stem(x) + (1 << j) <= options.max_n && filtration(x) + 2 <= max_s;
+        let start = Instant::now();
+        let by_h: FxHashMap<u32, Vec<(u32, u32)>> = transfer
+            .h_columns(elements, j, cap, keep)
+            .into_iter()
+            .collect();
+        let h_time = start.elapsed();
+        let Some(g) = (0..4).find_map(|t| elements.index(&(1, hw, t, 0))) else {
+            anyhow::bail!("no element h_{j}");
+        };
+        let start = Instant::now();
+        // The powers of tau through cap only, as the columns are read.
+        let map = CellMap::new(
+            thetas,
+            transfer.element_cells(elements, g),
+            max_s.min(1 + 2 * cap as i32),
+        );
+        map.prepare_through_stem(max_n)
+            .map_err(|e| anyhow::anyhow!("no chain map for h_{j}: {e:?}"))?;
+        let by_map: FxHashMap<u32, Vec<(u32, u32)>> = transfer
+            .map_columns(elements, map.lift(), (1, 2 * hw, 0), cap, keep)
+            .into_iter()
+            .collect();
+        let map_time = start.elapsed();
+        let (checked, bad, skipped) = chain_map_check(complex, &by_map, cap);
+        // On each class whose cocycle both reach.
+        let (mut classes, mut differ, mut unread) = (0usize, 0usize, 0usize);
+        for c in &homology.classes {
+            if c.rep.is_empty() || !c.rep.iter().all(|x| by_h.contains_key(x)) {
+                continue;
+            }
+            let of = |cols: &FxHashMap<u32, Vec<(u32, u32)>>| {
+                let cells = odd(c
+                    .rep
+                    .iter()
+                    .flat_map(|x| cols[x].iter().map(|t| t.0))
+                    .collect());
+                homology.classify(&cells, c.w + hw)
+            };
+            let (a, b) = (of(&by_h), of(&by_map));
+            classes += 1;
+            if a.is_none() || b.is_none() {
+                unread += 1;
+            } else if a != b {
+                if differ < 5 {
+                    eprintln!(
+                        "  h_{j} on {:?}: by D {a:?}, by the map {b:?}",
+                        (c.h, c.t, c.w)
+                    );
+                }
+                differ += 1;
+            }
+        }
+        eprintln!(
+            "h_{j} by its chain map: {classes} classes, {differ} differ from h_columns, {unread} \
+             not read; chain map {checked} checked, {bad} bad, {skipped} not known; map {:.1?}, \
+             h_columns {h_time:.1?}",
+            map_time
+        );
+    }
+    Ok(())
+}
+
+/// The terms $(\delta H + H \delta)(x)$ of each power of $\tau$ through `cap` of the columns `hx`
+/// of a map of the transferred complex, wherever they are known: how many are checked, not
+/// zero, and not known.
+fn chain_map_check(
+    complex: &PartialComplex,
+    hx: &FxHashMap<u32, Vec<(u32, u32)>>,
+    cap: u32,
+) -> (usize, usize, usize) {
+    let (mut checked, mut bad, mut skipped) = (0usize, 0usize, 0usize);
+    for (&x, hcol) in hx {
+        let dcol = &complex.columns[x as usize];
+        for e in 1..=cap {
+            let mut sum: Vec<u32> = Vec::new();
+            let mut known = complex.known[x as usize] >= e;
+            for &(z, f) in dcol.iter().filter(|t| t.1 <= e) {
+                match hx.get(&z) {
+                    Some(hz) => sum.extend(hz.iter().filter(|t| t.1 == e - f).map(|t| t.0)),
+                    None => known = false,
+                }
+            }
+            for &(z, f) in hcol.iter().filter(|t| t.1 < e) {
+                known &= complex.known[z as usize] >= e - f;
+                let dz = &complex.columns[z as usize];
+                sum.extend(dz.iter().filter(|t| t.1 == e - f).map(|t| t.0));
+            }
+            if !known {
+                skipped += 1;
+                continue;
+            }
+            checked += 1;
+            if !odd(sum).is_empty() {
+                bad += 1;
+            }
+        }
+    }
+    (checked, bad, skipped)
+}
+
 fn h_transfer_check(
     options: &Options,
     cap: u32,

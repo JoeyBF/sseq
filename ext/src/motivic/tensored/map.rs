@@ -71,6 +71,22 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
         self.prepare_with(max_t, |_, _| false).map(|_| ())
     }
 
+    /// [`Self::prepare`] with the starting values of $\Phi_p$ on the cells of $P_{2p+s}$ through
+    /// stem `max_n`, as [`Thetas`] solves its own: what a map read on the cells of stem at most
+    /// `max_n` needs.
+    ///
+    /// # Errors
+    ///
+    /// If there is no solution.
+    pub fn prepare_through_stem(&self, max_n: i32) -> Result<(), NoSolution> {
+        for p in u32::from(self.order == 0)..=self.max_p {
+            let a = self.shift.0 + 2 * p as i32;
+            self.lift()
+                .find_start(p, 2 * ((max_n + a + 1) / 2), |_| false)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::prepare`], adding to $\Phi_p$ the class $i$ if `choose(p, i)`. Returns how many there
     /// are for each $p$.
     fn prepare_with(
