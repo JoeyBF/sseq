@@ -206,8 +206,13 @@ pub fn choose_thetas<B: Backbone + Sync>(
             .collect();
         // The maps constrained, those obstructed by the default or by a choice tried, and the
         // change in their residuals by each class.
-        let mut constrained: Vec<usize> =
-            (0..active.len()).filter(|&j| !base[j].is_zero()).collect();
+        // THETA_FREEDOM=1: every map a constraint, and the dimension of the solutions reported;
+        // THETA_SHIFT=<seed> moves the solution by the kernel vectors the bits of the seed pick.
+        let freedom = std::env::var("THETA_FREEDOM").is_ok();
+        let shift: u64 = std::env::var("THETA_SHIFT").map_or(0, |v| v.parse().expect("a seed"));
+        let mut constrained: Vec<usize> = (0..active.len())
+            .filter(|&j| freedom || !base[j].is_zero())
+            .collect();
         let mut changes: FxHashMap<usize, Vec<FpVector>> = FxHashMap::default();
         let mut toggled = Vec::new();
         let mut dropped = Vec::new();
@@ -229,7 +234,7 @@ pub fn choose_thetas<B: Backbone + Sync>(
                     changes.entry(j).or_default().push(r);
                 }
             }
-            let solve = |kept: &[usize]| -> Option<FpVector> {
+            let solve_full = |kept: &[usize]| -> cochain::Solution {
                 let mut entries = Vec::new();
                 let mut want = Vec::new();
                 let mut offset = 0;
@@ -240,8 +245,9 @@ pub fn choose_thetas<B: Backbone + Sync>(
                     want.extend(base[j].iter_nonzero().map(|(c, _)| offset + c));
                     offset += base[j].len();
                 }
-                cochain::solve((classes, offset), &entries, want).cochain
+                cochain::solve((classes, offset), &entries, want)
             };
+            let solve = |kept: &[usize]| solve_full(kept).cochain;
             let mut kept: Vec<usize> = Vec::new();
             dropped.clear();
             for &j in &constrained {
@@ -251,7 +257,19 @@ pub fn choose_thetas<B: Backbone + Sync>(
                     dropped.push(active[j]);
                 }
             }
-            let c = solve(&kept).expect("the constraints kept are solvable");
+            let mut c = solve(&kept).expect("the constraints kept are solvable");
+            if freedom {
+                let kernel = solve_full(&kept).cocycles;
+                eprintln!(
+                    "  p {p}: {classes} classes, solutions of dimension {}",
+                    kernel.dimension()
+                );
+                for (i, z) in kernel.basis().enumerate() {
+                    if (shift >> ((i + 7 * p as usize) % 64)) & 1 == 1 {
+                        c.add(&z.to_owned(), 1);
+                    }
+                }
+            }
             toggled = c.iter_nonzero().map(|(k, _)| k).collect();
             thetas
                 .prepare_power(p, |i| toggled.contains(&i))
