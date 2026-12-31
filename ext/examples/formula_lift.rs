@@ -185,6 +185,10 @@ static GROUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 static TARGETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SUMS_LOG: std::sync::Mutex<Vec<(std::time::Duration, std::time::Duration, X, usize)>> =
     std::sync::Mutex::new(Vec::new());
+/// PRUNE_Q=c: the terms of the sums with at most c of the Q_i only.
+static PRUNE_Q: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+    std::env::var("PRUNE_Q").map_or(u32::MAX, |v| v.parse().expect("a count"))
+});
 static HREV: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HREV").is_ok());
 static UNSOLVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -598,6 +602,7 @@ fn sums<B: Backbone + Sync>(c: &Ctx<'_, B>, bb: &B, memo: &Map<X, Sums>, x: X) -
             let hs: Vec<((i32, u32), (Km, R))> = normalize(omega)
                 .into_iter()
                 .filter_map(|(y, (k, b))| Some((y, (h(k)?, b))))
+                .filter(|(_, ((f, _), _))| f.count_ones() <= *PRUNE_Q)
                 .collect();
             out.push(group(normalize(hs)));
             serial += ts.elapsed();
@@ -961,6 +966,27 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
                 log.clear();
+            }
+            // STARTS_DUMP=<file>: the terms with no Q_i of the sums over paths that end in
+            // filtration zero, and stop.
+            if let Ok(path) = std::env::var("STARTS_DUMP") {
+                let mut lines: Vec<String> = Vec::new();
+                for e in memo.iter() {
+                    let (a, z) = *e.key();
+                    let Some(level) = e.value().get(a as usize - 1).filter(|_| a > 0) else {
+                        continue;
+                    };
+                    for (y, op) in level {
+                        for &((f, l), r) in op.iter().filter(|t| t.0.0 == 0) {
+                            let _ = f;
+                            lines.push(format!("{a} {z:?} {y:?} {l:?} {:?}", unpack(r)));
+                        }
+                    }
+                }
+                lines.sort_unstable();
+                std::fs::write(&path, lines.join("\n") + "\n").expect("written");
+                eprintln!("starts: {} terms", lines.len());
+                std::process::exit(0);
             }
             let t = Instant::now();
             let out: FxHashMap<X, Vec<Ex>> = xs
