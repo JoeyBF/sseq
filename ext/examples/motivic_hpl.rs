@@ -386,6 +386,18 @@ fn main() -> anyhow::Result<()> {
                 // maps of the transferred complex; nothing after
                 // HPL_MAP_TRANSFER=<cap>: the products by h_1..h_4 again, through the chain maps
                 // of their cocycles over the classical algebra, against those of HPL_H_TRANSFER
+                // HPL_MAP_RING=<cap>: the products by every class of level at most one through
+                // the chain map of its cocycle, checked against h_1..h_4 and each other
+                if let Ok(cap) = std::env::var("HPL_MAP_RING") {
+                    map_ring_check(
+                        &options,
+                        (cap.parse()?, solved),
+                        (&elements, &complex, &homology),
+                        &transfer,
+                        &thetas,
+                    )?;
+                    break;
+                }
                 if let Ok(cap) = std::env::var("HPL_MAP_TRANSFER") {
                     map_transfer_check(
                         &options,
@@ -624,6 +636,161 @@ fn map_transfer_check(
             map_time
         );
     }
+    Ok(())
+}
+
+/// Columns of a map of the transferred complex, by element.
+type Columns = FxHashMap<u32, Vec<(u32, u32)>>;
+
+/// The image of a cocycle (elements, each with its power of $\tau$ implicit in its weight) by
+/// the map with `cols`, if they reach all of it.
+fn apply(cols: &Columns, cocycle: &[u32]) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for x in cocycle {
+        out.extend(cols.get(x)?.iter().map(|t| t.0));
+    }
+    Some(odd(out))
+}
+
+/// The products by every class $g$ of level at most one (whose cocycle is one of the tensored
+/// complex with no corrections from $\iota_\infty$) by [`Transfer::map_columns`] on the chain
+/// map of its cocycle ([`CellMap`]), checked as chain maps of the transferred complex, against
+/// $h_1, \ldots, h_4$ ($g (h_j x) = h_j (g x)$ on every class $x$ both reach) and against each
+/// other ($g g' = g' g$).
+fn map_ring_check(
+    options: &Options,
+    (cap, max_n): (u32, i32),
+    (elements, complex, homology): (&Elements, &PartialComplex, &TauExt),
+    transfer: &Transfer<'_, SavedBackbone>,
+    thetas: &Thetas<'_, SavedBackbone>,
+) -> anyhow::Result<()> {
+    let max_s = options.max_n + 2;
+    let stem = |(a, u, _, _): Element| 2 * u - a;
+    let filtration = |(a, _, _, k): Element| a + k;
+    let classes = &homology.classes;
+    let class_stem = |c: &TauClass| c.t - c.h;
+    let keep_for = |n: i32, s: i32| {
+        move |x: Element| stem(x) + n <= options.max_n && filtration(x) + s <= max_s
+    };
+    // h_1..h_4.
+    let mut h: Vec<(Columns, i32)> = Vec::new();
+    for j in 1..=4u32 {
+        let cols = transfer.h_columns(elements, j, cap, keep_for(1 << j, 2));
+        h.push((cols.into_iter().collect(), 1 << (j - 1)));
+    }
+    // The classes of level at most one, of stem at most half the range.
+    let start = Instant::now();
+    let chosen: Vec<usize> = (0..classes.len())
+        .filter(|&c| {
+            let c = &classes[c];
+            c.h >= 1
+                && c.t - 2 * c.w <= 1
+                && 2 * class_stem(c) <= options.max_n
+                && !c.rep.is_empty()
+        })
+        .collect();
+    let mut maps: Vec<(usize, Columns)> = Vec::new();
+    let (mut checked, mut bad, mut skipped) = (0usize, 0usize, 0usize);
+    for &c in &chosen {
+        let cl = &classes[c];
+        let mut cells: Vec<ext::tau_lift::Gen> = (cl.rep.iter())
+            .flat_map(|&x| transfer.element_cells(elements, x))
+            .collect();
+        cells.sort_unstable();
+        let mut odd_cells = Vec::new();
+        for run in cells.chunk_by(|a, b| a == b) {
+            if run.len() % 2 == 1 {
+                odd_cells.push(run[0]);
+            }
+        }
+        let top = odd_cells.iter().map(|g| g.0).max().unwrap();
+        let map = CellMap::new(thetas, odd_cells, max_s.min(top + 2 * cap as i32));
+        // The default solution; one with no solution is left unknown.
+        if let (counts, Some(e)) = map.prepare_through_stem_with(max_n, |_, _| false) {
+            eprintln!(
+                "  no chain map for {:?}: {e:?}, choices {counts:?}",
+                (cl.h, cl.t, cl.w)
+            );
+            continue;
+        }
+        let k = cl.t - 2 * cl.w;
+        let cols: Columns = transfer
+            .map_columns(
+                elements,
+                map.lift(),
+                (cl.h, cl.t, k),
+                cap,
+                keep_for(class_stem(cl), cl.h + 1),
+            )
+            .into_iter()
+            .collect();
+        let (a, b, s) = chain_map_check(complex, &cols, cap);
+        (checked, bad, skipped) = (checked + a, bad + b, skipped + s);
+        maps.push((c, cols));
+    }
+    eprintln!(
+        "{} classes of level at most one: maps {:.1?}; chain map {checked} checked, {bad} bad, \
+         {skipped} not known",
+        maps.len(),
+        start.elapsed()
+    );
+    // g (h_j x) = h_j (g x).
+    let (mut same, mut differ, mut unread) = (0usize, 0usize, 0usize);
+    for (c, cols) in &maps {
+        let wg = classes[*c].w;
+        for (hj, wh) in &h {
+            for x in classes.iter().filter(|x| x.h >= 1) {
+                let (Some(a), Some(b)) = (
+                    apply(hj, &x.rep).and_then(|v| apply(cols, &v)),
+                    apply(cols, &x.rep).and_then(|v| apply(hj, &v)),
+                ) else {
+                    unread += 1;
+                    continue;
+                };
+                let w = x.w + wg + wh;
+                let (a, b) = (homology.classify(&a, w), homology.classify(&b, w));
+                if a.is_some() && a == b {
+                    same += 1;
+                } else {
+                    if differ < 5 {
+                        eprintln!(
+                            "  g {:?} h_j {wh} x {:?}: g(hx) {a:?}, h(gx) {b:?}",
+                            (classes[*c].h, classes[*c].t, wg),
+                            (x.h, x.t, x.w)
+                        );
+                    }
+                    differ += 1;
+                }
+            }
+        }
+    }
+    eprintln!("g h_j = h_j g: {same} agree, {differ} differ, {unread} not reached");
+    // g g' = g' g.
+    let (mut same, mut differ, mut unread) = (0usize, 0usize, 0usize);
+    for (i, (c, cols)) in maps.iter().enumerate() {
+        for (c2, cols2) in &maps[i + 1..] {
+            let (g, g2) = (&classes[*c], &classes[*c2]);
+            let (Some(a), Some(b)) = (apply(cols, &g2.rep), apply(cols2, &g.rep)) else {
+                unread += 1;
+                continue;
+            };
+            let w = g.w + g2.w;
+            let (a, b) = (homology.classify(&a, w), homology.classify(&b, w));
+            if a.is_some() && a == b {
+                same += 1;
+            } else {
+                if differ < 5 {
+                    eprintln!(
+                        "  {:?} {:?}: {a:?} against {b:?}",
+                        (g.h, g.t, g.w),
+                        (g2.h, g2.t, g2.w)
+                    );
+                }
+                differ += 1;
+            }
+        }
+    }
+    eprintln!("g g' = g' g: {same} agree, {differ} differ, {unread} not reached");
     Ok(())
 }
 

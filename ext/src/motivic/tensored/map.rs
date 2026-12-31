@@ -79,12 +79,30 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
     ///
     /// If there is no solution.
     pub fn prepare_through_stem(&self, max_n: i32) -> Result<(), NoSolution> {
+        self.prepare_through_stem_with(max_n, |_, _| false)
+            .1
+            .map_or(Ok(()), Err)
+    }
+
+    /// [`Self::prepare_through_stem`], adding to $\Phi_p$ the class $i$ if `choose(p, i)`: how
+    /// many classes there are for each $p$ solved, and the failure if one has no solution.
+    pub fn prepare_through_stem_with(
+        &self,
+        max_n: i32,
+        choose: impl Fn(u32, usize) -> bool,
+    ) -> (Vec<(u32, usize)>, Option<NoSolution>) {
+        let mut counts = Vec::new();
         for p in u32::from(self.order == 0)..=self.max_p {
             let a = self.shift.0 + 2 * p as i32;
-            self.lift()
-                .find_start(p, 2 * ((max_n + a + 1) / 2), |_| false)?;
+            match self
+                .lift()
+                .find_start(p, 2 * ((max_n + a + 1) / 2), |i| choose(p, i))
+            {
+                Ok(found) => counts.push((p, found.classes)),
+                Err(e) => return (counts, Some(e)),
+            }
         }
-        Ok(())
+        (counts, None)
     }
 
     /// [`Self::prepare`], adding to $\Phi_p$ the class $i$ if `choose(p, i)`. Returns how many there
