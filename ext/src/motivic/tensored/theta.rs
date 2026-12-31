@@ -94,6 +94,26 @@ impl<'a, B: Backbone + Sync> Thetas<'a, B> {
                 classes,
                 nonzero,
             } = found.unwrap_or_else(|_| panic!("theta_{p} has no solution"));
+            // THETA_DUMP=<max p>: the starting values, by generator.
+            if std::env::var("THETA_DUMP").is_ok_and(|v| p <= v.parse().unwrap_or(0)) {
+                let start = self.values.starts.get(&p).expect("just found");
+                let mut lines = Vec::new();
+                for (x, elt) in &start.values {
+                    for (g, v) in elt.iter() {
+                        let d = operation_degree(2 * x.1.0, g) as usize;
+                        for j in ones(v) {
+                            let r =
+                                crate::tau_lift::unpack_r(self.context.products.exponents[d][j]);
+                            let k: Vec<u16> = g.2.iter().copied().collect();
+                            lines.push(format!("THETA{p} x {:?} K {:?} R {:?}", (x.0, x.1), k, r));
+                        }
+                    }
+                }
+                lines.sort();
+                for l in lines {
+                    eprintln!("{l}");
+                }
+            }
             eprintln!(
                 "theta_{p}: {unknowns} unknowns, {classes} classes to choose from, {nonzero} \
                  generators nonzero, {:.1?}",
