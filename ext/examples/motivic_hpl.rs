@@ -385,7 +385,13 @@ fn main() -> anyhow::Result<()> {
                 // E_1 through tau^cap, checked against the export's products mod tau and as chain
                 // maps of the transferred complex; nothing after
                 if let Ok(cap) = std::env::var("HPL_H_TRANSFER") {
-                    h_transfer_check(&options, cap.parse()?, &elements, &complex, &transfer, &h);
+                    h_transfer_check(
+                        &options,
+                        cap.parse()?,
+                        (&elements, &complex, &homology, &need),
+                        &transfer,
+                        &h,
+                    );
                     break;
                 }
                 let mut factors = factors(&elements, &complex, &homology, options.factor_n);
@@ -527,12 +533,18 @@ fn main() -> anyhow::Result<()> {
 
 /// Checks the products by $h_j$, $1 \leq j \leq 4$, that [`Transfer::h_columns`] transfers
 /// through $\tau^{\mathrm{cap}}$: modulo $\tau$ against the export's products, and as chain maps,
-/// $\delta^E H + H \delta^E = 0$ in each power where every term it reads is known.
+/// $\delta^E H + H \delta^E = 0$ in each power where every term it reads is known. On the
+/// kernel of $\tau$, against the Bockstein: $h_j \partial u = \partial (h_j u)$, the class of $H$
+/// on the cocycles of $\partial u$ against $\partial$ of the product mod $\tau$.
 fn h_transfer_check(
     options: &Options,
     cap: u32,
-    elements: &Elements,
-    complex: &PartialComplex,
+    (elements, complex, homology, need): (
+        &Elements,
+        &PartialComplex,
+        &TauExt,
+        &FxHashMap<(i32, i32), u32>,
+    ),
     transfer: &Transfer<'_, SavedBackbone>,
     h: &[FxHashMap<Tower, Vec<Tower>>],
 ) {
@@ -605,6 +617,90 @@ fn h_transfer_check(
                 }
             }
         }
+        // h_j on the classes of the boundaries, against the boundaries of the products.
+        let (mut bock, mut bock_bad, mut bock_unread, mut bock_short) = (0usize, 0, 0, 0);
+        let hw = 1i32 << (j - 1);
+        for &x in hx.keys() {
+            let (Some(dx), Some(dhx)) = (
+                boundary(complex, homology, need, &[x]),
+                boundary(
+                    complex,
+                    homology,
+                    need,
+                    &transfer.product(elements, &h[j as usize], elements.get(x), 0),
+                ),
+            ) else {
+                bock_unread += 1;
+                continue;
+            };
+            if dx.is_empty() {
+                continue;
+            }
+            let mut cells: Vec<u32> = Vec::new();
+            for &(c, _) in &dx {
+                cells.extend(&homology.classes[c as usize].rep);
+            }
+            // The cocycle is closed through the least power its cells' differentials are known
+            // to, each shifted by the power it enters with; its product is read below that.
+            let wx = complex.weight[x as usize] + 1;
+            let cells = odd(cells);
+            let below = (cells.iter())
+                .map(|&z| complex.known[z as usize] as i32 + complex.weight[z as usize] - wx)
+                .min()
+                .unwrap_or(i32::MAX)
+                .max(0) as u32;
+            let mut product: Vec<u32> = Vec::new();
+            let mut whole = true;
+            for &z in &cells {
+                match hx.get(&z) {
+                    Some(col) => product.extend(col.iter().map(|t| t.0)),
+                    None => whole = false,
+                }
+            }
+            if !whole {
+                bock_unread += 1;
+                continue;
+            }
+            let w = complex.weight[x as usize] + 1 + hw;
+            let product = odd(product);
+            let got = if product.is_empty() {
+                Some(Vec::new())
+            } else {
+                homology.classify_below(&product, w, below).map(|mut v| {
+                    v.retain(|t| t.1 < below);
+                    v.sort_unstable();
+                    v
+                })
+            };
+            let mut dhx = dhx;
+            if dhx.iter().any(|t| t.1 >= below) {
+                bock_short += 1;
+            }
+            dhx.retain(|t| t.1 < below);
+            bock += 1;
+            if got.as_ref() != Some(&dhx) {
+                if bock_bad < 8 {
+                    let info = |c: u32| {
+                        let k = &homology.classes[c as usize];
+                        (c, k.order, k.known, k.known_out)
+                    };
+                    let terms: Vec<_> = (got.iter().flatten().chain(&dhx))
+                        .map(|&(c, _)| info(c))
+                        .collect();
+                    let sources: Vec<_> = dx.iter().map(|&(c, _)| info(c)).collect();
+                    eprintln!(
+                        "  h_{j} on the boundary of {:?}: transferred {got:?}, Bockstein {dhx:?}; \
+                         dx {dx:?} {sources:?}; targets {terms:?}",
+                        elements.get(x)
+                    );
+                }
+                bock_bad += 1;
+            }
+        }
+        eprintln!(
+            "h_{j}: on boundaries {bock_bad} of {bock} differ from the Bockstein below the powers \
+             known ({bock_unread} unread, {bock_short} with Bockstein terms at or above them)"
+        );
         eprintln!(
             "h_{j}: {} elements, mod tau {leading_bad} of {leading} differ from the export; \
              corrections by power {corrections:?}; chain map: {bad} of {checked} fail \
