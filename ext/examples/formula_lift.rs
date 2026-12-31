@@ -3352,6 +3352,7 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
         let got: Vec<Vec<(usize, Option<Vec<(u32, u32)>>)>> = groups
             .into_maybe_par_iter()
             .map(|((sx, tx), (xs, mut rows))| {
+                let started = Instant::now();
                 let words = xs.len().div_ceil(64);
                 // The x whose cocycles take the value one on a cell of the bottom level.
                 let bottom = |z: u32| -> Bits {
@@ -3380,6 +3381,8 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
                     let (s, t) = (sb + sx, tb + tx);
                     // b x on each cell of the chains at (s, t), for every x.
                     let mut on: FxHashMap<u32, Bits> = FxHashMap::default();
+                    // The value of b on each cell read.
+                    let mut b_on: FxHashMap<u32, bool> = FxHashMap::default();
                     for key in keys(s, t) {
                         for chain in chains_at(key).iter() {
                             for &g in chain {
@@ -3389,7 +3392,10 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
                                 let mut bits = vec![0u64; words];
                                 if k.level[g as usize] == s && deg[g as usize] == t {
                                     for ((c, i), v) in lift.of(g).iter() {
-                                        if *i == 0 && deg[*c as usize] == *tb && value_of(ub, *c) {
+                                        if *i != 0 || deg[*c as usize] != *tb {
+                                            continue;
+                                        }
+                                        if *b_on.entry(*c).or_insert_with(|| value_of(ub, *c)) {
                                             xor_bits(&mut bits, v);
                                         }
                                     }
@@ -3407,6 +3413,16 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
                     }
                 }
                 reached.fetch_add(lift.memo.len(), std::sync::atomic::Ordering::Relaxed);
+                if std::env::var("E1_GROUP_TIMES").is_ok() && started.elapsed().as_secs_f64() > 0.5 {
+                    let deepest = rows.iter().map(|r| factors[r.1 as usize].1.0).max();
+                    eprintln!(
+                        "group ({sx}, {tx}): {} classes, {} rows, deepest {deepest:?}, {} cells, {:.1?}",
+                        xs.len(),
+                        rows.len(),
+                        lift.memo.len(),
+                        started.elapsed()
+                    );
+                }
                 out
             })
             .collect();
@@ -3517,6 +3533,49 @@ fn xor_bits(a: &mut Bits, b: &Bits) {
     a.iter_mut().zip(b).for_each(|(a, b)| *a ^= b);
 }
 
+/// A sum of terms with coefficients in [`Bits`], the coefficients held in one array.
+struct Accumulator {
+    words: usize,
+    slot: FxHashMap<motivic_products::Cell, u32>,
+    cells: Vec<motivic_products::Cell>,
+    bits: Vec<u64>,
+}
+
+impl Accumulator {
+    /// The empty sum, with coefficients of `words` words.
+    fn new(words: usize) -> Self {
+        Self {
+            words,
+            slot: FxHashMap::default(),
+            cells: Vec::new(),
+            bits: Vec::new(),
+        }
+    }
+
+    /// Adds `bits` times the term `c`.
+    fn add(&mut self, c: motivic_products::Cell, bits: &[u64]) {
+        let w = self.words;
+        let i = *self.slot.entry(c).or_insert_with(|| {
+            self.cells.push(c);
+            self.bits.resize(self.bits.len() + w, 0);
+            self.cells.len() as u32 - 1
+        }) as usize;
+        (self.bits[i * w..(i + 1) * w].iter_mut())
+            .zip(bits)
+            .for_each(|(a, b)| *a ^= b);
+    }
+
+    /// The terms with a coefficient not zero.
+    fn terms(&self) -> impl Iterator<Item = (motivic_products::Cell, &[u64])> {
+        (self
+            .cells
+            .iter()
+            .zip(self.bits.chunks_exact(self.words.max(1))))
+        .filter(|(_, b)| b.iter().any(|&w| w != 0))
+        .map(|(&c, b)| (c, b))
+    }
+}
+
 /// The chain maps $G$ of the classes of one $(h, t)$ of [`Ktilde`], lifted together along
 /// [`Ktilde::homotopy`]: $G(z) = s\bigl(\sum \theta\, G(z')\bigr)$ over the terms $\theta z'$ of
 /// $D z$ with $\theta$ of positive degree, each term of $G(z)$ carrying its coefficient for every
@@ -3557,7 +3616,7 @@ impl BatchLift<'_> {
         if let Some(v) = self.memo.get(&z) {
             return Arc::clone(v);
         }
-        let mut sum: FxHashMap<motivic_products::Cell, Bits> = FxHashMap::default();
+        let mut sum = Accumulator::new(self.words);
         for &(z2, c) in (self.d_of)(z).iter() {
             let cd = dz - deg[z2 as usize];
             let left = k.level[z2 as usize] - sx;
@@ -3570,24 +3629,17 @@ impl BatchLift<'_> {
             for ((u, b), bits) in below.iter() {
                 let bu = db - deg[*u as usize];
                 for &i in k.ac.mul(cd, c, bu, *b).iter() {
-                    let e = sum.entry((*u, i)).or_insert_with(|| vec![0; self.words]);
-                    xor_bits(e, bits);
+                    sum.add((*u, i), bits);
                 }
             }
         }
-        let mut lifted: FxHashMap<motivic_products::Cell, Bits> = FxHashMap::default();
-        for (e, bits) in sum {
-            if bits.iter().all(|&w| w == 0) {
-                continue;
-            }
+        let mut lifted = Accumulator::new(self.words);
+        for (e, bits) in sum.terms() {
             for &c in (self.s_of)(e, dz - tx).iter() {
-                let v = lifted.entry(c).or_insert_with(|| vec![0; self.words]);
-                xor_bits(v, &bits);
+                lifted.add(c, bits);
             }
         }
-        let mut v: Vec<_> = (lifted.into_iter())
-            .filter(|(_, b)| b.iter().any(|&w| w != 0))
-            .collect();
+        let mut v: Vec<_> = (lifted.terms()).map(|(c, b)| (c, b.to_vec())).collect();
         v.sort_unstable_by_key(|e| e.0);
         let v = Arc::new(v);
         self.memo.insert(z, Arc::clone(&v));
@@ -3600,7 +3652,7 @@ impl BatchLift<'_> {
 /// for pairs $(b, x)$ of classes, $b$ the one that acts. A product of degree $T$ is decomposable
 /// exactly if it lies, modulo $\tau$, in the span of the products $g z$, $g$ a generator of degree
 /// at most $T / 2$; so the generators are chosen in the bands of degree $[1, 1], [2, 3], [4, 7],
-/// \dots$, each after the products of those before it. With `E1_RING=<out>`, writes the products
+/// \dots$, each after the products of those before it; of a pair, the factor of smaller stem acts. With `E1_RING=<out>`, writes the products
 /// to <out> as "generator class product" (each term class:power, 0 for none, ? if not read),
 /// the generators to <out>.generators and the classes "id h t w" to <out>.classes.
 fn e1_ring(
@@ -3680,7 +3732,10 @@ fn e1_ring(
                     continue;
                 }
                 rows_of.push((g, x));
-                pairs.push(if order(x) < order(g) { (x, g) } else { (g, x) });
+                // The factor of smaller stem acts: the chain map of the other is lifted over
+                // the cells of stem at most that above it.
+                let depth = |c: u32| (stem(c), classes[c as usize].h, c);
+                pairs.push(if depth(x) < depth(g) { (x, g) } else { (g, x) });
             }
         }
         let t = Instant::now();
