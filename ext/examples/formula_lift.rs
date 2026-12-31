@@ -20,7 +20,7 @@ use ext::{
     koszul_lift::{Build, D1Source, KoszulLift, LeanLift, gen_weight},
     motivic_products,
     motivic_products::Ktilde,
-    motivic_sphere::{SavedBackbone, TauExt},
+    motivic_sphere::{SavedBackbone, TauClass, TauExt},
     tau_lift::{Backbone, Gen},
 };
 use fp::{prime::TWO, vector::FpVector};
@@ -1285,6 +1285,13 @@ fn main() -> anyhow::Result<()> {
             d0: lean.d0.clone(),
         };
         let gl = ext::motivic_twisted::GammaLinear::new(&base, &source, max_t);
+        // E1_RING=<out>: the ring on the E_1 page of this D, with no delta or Ext of K~.
+        if std::env::var("E1_RING").is_ok() {
+            let skeleton = ext::motivic_sphere::skeleton(lean.gens.clone());
+            let probe: Vec<u32> = plain.iter().map(|&g| g as u32).collect();
+            let k = Ktilde::lazy(skeleton, gl, max_t, box_n - 2, &probe);
+            return e1_products(&k, None, max_n);
+        }
         let all: Vec<u32> = (0..n as u32).collect();
         let delta = gl.delta(&all);
         eprintln!("delta: {} terms, {:.1?}", delta.len(), start.elapsed());
@@ -2562,7 +2569,7 @@ fn model_report(
 ) -> anyhow::Result<()> {
     // E1_PRODUCTS=<table>: the same rows on the E_1 page, evaluated on its chains only.
     if let Ok(path) = std::env::var("E1_PRODUCTS") {
-        return e1_products(k, ext, max_n, &path);
+        return e1_products(k, Some((ext, &path)), max_n);
     }
     // PATHS=<table>: the rows of a product table by a class of small degree, by path sums.
     if let Ok(path) = std::env::var("PATHS") {
@@ -3085,13 +3092,14 @@ fn path_products(k: &Ktilde, ext: &TauExt, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rows of a product table (as for [`path_products`]) on the $E_1$ page of the same $D$: each
+/// The rows of a product table (as for [`path_products`]) on the $E_1$ page of the same $D$, or with
+/// no table the ring of that page by [`e1_ring`]: each
 /// class of $\tilde K$ goes to $E_1$ by pairing its cocycle with the chains $p_\infty^T \psi$ of
 /// the functionals, and $\beta x$ is evaluated on the cells of those chains only, as $\beta$ of the
 /// chain map of $x$ lifted as deep as the filtration of $\beta$ ([`Ktilde::homotopy`] on the cells
 /// below each, read lazily). Its class in the homology of the transferred complex is checked
 /// against that of the table's product.
-fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Result<()> {
+fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow::Result<()> {
     use ext::{
         ctau::{OpTable, QAlgebra},
         ctau_dual::{DualOptions, Maps},
@@ -3252,31 +3260,13 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
         out.sort_unstable();
         out
     };
-    let text = std::fs::read_to_string(path)?;
-    let mut rows: Vec<(u32, u32, String)> = Vec::new();
-    for line in text.lines() {
-        let mut it = line.split(' ');
-        let y: u32 = it.next().unwrap().parse()?;
-        let x: u32 = it.next().unwrap().parse()?;
-        // The factor of smaller degree acts.
-        let (cy, cx) = (&kext.classes[y as usize], &kext.classes[x as usize]);
-        let (y, x) = if (cx.t, cx.h) < (cy.t, cy.h) && cx.h >= 1 {
-            (x, y)
-        } else {
-            (y, x)
-        };
-        let c = &kext.classes[y as usize];
-        if c.h >= 1 && c.h <= max_s_beta && c.t <= max_t_beta {
-            rows.push((y, x, it.next().unwrap().to_string()));
-        }
-    }
     let deg = &lean.deg;
-    // E1_ONLY=1: x and beta as cocycles of E_1 (those of the table's classes), read on a cell z
-    // of K~ as the cocycle iota_infty u there, through iota_infty^T of z.
-    let e1_only = std::env::var("E1_ONLY").is_ok();
+    // A cocycle of E_1 by its coordinates at each key; read on a cell z of K~ as the cocycle
+    // iota_infty u there, through iota_infty^T of z.
+    type Cocycle = FxHashMap<(i32, i32, i32), FxHashSet<u32>>;
     let iota: DashMap<u32, Arc<Vec<((i32, i32, i32), Vec<u32>)>>> = DashMap::new();
-    let on_e1 = |els: &[u32]| -> FxHashMap<(i32, i32, i32), FxHashSet<u32>> {
-        let mut out: FxHashMap<(i32, i32, i32), FxHashSet<u32>> = FxHashMap::default();
+    let on_e1 = |els: &[u32]| -> Cocycle {
+        let mut out: Cocycle = FxHashMap::default();
         for &e in els {
             let (key, v) = transfer.element_cochain(&elements, e);
             let slot = out.entry(key).or_default();
@@ -3288,7 +3278,7 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
         }
         out
     };
-    let value_of = |u: &FxHashMap<(i32, i32, i32), FxHashSet<u32>>, z: u32| -> bool {
+    let value_of = |u: &Cocycle, z: u32| -> bool {
         let chains = match iota.get(&z) {
             Some(c) => Arc::clone(&c),
             None => {
@@ -3310,119 +3300,183 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
             % 2
             == 1
     };
+    // A factor: its cocycle and (h, t, w).
+    type Factor = (Arc<Cocycle>, (i32, i32, i32));
+    let reached = std::sync::atomic::AtomicUsize::new(0);
+    // The classes of beta x for each row (id, beta) of each group (x, rows): beta of the chain
+    // map of x lifted to the filtration of beta, read on the cells of the chains of E_1 only.
+    let products =
+        |groups: Vec<(Factor, Vec<(usize, Factor)>)>| -> Vec<(usize, Option<Vec<(u32, u32)>>)> {
+            groups
+                .into_maybe_par_iter()
+                .flat_map_iter(|(fx, rows)| {
+                    let (ux, (sx, tx, wx)) = fx;
+                    let rep_x = |z: u32| value_of(&ux, z);
+                    // G(z): the chain map of x lifted to the level of z, on z, memoized; it does not
+                    // depend on the factor that acts.
+                    let memo: std::cell::RefCell<FxHashMap<u32, Vec<motivic_products::Cell>>> =
+                        Default::default();
+                    fn g_of(
+                        k: &Ktilde,
+                        rep_x: &dyn Fn(u32) -> bool,
+                        (sx, tx): (i32, i32),
+                        memo: &mut FxHashMap<u32, Vec<motivic_products::Cell>>,
+                        z: u32,
+                    ) -> Vec<motivic_products::Cell> {
+                        let deg = &k.lift.deg;
+                        let (lz, dz) = (k.level[z as usize], deg[z as usize]);
+                        if lz == sx {
+                            return if dz == tx && rep_x(z) {
+                                vec![(k.unit, 0)]
+                            } else {
+                                Vec::new()
+                            };
+                        }
+                        if let Some(v) = memo.get(&z) {
+                            return v.clone();
+                        }
+                        let mut sum: Vec<motivic_products::Cell> = Vec::new();
+                        for (z2, c) in k.apply_d(&[(z, 0)], dz) {
+                            let cd = dz - deg[z2 as usize];
+                            let left = k.level[z2 as usize] - sx;
+                            // Each step lowers the degree by at least one.
+                            if cd < 1 || deg[z2 as usize] - tx < left {
+                                continue;
+                            }
+                            let below = g_of(k, rep_x, (sx, tx), memo, z2);
+                            let db = deg[z2 as usize] - tx;
+                            for &(u, b) in &below {
+                                let bu = db - deg[u as usize];
+                                sum.extend(k.ac.mul(cd, c, bu, b).iter().map(|&i| (u, i)));
+                            }
+                        }
+                        sum.sort_unstable();
+                        let mut odd = Vec::new();
+                        for run in sum.chunk_by(|a, b| a == b) {
+                            if run.len() % 2 == 1 {
+                                odd.push(run[0]);
+                            }
+                        }
+                        let v = k.homotopy(lz - sx, dz - tx, i32::MAX, &odd);
+                        memo.insert(z, v.clone());
+                        v
+                    }
+                    let mut out = Vec::new();
+                    for (id, (ub, (sb, tb, wb))) in rows {
+                        let (s, t, w) = (sb + sx, tb + tx, wb + wx);
+                        let value = |g: u32| -> bool {
+                            let v = g_of(k, &rep_x, (sx, tx), &mut memo.borrow_mut(), g);
+                            (v.iter())
+                                .filter(|&&(c, i)| {
+                                    i == 0 && deg[c as usize] == tb && value_of(&ub, c)
+                                })
+                                .count()
+                                % 2
+                                == 1
+                        };
+                        let got = e1_cocycle(s, t, &|g| {
+                            k.level[g as usize] == s && deg[g as usize] == t && value(g)
+                        });
+                        out.push((id, homology.classify(&got, w)));
+                    }
+                    reached.fetch_add(memo.borrow().len(), std::sync::atomic::Ordering::Relaxed);
+                    out
+                })
+                .collect()
+        };
+    let t1 = Instant::now();
+    let Some((kext, path)) = table else {
+        return e1_ring(&homology, max_n, &|classes, pairs| {
+            // Group by the class acted on.
+            let mut by_x: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+            for (id, &(b, x)) in pairs.iter().enumerate() {
+                by_x.entry(x).or_default().push((id, b));
+            }
+            let factor = |c: u32| -> Factor {
+                let c = &classes[c as usize];
+                (Arc::new(on_e1(&c.rep)), (c.h, c.t, c.w))
+            };
+            let groups = (by_x.into_iter())
+                .map(|(x, rows)| {
+                    (
+                        factor(x),
+                        rows.into_iter().map(|(id, b)| (id, factor(b))).collect(),
+                    )
+                })
+                .collect();
+            let mut got = products(groups);
+            got.sort_unstable_by_key(|r| r.0);
+            got.into_iter().map(|r| r.1).collect()
+        });
+    };
+    let text = std::fs::read_to_string(path)?;
+    let mut rows: Vec<(u32, u32, String)> = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split(' ');
+        let y: u32 = it.next().unwrap().parse()?;
+        let x: u32 = it.next().unwrap().parse()?;
+        // The factor of smaller degree acts.
+        let (cy, cx) = (&kext.classes[y as usize], &kext.classes[x as usize]);
+        let (y, x) = if (cx.t, cx.h) < (cy.t, cy.h) && cx.h >= 1 {
+            (x, y)
+        } else {
+            (y, x)
+        };
+        let c = &kext.classes[y as usize];
+        if c.h >= 1 && c.h <= max_s_beta && c.t <= max_t_beta {
+            rows.push((y, x, it.next().unwrap().to_string()));
+        }
+    }
     let mut by_beta: BTreeMap<(i32, i32), usize> = BTreeMap::new();
     for (y, _, _) in &rows {
         let c = &kext.classes[*y as usize];
         *by_beta.entry((c.h, c.t)).or_default() += 1;
     }
     eprintln!("rows by (s, t) of the factor that acts: {by_beta:?}");
-    let t1 = Instant::now();
-    let reached = std::sync::atomic::AtomicUsize::new(0);
-    let mut by_x: BTreeMap<u32, Vec<(u32, &String)>> = BTreeMap::new();
-    for (y, x, want) in &rows {
-        by_x.entry(*x).or_default().push((*y, want));
+    // The factors of the table's classes, as the cocycles of E_1 of their cocycles of K~.
+    let factor = |c: u32| -> Factor {
+        let c = &kext.classes[c as usize];
+        let rep: FxHashSet<u32> = c.rep.iter().copied().collect();
+        let e = e1_cocycle(c.h, c.t, &|g| rep.contains(&g));
+        (Arc::new(on_e1(&e)), (c.h, c.t, c.w))
+    };
+    let mut by_x: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    for (id, (y, x, _)) in rows.iter().enumerate() {
+        by_x.entry(*x).or_default().push((id, *y));
     }
-    let results: Vec<(bool, bool)> = (by_x.iter().collect::<Vec<_>>())
-        .into_maybe_par_iter()
-        .flat_map_iter(|(&x, ys)| {
-            let cx = &kext.classes[x as usize];
-            let rep_kx: FxHashSet<u32> = cx.rep.iter().copied().collect();
-            let ux = e1_only.then(|| on_e1(&e1_cocycle(cx.h, cx.t, &|g| rep_kx.contains(&g))));
-            let rep_x = |z: u32| match &ux {
-                Some(u) => value_of(u, z),
-                None => rep_kx.contains(&z),
-            };
-            // G(z): the chain map of x lifted to the level of z, on z, memoized; it does not
-            // depend on the factor that acts.
-            let memo: std::cell::RefCell<FxHashMap<u32, Vec<motivic_products::Cell>>> =
-                Default::default();
-            fn g_of(
-                k: &Ktilde,
-                rep_x: &dyn Fn(u32) -> bool,
-                (sx, tx): (i32, i32),
-                memo: &mut FxHashMap<u32, Vec<motivic_products::Cell>>,
-                z: u32,
-            ) -> Vec<motivic_products::Cell> {
-                let deg = &k.lift.deg;
-                let (lz, dz) = (k.level[z as usize], deg[z as usize]);
-                if lz == sx {
-                    return if dz == tx && rep_x(z) {
-                        vec![(k.unit, 0)]
-                    } else {
-                        Vec::new()
-                    };
+    let groups: Vec<(Factor, Vec<(usize, Factor)>)> = (by_x.into_iter())
+        .map(|(x, ys)| {
+            (
+                factor(x),
+                ys.into_iter().map(|(id, y)| (id, factor(y))).collect(),
+            )
+        })
+        .collect();
+    let got = products(groups);
+    // The table's product as a cocycle of K~, then on E_1.
+    let results: Vec<(bool, bool)> = (got.into_maybe_par_iter())
+        .map(|(id, a)| {
+            let (y, x, want) = &rows[id];
+            let w = kext.classes[*y as usize].w + kext.classes[*x as usize].w;
+            let (s, t) = (
+                kext.classes[*y as usize].h + kext.classes[*x as usize].h,
+                kext.classes[*y as usize].t + kext.classes[*x as usize].t,
+            );
+            let mut zc: Vec<u32> = Vec::new();
+            if want != "0" {
+                for term in want.split(',') {
+                    let c: u32 = term.split(':').next().unwrap().parse().unwrap();
+                    zc.extend(&kext.classes[c as usize].rep);
                 }
-                if let Some(v) = memo.get(&z) {
-                    return v.clone();
-                }
-                let mut sum: Vec<motivic_products::Cell> = Vec::new();
-                for (z2, c) in k.apply_d(&[(z, 0)], dz) {
-                    let cd = dz - deg[z2 as usize];
-                    let left = k.level[z2 as usize] - sx;
-                    // Each step lowers the degree by at least one.
-                    if cd < 1 || deg[z2 as usize] - tx < left {
-                        continue;
-                    }
-                    let below = g_of(k, rep_x, (sx, tx), memo, z2);
-                    let db = deg[z2 as usize] - tx;
-                    for &(u, b) in &below {
-                        let bu = db - deg[u as usize];
-                        sum.extend(k.ac.mul(cd, c, bu, b).iter().map(|&i| (u, i)));
-                    }
-                }
-                sum.sort_unstable();
-                let mut odd = Vec::new();
-                for run in sum.chunk_by(|a, b| a == b) {
-                    if run.len() % 2 == 1 {
-                        odd.push(run[0]);
-                    }
-                }
-                let v = k.homotopy(lz - sx, dz - tx, i32::MAX, &odd);
-                memo.insert(z, v.clone());
-                v
             }
-            let mut out = Vec::new();
-            for &(y, want) in ys {
-                let cy = &kext.classes[y as usize];
-                let (s, t, w) = (cy.h + cx.h, cy.t + cx.t, cy.w + cx.w);
-                let rep_kb: FxHashSet<u32> = cy.rep.iter().copied().collect();
-                let ub = e1_only.then(|| on_e1(&e1_cocycle(cy.h, cy.t, &|g| rep_kb.contains(&g))));
-                let rep_b = |c: u32| match &ub {
-                    Some(u) => value_of(u, c),
-                    None => rep_kb.contains(&c),
-                };
-                let value = |g: u32| -> bool {
-                    let v = g_of(k, &rep_x, (cx.h, cx.t), &mut memo.borrow_mut(), g);
-                    (v.iter())
-                        .filter(|&&(c, i)| i == 0 && deg[c as usize] == cy.t && rep_b(c))
-                        .count()
-                        % 2
-                        == 1
-                };
-                let got = e1_cocycle(s, t, &|g| {
-                    k.level[g as usize] == s && deg[g as usize] == t && value(g)
-                });
-
-                // The table's product as a cocycle of K~, then on E_1.
-                let mut zc: Vec<u32> = Vec::new();
-                if want != "0" {
-                    for term in want.split(',') {
-                        let c: u32 = term.split(':').next().unwrap().parse().unwrap();
-                        zc.extend(&kext.classes[c as usize].rep);
-                    }
-                }
-                zc.sort_unstable();
-                let zc: FxHashSet<u32> = (zc.chunk_by(|a, b| a == b))
-                    .filter(|r| r.len() % 2 == 1)
-                    .map(|r| r[0])
-                    .collect();
-                let wantc = e1_cocycle(s, t, &|g| zc.contains(&g));
-                let a = homology.classify(&got, w);
-                let b = homology.classify(&wantc, w);
-                out.push((a.is_some() && a == b, a.is_none()));
-            }
-            reached.fetch_add(memo.borrow().len(), std::sync::atomic::Ordering::Relaxed);
-            out
+            zc.sort_unstable();
+            let zc: FxHashSet<u32> = (zc.chunk_by(|a, b| a == b))
+                .filter(|r| r.len() % 2 == 1)
+                .map(|r| r[0])
+                .collect();
+            let wantc = e1_cocycle(s, t, &|g| zc.contains(&g));
+            let b = homology.classify(&wantc, w);
+            (a.is_some() && a == b, a.is_none())
         })
         .collect();
     let same = results.iter().filter(|r| r.0).count();
@@ -3434,6 +3488,187 @@ fn e1_products(k: &Ktilde, kext: &TauExt, max_n: i32, path: &str) -> anyhow::Res
         reached.into_inner(),
         t1.elapsed()
     );
+    Ok(())
+}
+
+/// The products of the classes of `homology` (of the page of stems through `max_n`) by its algebra
+/// generators over $\mathbb{F}_2[\tau]$, which it chooses: `products` gives the classes of $b x$
+/// for pairs $(b, x)$ of classes, $b$ the one that acts. A product of degree $T$ is decomposable
+/// exactly if it lies, modulo $\tau$, in the span of the products $g z$, $g$ a generator of degree
+/// at most $T / 2$; so the generators are chosen in the bands of degree $[1, 1], [2, 3], [4, 7],
+/// \dots$, each after the products of those before it. With `E1_RING=<out>`, writes the products
+/// to <out> as "generator class product" (each term class:power, 0 for none, ? if not read),
+/// the generators to <out>.generators and the classes "id h t w" to <out>.classes.
+fn e1_ring(
+    homology: &TauExt,
+    max_n: i32,
+    products: &dyn Fn(&[TauClass], &[(u32, u32)]) -> Vec<Option<Vec<(u32, u32)>>>,
+) -> anyhow::Result<()> {
+    let start = Instant::now();
+    let classes = &homology.classes;
+    let max_s = max_n + 2;
+    let order = |c: u32| {
+        let k = &classes[c as usize];
+        (k.t, k.h, c)
+    };
+    let stem = |c: u32| classes[c as usize].t - classes[c as usize].h;
+    let positive: Vec<u32> = (0..classes.len() as u32)
+        .filter(|&c| classes[c as usize].h >= 1 && stem(c) <= max_n)
+        .collect();
+    let max_t = positive
+        .iter()
+        .map(|&c| classes[c as usize].t)
+        .max()
+        .unwrap_or(0);
+    let mut is_generator = vec![false; classes.len()];
+    let mut generators: Vec<u32> = Vec::new();
+    let mut rows: Vec<(u32, u32, Option<Vec<(u32, u32)>>)> = Vec::new();
+    // The power-0 parts of the products of each (h, t, w), and whether one was not read.
+    let mut landing: FxHashMap<(i32, i32, i32), (Vec<Vec<u32>>, bool)> = FxHashMap::default();
+    let (mut lo, mut hi) = (1, 1);
+    let mut uncertain = 0usize;
+    while lo <= max_t {
+        // The generators of the band: the classes of each (h, t, w) off the span of the products.
+        let mut at: BTreeMap<(i32, i32, i32), Vec<u32>> = BTreeMap::new();
+        for &c in &positive {
+            let k = &classes[c as usize];
+            if (lo..=hi).contains(&k.t) && k.h <= max_s {
+                at.entry((k.h, k.t, k.w)).or_default().push(c);
+            }
+        }
+        let mut new = Vec::new();
+        for (key, cs) in at {
+            let (vectors, unread) = landing.remove(&key).unwrap_or_default();
+            if unread {
+                uncertain += 1;
+            }
+            // Reduced with pivots their largest classes; the classes not pivots are generators.
+            let mut pivots: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            for mut v in vectors {
+                v.sort_unstable();
+                while let Some(&top) = v.last() {
+                    match pivots.get(&top) {
+                        Some(p) => v = ext::motivic_sphere::xor_sorted(&v, p),
+                        None => break,
+                    }
+                }
+                if let Some(&top) = v.last() {
+                    pivots.insert(top, v);
+                }
+            }
+            new.extend(cs.into_iter().filter(|c| !pivots.contains_key(c)));
+        }
+        for &g in &new {
+            is_generator[g as usize] = true;
+        }
+        generators.extend(&new);
+        // The products of the new generators by every class, the smaller acting.
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        let mut rows_of: Vec<(u32, u32)> = Vec::new();
+        for &g in &new {
+            for &x in &positive {
+                // The product with an earlier generator was taken with that one.
+                if is_generator[x as usize] && order(x) < order(g) {
+                    continue;
+                }
+                let (cg, cx) = (&classes[g as usize], &classes[x as usize]);
+                if stem(g) + stem(x) > max_n || cg.h + cx.h > max_s {
+                    continue;
+                }
+                rows_of.push((g, x));
+                pairs.push(if order(x) < order(g) { (x, g) } else { (g, x) });
+            }
+        }
+        let t = Instant::now();
+        let got = products(classes, &pairs);
+        for ((g, x), v) in rows_of.into_iter().zip(got) {
+            let (cg, cx) = (&classes[g as usize], &classes[x as usize]);
+            let key = (cg.h + cx.h, cg.t + cx.t, cg.w + cx.w);
+            let slot = landing.entry(key).or_default();
+            match &v {
+                Some(terms) => slot
+                    .0
+                    .push(terms.iter().filter(|t| t.1 == 0).map(|t| t.0).collect()),
+                None => slot.1 = true,
+            }
+            rows.push((g, x, v));
+        }
+        eprintln!(
+            "band [{lo}, {hi}]: {} generators, {} products, {:.1?}",
+            new.len(),
+            pairs.len(),
+            t.elapsed()
+        );
+        (lo, hi) = (hi + 1, 2 * hi + 1);
+    }
+    let unread = rows.iter().filter(|r| r.2.is_none()).count();
+    eprintln!(
+        "E1 ring: {} classes, {} generators, {} products ({unread} not read), {uncertain} \
+         bidegrees with a product not read, {:.1?}",
+        positive.len(),
+        generators.len(),
+        rows.len(),
+        start.elapsed()
+    );
+    let mut by_stem: BTreeMap<i32, usize> = BTreeMap::new();
+    for &g in &generators {
+        *by_stem.entry(stem(g)).or_default() += 1;
+    }
+    eprintln!("generators by stem: {by_stem:?}");
+    if let Ok(out) = std::env::var("E1_RING") {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+        for (g, x, v) in &rows {
+            let p = match v {
+                None => "?".to_string(),
+                Some(t) if t.is_empty() => "0".to_string(),
+                Some(t) => (t.iter().map(|(c, p)| format!("{c}:{p}")))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            };
+            writeln!(f, "{g} {x} {p}")?;
+        }
+        let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out}.generators"))?);
+        for g in &generators {
+            writeln!(f, "{g}")?;
+        }
+        let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{out}.classes"))?);
+        for (i, c) in classes.iter().enumerate() {
+            writeln!(f, "{i} {} {} {}", c.h, c.t, c.w)?;
+        }
+    }
+    // E1_RING_CHECK=<table>: the generators of each (h, t, w) against those of <table>.generators
+    // (with <table>.classes, "id h stem w"), on the stems through `max_n` less two, which both
+    // take.
+    if let Ok(table) = std::env::var("E1_RING_CHECK") {
+        let text = std::fs::read_to_string(format!("{table}.classes"))?;
+        let degree: FxHashMap<u32, (i32, i32, i32)> = (text.lines())
+            .map(|l| {
+                let v: Vec<i32> = l.split(' ').take(4).map(|x| x.parse().unwrap()).collect();
+                (v[0] as u32, (v[1], v[1] + v[2], v[3]))
+            })
+            .collect();
+        let mut count: BTreeMap<(i32, i32, i32), (usize, usize)> = BTreeMap::new();
+        for l in std::fs::read_to_string(format!("{table}.generators"))?.lines() {
+            let d = degree[&l.parse::<u32>()?];
+            if d.1 - d.0 <= max_n - 2 {
+                count.entry(d).or_default().0 += 1;
+            }
+        }
+        for &g in &generators {
+            let c = &classes[g as usize];
+            if stem(g) <= max_n - 2 {
+                count.entry((c.h, c.t, c.w)).or_default().1 += 1;
+            }
+        }
+        let differ: Vec<_> = count.iter().filter(|(_, c)| c.0 != c.1).collect();
+        eprintln!(
+            "generators against the table: {} bidegrees, {} differ: {:?}",
+            count.len(),
+            differ.len(),
+            &differ[..differ.len().min(20)]
+        );
+    }
     Ok(())
 }
 
