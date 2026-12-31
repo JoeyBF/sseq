@@ -3321,6 +3321,16 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
         s_memo.insert((e, d), Arc::clone(&v));
         v
     };
+    // D on a cell, kept: the chain maps of every (h, t) read it.
+    let d_memo: DashMap<u32, Arc<Vec<motivic_products::Cell>>> = DashMap::new();
+    let d_of = |z: u32| -> Arc<Vec<motivic_products::Cell>> {
+        if let Some(v) = d_memo.get(&z) {
+            return Arc::clone(&v);
+        }
+        let v = Arc::new(k.apply_d(&[(z, 0)], deg[z as usize]));
+        d_memo.insert(z, Arc::clone(&v));
+        v
+    };
     // The classes of b x for each row (b, x) of indices into `factors`: b of the chain map of x
     // lifted to the filtration of b, read on the cells of the chains of E_1 only. The chain maps
     // of the classes x of one (h, t) are lifted together, each term carrying its coefficients for
@@ -3359,6 +3369,7 @@ fn e1_products(k: &Ktilde, table: Option<(&TauExt, &str)>, max_n: i32) -> anyhow
                     words,
                     bottom: &bottom,
                     s_of: &s_of,
+                    d_of: &d_of,
                     memo: FxHashMap::default(),
                 };
                 rows.sort_unstable_by_key(|r| r.1);
@@ -3520,6 +3531,8 @@ struct BatchLift<'c> {
     bottom: &'c dyn Fn(u32) -> Bits,
     /// The contracting homotopy on one term of a degree.
     s_of: &'c dyn Fn(motivic_products::Cell, i32) -> Arc<Vec<motivic_products::Cell>>,
+    /// $D$ on a cell.
+    d_of: &'c dyn Fn(u32) -> Arc<Vec<motivic_products::Cell>>,
     /// $G$ on the cells lifted.
     memo: FxHashMap<u32, Arc<Vec<(motivic_products::Cell, Bits)>>>,
 }
@@ -3545,7 +3558,7 @@ impl BatchLift<'_> {
             return Arc::clone(v);
         }
         let mut sum: FxHashMap<motivic_products::Cell, Bits> = FxHashMap::default();
-        for (z2, c) in k.apply_d(&[(z, 0)], dz) {
+        for &(z2, c) in (self.d_of)(z).iter() {
             let cd = dz - deg[z2 as usize];
             let left = k.level[z2 as usize] - sx;
             // Each step lowers the degree by at least one.
