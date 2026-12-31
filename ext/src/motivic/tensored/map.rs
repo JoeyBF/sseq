@@ -161,6 +161,8 @@ pub struct Chosen {
     /// The maps solved for at this power, and those with no $\Phi_p$ for the $\theta_p$ chosen.
     pub solved: usize,
     pub failed: Vec<usize>,
+    /// The maps obstructed and left out of the constraints, the system having no solution with them.
+    pub dropped: Vec<usize>,
 }
 
 /// Chooses each $\theta_p$, $p$ at most `max_p`, so that the maps extend through stem `max_n`, and
@@ -208,6 +210,7 @@ pub fn choose_thetas<B: Backbone + Sync>(
             (0..active.len()).filter(|&j| !base[j].is_zero()).collect();
         let mut changes: FxHashMap<usize, Vec<FpVector>> = FxHashMap::default();
         let mut toggled = Vec::new();
+        let mut dropped = Vec::new();
         while classes > 0 && !constrained.is_empty() {
             let new: Vec<usize> = (constrained.iter().copied())
                 .filter(|j| !changes.contains_key(j))
@@ -240,10 +243,12 @@ pub fn choose_thetas<B: Backbone + Sync>(
                 cochain::solve((classes, offset), &entries, want).cochain
             };
             let mut kept: Vec<usize> = Vec::new();
+            dropped.clear();
             for &j in &constrained {
                 kept.push(j);
                 if solve(&kept).is_none() {
                     kept.pop();
+                    dropped.push(active[j]);
                 }
             }
             let c = solve(&kept).expect("the constraints kept are solvable");
@@ -278,6 +283,7 @@ pub fn choose_thetas<B: Backbone + Sync>(
             toggled,
             solved: active.len(),
             failed,
+            dropped,
         });
     }
     out
