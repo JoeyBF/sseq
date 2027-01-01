@@ -493,6 +493,11 @@ fn main() -> anyhow::Result<()> {
                         &options, &complex, &homology, &products, &chosen, &elements, &mut table,
                     )?;
                     table.finish(&options)?;
+                    // HPL_LEIBNIZ=1: whether the transferred differential is a derivation of the
+                    // product of E_1
+                    if std::env::var_os("HPL_LEIBNIZ").is_some() {
+                        leibniz_check(&options, &elements, &complex, &products);
+                    }
                     eprintln!(
                         "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
                         factors.len(),
@@ -3204,6 +3209,152 @@ fn bockstein_products(
 /// reduction is injective on $\mathrm{Ext}/\tau$, so it gives $g y$ modulo $\tau$-multiples, and
 /// $g y$ itself where the target has none. Classes whose order is not decided are left out.
 ///
+/// Whether $\delta = \sum_e \tau^e \delta_e$ of the transferred complex is a derivation of the
+/// product of $E_1$: $\delta(x y) = \delta(x) y + x \delta(y)$ at each power of $\tau$ through which
+/// every differential involved is known, for every element $x$ of positive filtration and stem at
+/// most half the range and every $y$ whose product with it is in the range. Prints the pairs that
+/// agree, those that differ by the power of their first difference, and those with a product out of
+/// the range of `mul`.
+fn leibniz_check(
+    options: &Options,
+    elements: &Elements,
+    complex: &PartialComplex,
+    mul: &impl Products,
+) {
+    use maybe_rayon::prelude::*;
+    let (max_n, max_s) = (options.max_n, options.max_n + 2);
+    let stem = |(a, u, _, _): Element| 2 * u - a;
+    let filtration = |(a, _, _, k): Element| a + k;
+    let n = elements.len() as u32;
+    // HPL_LEIBNIZ=control leaves out delta(x) y, which the check must then catch
+    let control = std::env::var("HPL_LEIBNIZ").is_ok_and(|v| v == "control");
+    // HPL_LEIBNIZ=dump prints every pair that differs
+    let dump = std::env::var("HPL_LEIBNIZ").is_ok_and(|v| v == "dump");
+    let times = |x: u32, y: u32| -> Option<Vec<u32>> {
+        let (ex, ey) = (elements.get(x), elements.get(y));
+        if stem(ex) + stem(ey) > max_n || filtration(ex) + filtration(ey) > max_s {
+            return None;
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mul.times(x, &[y]))).ok()
+    };
+    let xs: Vec<u32> = (0..n)
+        .filter(|&x| {
+            let e = elements.get(x);
+            filtration(e) >= 1 && 2 * stem(e) <= max_n
+        })
+        .collect();
+    let start = Instant::now();
+    #[allow(clippy::type_complexity)]
+    let results: Vec<(
+        usize,
+        usize,
+        usize,
+        BTreeMap<u32, usize>,
+        Vec<(u32, u32, u32)>,
+    )> = xs
+        .into_maybe_par_iter()
+        .map(|x| {
+            let (mut agree, mut out, mut trivial) = (0, 0, 0);
+            let mut differ: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut examples = Vec::new();
+            let ex = elements.get(x);
+            for y in 0..n {
+                let ey = elements.get(y);
+                if stem(ex) + stem(ey) > max_n || filtration(ex) + filtration(ey) + 1 > max_s {
+                    continue;
+                }
+                let Some(xy) = times(x, y) else {
+                    out += 1;
+                    continue;
+                };
+                let mut known = complex.known[x as usize].min(complex.known[y as usize]);
+                let mut lhs: BTreeMap<(u32, u32), bool> = BTreeMap::new();
+                let toggle = |m: &mut BTreeMap<(u32, u32), bool>, k: (u32, u32)| {
+                    let v = m.entry(k).or_insert(false);
+                    *v = !*v;
+                };
+                for &z in &xy {
+                    known = known.min(complex.known[z as usize]);
+                    for &(w, e) in &complex.columns[z as usize] {
+                        toggle(&mut lhs, (w, e));
+                    }
+                }
+                let mut rhs: BTreeMap<(u32, u32), bool> = BTreeMap::new();
+                let mut missing = false;
+                for &(x2, e) in complex.columns[x as usize].iter().filter(|_| !control) {
+                    match times(x2, y) {
+                        Some(v) => v.into_iter().for_each(|z| toggle(&mut rhs, (z, e))),
+                        None => missing = true,
+                    }
+                }
+                for &(y2, e) in &complex.columns[y as usize] {
+                    match times(x, y2) {
+                        Some(v) => v.into_iter().for_each(|z| toggle(&mut rhs, (z, e))),
+                        None => missing = true,
+                    }
+                }
+                if missing {
+                    out += 1;
+                    continue;
+                }
+                let odd = |m: BTreeMap<(u32, u32), bool>| -> BTreeMap<(u32, u32), bool> {
+                    m.into_iter()
+                        .filter(|&((_, e), v)| v && e <= known)
+                        .collect()
+                };
+                let (lhs, rhs) = (odd(lhs), odd(rhs));
+                if lhs.is_empty() && rhs.is_empty() {
+                    trivial += 1;
+                } else if lhs == rhs {
+                    agree += 1;
+                } else {
+                    let first = (lhs.keys().chain(rhs.keys()))
+                        .filter(|k| lhs.contains_key(k) != rhs.contains_key(k))
+                        .map(|k| k.1)
+                        .min()
+                        .unwrap();
+                    *differ.entry(first).or_default() += 1;
+                    if examples.len() < 3 {
+                        examples.push((x, y, first));
+                    }
+                    if dump {
+                        let only = |a: &BTreeMap<(u32, u32), bool>, b: &BTreeMap<(u32, u32), bool>| {
+                            a.keys().filter(|k| !b.contains_key(k)).copied().collect::<Vec<_>>()
+                        };
+                        eprintln!(
+                            "LZ x {x} {ex:?} y {y} {ey:?} known {known} lhs-only {:?} rhs-only {:?}",
+                            only(&lhs, &rhs),
+                            only(&rhs, &lhs)
+                        );
+                    }
+                }
+            }
+            (agree, trivial, out, differ, examples)
+        })
+        .collect();
+    let (mut agree, mut trivial, mut out) = (0, 0, 0);
+    let mut differ: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut examples = Vec::new();
+    for (a, t, o, d, ex) in results {
+        (agree, trivial, out) = (agree + a, trivial + t, out + o);
+        d.into_iter()
+            .for_each(|(e, c)| *differ.entry(e).or_default() += c);
+        examples.extend(ex);
+    }
+    eprintln!(
+        "Leibniz: {agree} pairs agree, {trivial} with both sides zero, differing by first power \
+         {differ:?}, {out} with a product out of range, {:.1?}",
+        start.elapsed()
+    );
+    for (x, y, e) in examples.iter().take(12) {
+        eprintln!(
+            "  differs at tau^{e}: x {x} {:?}, y {y} {:?}",
+            elements.get(*x),
+            elements.get(*y)
+        );
+    }
+}
+
 /// Writes `free_products.csv` as `factor,class,exact,product`: the factor and the class by
 /// number, whether the target has no $\tau$-multiples, and the classes of $g y$ modulo
 /// $\tau$-multiples, written as in [`ProductTable`] (all of power 0); products that vanish are not
