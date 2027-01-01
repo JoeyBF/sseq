@@ -498,6 +498,11 @@ fn main() -> anyhow::Result<()> {
                     if std::env::var_os("HPL_LEIBNIZ").is_some() {
                         leibniz_check(&options, &elements, &complex, &products);
                     }
+                    // HPL_PLAIN_RING_OUT=<file>: the class of the product of the cocycles of
+                    // g and x in E_1, for g of level at most one as in HPL_MAP_RING_OUT
+                    if let Ok(path) = std::env::var("HPL_PLAIN_RING_OUT") {
+                        plain_ring(&options, &elements, &homology, &products, &path)?;
+                    }
                     eprintln!(
                         "{} factors by Lin's ring: {:.1?}, rss {:.1} GB",
                         factors.len(),
@@ -3209,6 +3214,59 @@ fn bockstein_products(
 /// reduction is injective on $\mathrm{Ext}/\tau$, so it gives $g y$ modulo $\tau$-multiples, and
 /// $g y$ itself where the target has none. Classes whose order is not decided are left out.
 ///
+/// Writes to `path` the class of $r(g) r(x)$, the product in $E_1$ of the cocycles of the classes
+/// $g$ and $x$, for $g$ of level at most one and stem at most half the range and every $x$ with the
+/// product in range, as `g x class` with the class as [`TauExt::classify`] gives it: `None` where the
+/// product is not a cocycle.
+fn plain_ring(
+    options: &Options,
+    elements: &Elements,
+    homology: &TauExt,
+    mul: &impl Products,
+    path: &str,
+) -> anyhow::Result<()> {
+    use maybe_rayon::prelude::*;
+    let classes = &homology.classes;
+    let stem = |c: &TauClass| c.t - c.h;
+    let gs: Vec<usize> = (0..classes.len())
+        .filter(|&i| {
+            let c = &classes[i];
+            c.h >= 1 && c.t - 2 * c.w <= 1 && 2 * stem(c) <= options.max_n && !c.rep.is_empty()
+        })
+        .collect();
+    let start = Instant::now();
+    let lines: Vec<String> = gs
+        .into_maybe_par_iter()
+        .flat_map(|gi| {
+            let g = &classes[gi];
+            let mut out = Vec::new();
+            for (xi, x) in classes.iter().enumerate() {
+                if x.rep.is_empty()
+                    || stem(g) + stem(x) > options.max_n
+                    || g.h + x.h > options.max_n + 2
+                {
+                    continue;
+                }
+                let product = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    odd(g.rep.iter().flat_map(|&a| mul.times(a, &x.rep)).collect())
+                }));
+                let Ok(v) = product else { continue };
+                out.push(format!("{gi} {xi} {:?}", homology.classify(&v, g.w + x.w)));
+            }
+            out
+        })
+        .collect();
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    let none = lines.iter().filter(|l| l.ends_with("None")).count();
+    eprintln!(
+        "{} plain products written, {none} not cocycles, {:.1?}",
+        lines.len(),
+        start.elapsed()
+    );
+    let _ = elements;
+    Ok(())
+}
+
 /// Whether $\delta = \sum_e \tau^e \delta_e$ of the transferred complex is a derivation of the
 /// product of $E_1$: $\delta(x y) = \delta(x) y + x \delta(y)$ at each power of $\tau$ through which
 /// every differential involved is known, for every element $x$ of positive filtration and stem at
@@ -3322,9 +3380,11 @@ fn leibniz_check(
                             a.keys().filter(|k| !b.contains_key(k)).copied().collect::<Vec<_>>()
                         };
                         eprintln!(
-                            "LZ x {x} {ex:?} y {y} {ey:?} known {known} lhs-only {:?} rhs-only {:?}",
+                            "LZ x {x} {ex:?} y {y} {ey:?} known {known} lhs-only {:?} rhs-only {:?} dx {:?} dy {:?}",
                             only(&lhs, &rhs),
-                            only(&rhs, &lhs)
+                            only(&rhs, &lhs),
+                            complex.columns[x as usize],
+                            complex.columns[y as usize]
                         );
                     }
                 }
