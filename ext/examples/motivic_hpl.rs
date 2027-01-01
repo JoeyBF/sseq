@@ -795,6 +795,27 @@ fn map_ring_check(
         }
     }
     eprintln!("g h_j = h_j g: {same} agree, {differ} differ, {unread} not reached");
+    // HPL_REPS_OUT=<file>: the cocycle of every class, by cell.
+    if let Ok(path) = std::env::var("HPL_REPS_OUT") {
+        let lines: Vec<String> = (classes.iter().enumerate())
+            .map(|(i, c)| format!("{i} {:?}", c.rep))
+            .collect();
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+    }
+    // HPL_MAP_RING_OUT=<file>: the class of g x for every class g with a map and every class x.
+    if let Ok(path) = std::env::var("HPL_MAP_RING_OUT") {
+        let lines: Vec<String> = (maps.iter())
+            .flat_map(|(c, cols)| {
+                (0..classes.len()).filter_map(move |x| {
+                    let (g, y) = (&classes[*c], &classes[x]);
+                    let v = apply(cols, &y.rep)?;
+                    Some(format!("{c} {x} {:?}", homology.classify(&v, g.w + y.w)))
+                })
+            })
+            .collect();
+        std::fs::write(&path, lines.join("\n") + "\n")?;
+        eprintln!("{} products by the maps written", lines.len());
+    }
     // g g' = g' g.
     let (mut same, mut differ, mut unread) = (0usize, 0usize, 0usize);
     for (i, (c, cols)) in maps.iter().enumerate() {
