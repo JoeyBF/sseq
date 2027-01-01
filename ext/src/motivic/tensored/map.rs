@@ -88,6 +88,17 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
             .map_or(Ok(()), Err)
     }
 
+    /// [`Self::prepare`] through the degree a map read on cells of degree at most `top` needs:
+    /// $\Phi_p$ raises the degree by $2p$, and the obstruction to each $\Phi_p$ reads the earlier
+    /// ones in the degrees it is solved in, so every power is solved through that of the last.
+    ///
+    /// # Errors
+    ///
+    /// If there is no solution.
+    pub fn prepare_through_degree(&self, top: i32) -> Result<(), NoSolution> {
+        self.prepare(top + 2 * self.max_p as i32)
+    }
+
     /// [`Self::prepare_through_stem`], adding to $\Phi_p$ the class $i$ if `choose(p, i)`: how
     /// many classes there are for each $p$ solved, and the failure if one has no solution.
     pub fn prepare_through_stem_with(
@@ -97,10 +108,9 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
     ) -> (Vec<(u32, usize)>, Option<NoSolution>) {
         let mut counts = Vec::new();
         for p in u32::from(self.order == 0)..=self.max_p {
-            let a = self.shift.0 + 2 * p as i32;
             match self
                 .lift()
-                .find_start(p, 2 * ((max_n + a + 1) / 2), |i| choose(p, i))
+                .find_start(p, self.through(p, max_n), |i| choose(p, i))
             {
                 Ok(found) => counts.push((p, found.classes)),
                 Err(e) => return (counts, Some(e)),
@@ -109,7 +119,8 @@ impl<'a, B: Backbone + Sync> CellMap<'a, B> {
         (counts, None)
     }
 
-    /// The degree through which $\Phi_p$ is solved for to be read through stem `max_n`.
+    /// The degree through which $\Phi_p$ is solved for to be read through stem `max_n`, as
+    /// [`Thetas`] solves its own.
     fn through(&self, p: u32, max_n: i32) -> i32 {
         2 * ((max_n + self.shift.0 + 2 * p as i32 + 1) / 2)
     }

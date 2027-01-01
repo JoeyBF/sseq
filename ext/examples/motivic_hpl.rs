@@ -416,12 +416,16 @@ fn main() -> anyhow::Result<()> {
                 // maps of the transferred complex; nothing after
                 // HPL_MAP_TRANSFER=<cap>: the products by h_1..h_4 again, through the chain maps
                 // of their cocycles over the classical algebra, against those of HPL_H_TRANSFER
-                // HPL_MAP_RING=<cap>: the products by every class of level at most one through
-                // the chain map of its cocycle, checked against h_1..h_4 and each other
+                // HPL_MAP_RING=<cap>: the products by every class of level at most one
+                // (HPL_MAP_LEVEL) through the chain map of its cocycle, checked against
+                // h_1..h_4 and each other; the maps are solved HPL_MAP_MARGIN stems past the
+                // range, theta HPL_THETA_MARGIN, which must be more
+                let map_margin: i32 =
+                    std::env::var("HPL_MAP_MARGIN").map_or(0, |v| v.parse().expect("a margin"));
                 if let Ok(cap) = std::env::var("HPL_MAP_RING") {
                     map_ring_check(
                         &options,
-                        (cap.parse()?, solved),
+                        (cap.parse()?, max_stem + map_margin),
                         (&elements, &complex, &homology),
                         &transfer,
                         &thetas,
@@ -682,9 +686,10 @@ fn apply(cols: &Columns, cocycle: &[u32]) -> Option<Vec<u32>> {
     Some(odd(out))
 }
 
-/// The products by every class $g$ of level at most one (whose cocycle is one of the tensored
-/// complex with no corrections from $\iota_\infty$) by [`Transfer::map_columns`] on the chain
-/// map of its cocycle ([`CellMap`]), checked as chain maps of the transferred complex, against
+/// The products by every class $g$ of level at most one, or `HPL_MAP_LEVEL` (whose cocycle is
+/// one of the tensored complex with no corrections from $\iota_\infty$), by
+/// [`Transfer::map_columns`] on the chain map of its cocycle ([`CellMap`]) solved through stem
+/// `max_n`, checked as chain maps of the transferred complex, against
 /// $h_1, \ldots, h_4$ ($g (h_j x) = h_j (g x)$ on every class $x$ both reach) and against each
 /// other ($g g' = g' g$).
 fn map_ring_check(
@@ -708,13 +713,20 @@ fn map_ring_check(
         let cols = transfer.h_columns(elements, j, cap, keep_for(1 << j, 2));
         h.push((cols.into_iter().collect(), 1 << (j - 1)));
     }
-    // The classes of level at most one, of stem at most half the range.
+    // HPL_MAP_LEVEL=<k>: the classes of level at most k (default one), of stem at most half the
+    // range.
+    let max_level: i32 = std::env::var("HPL_MAP_LEVEL").map_or(1, |v| v.parse().expect("a level"));
     let start = Instant::now();
+    // HPL_MAP_CLASSES=<i,j,...>: only these classes.
+    let only: Option<Vec<usize>> = std::env::var("HPL_MAP_CLASSES")
+        .ok()
+        .map(|v| v.split(',').map(|i| i.parse().expect("a class")).collect());
     let chosen: Vec<usize> = (0..classes.len())
+        .filter(|&i| only.as_ref().is_none_or(|o| o.contains(&i)))
         .filter(|&c| {
             let c = &classes[c];
             c.h >= 1
-                && c.t - 2 * c.w <= 1
+                && c.t - 2 * c.w <= max_level
                 && 2 * class_stem(c) <= options.max_n
                 && !c.rep.is_empty()
         })
@@ -735,32 +747,60 @@ fn map_ring_check(
         }
         let top = odd_cells.iter().map(|g| g.0).max().unwrap();
         let map = CellMap::new(thetas, odd_cells, max_s.min(top + 2 * cap as i32));
-        // The default solution; one with no solution is left unknown.
-        if let (counts, Some(e)) = map.prepare_through_stem_with(max_n, |_, _| false) {
-            eprintln!(
-                "  no chain map for {:?}: {e:?}, choices {counts:?}",
-                (cl.h, cl.t, cl.w)
-            );
-            continue;
-        }
         let k = cl.t - 2 * cl.w;
-        let cols: Columns = transfer
-            .map_columns(
+        // The default solution, one with no solution left unknown. One of level at least two
+        // need not extend up the resolution either, which the solve finds only as it reads the
+        // cells above: such a map is left unknown too.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Through the largest degree of a cell read; of level at most one, through stem
+            // max_n, which reads no further.
+            let prepared = if k <= 1 {
+                map.prepare_through_stem_with(max_n, |_, _| false)
+                    .1
+                    .map_or(Ok(()), Err)
+            } else {
+                let keep = keep_for(class_stem(cl), cl.h + 1);
+                let top = (0..elements.len() as u32)
+                    .filter(|&x| keep(elements.get(x)))
+                    .flat_map(|x| transfer.element_cells(elements, x))
+                    .map(|g| ext::koszul_lift::gen_degree(&g))
+                    .max()
+                    .unwrap_or(0);
+                map.prepare_through_degree(top)
+            };
+            if let Err(e) = prepared {
+                return Err(format!("{e:?}"));
+            }
+            Ok(transfer.map_columns(
                 elements,
                 map.lift(),
                 (cl.h, cl.t, k),
                 cap,
                 keep_for(class_stem(cl), cl.h + 1),
-            )
-            .into_iter()
-            .collect();
+            ))
+        }));
+        let read = match read {
+            Ok(Ok(read)) => read,
+            Ok(Err(e)) => {
+                eprintln!("  no chain map for {:?}: {e}", (cl.h, cl.t, cl.w));
+                continue;
+            }
+            Err(payload) => {
+                let why = (payload.downcast_ref::<String>().map(String::as_str))
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("?");
+                eprintln!("  no chain map for {:?}: {why}", (cl.h, cl.t, cl.w));
+                continue;
+            }
+        };
+        let cols: Columns = read.into_iter().collect();
         let (a, b, s) = chain_map_check(complex, &cols, cap);
         (checked, bad, skipped) = (checked + a, bad + b, skipped + s);
         maps.push((c, cols));
     }
     eprintln!(
-        "{} classes of level at most one: maps {:.1?}; chain map {checked} checked, {bad} bad, \
-         {skipped} not known",
+        "{} classes of level at most {max_level}: maps {:.1?}; chain map {checked} checked, \
+         {bad} bad, {skipped} not known",
         maps.len(),
         start.elapsed()
     );

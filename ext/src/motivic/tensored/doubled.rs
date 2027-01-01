@@ -632,7 +632,9 @@ impl<'l, B: Backbone + Sync> dyn DoubledLift<B> + 'l {
                 let start = start.unwrap_or_else(|| panic!("no start at tau^{p}"));
                 assert!(
                     gen_degree(&g) <= start.max_t,
-                    "no start on {g:?} at tau^{p}"
+                    "no start on {g:?} (degree {}) at tau^{p}, solved through degree {}",
+                    gen_degree(&g),
+                    start.max_t
                 );
                 start.values.get(&g).cloned().unwrap_or_default()
             }
