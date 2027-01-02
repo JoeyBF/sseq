@@ -649,6 +649,67 @@ where
 /// against less sharing of the action tables between generators of one $K$.
 const SAVE_CHUNKS: usize = 64;
 
+/// Prints how many of the generators with $K = 0$ of stem at most `max_n`, and how many of their
+/// terms of $D$, lie below the cells of the stems and filtrations `targets` lists: the generators
+/// on which $\Psi$ of a chain map is read to give it on those cells.
+fn cone_probe(lift: &LeanLift, plain: &[usize], targets: &str, max_n: i32) {
+    let level = |g: usize| lift.gens[g].0 + lift.gens[g].2.iter().map(|&e| e as i32).sum::<i32>();
+    let stem = |g: usize| lift.deg[g] - level(g);
+    let base: FxHashMap<(i32, (i32, u32)), usize> = (plain.iter())
+        .map(|&g| ((lift.gens[g].0, lift.gens[g].1), g))
+        .collect();
+    let base_of = |g: usize| base.get(&(lift.gens[g].0, lift.gens[g].1)).copied();
+    let want: FxHashSet<(i32, i32)> = (targets.lines())
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().map(|x| x.parse::<i32>().unwrap());
+            Some((it.next()?, it.next()?))
+        })
+        .collect();
+    let mut seen: FxHashSet<usize> = FxHashSet::default();
+    let mut stack: Vec<usize> = (0..lift.gens.len())
+        .filter(|&g| want.contains(&(stem(g), level(g))))
+        .filter_map(base_of)
+        .collect();
+    while let Some(z) = stack.pop() {
+        if stem(z) > max_n || !seen.insert(z) {
+            continue;
+        }
+        for dm in &lift.d[z] {
+            for &(g2, _, _) in dm {
+                if let Some(b) = base_of(g2 as usize) {
+                    stack.push(b);
+                }
+            }
+        }
+    }
+    let terms = |g: usize| lift.d[g].iter().map(Vec::len).sum::<usize>();
+    let all: Vec<usize> = plain
+        .iter()
+        .copied()
+        .filter(|&g| stem(g) <= max_n)
+        .collect();
+    let (ta, tc): (usize, usize) = (
+        all.iter().map(|&g| terms(g)).sum(),
+        seen.iter().map(|&g| terms(g)).sum(),
+    );
+    eprintln!(
+        "cone of {} stems and filtrations: {} of {} generators with K = 0 ({:.1}%), {tc} of {ta} \
+         terms of D ({:.1}%)",
+        want.len(),
+        seen.len(),
+        all.len(),
+        100.0 * seen.len() as f64 / all.len() as f64,
+        100.0 * tc as f64 / ta as f64
+    );
+    let mut by: BTreeMap<i32, (usize, usize)> = BTreeMap::new();
+    for &g in &all {
+        let e = by.entry(stem(g) / 10 * 10).or_default();
+        e.1 += 1;
+        e.0 += seen.contains(&g) as usize;
+    }
+    eprintln!("  by stem (in cone, all): {by:?}");
+}
+
 fn main() -> anyhow::Result<()> {
     ext::utils::init_logging()?;
     let args: Vec<String> = std::env::args().collect();
@@ -1310,6 +1371,12 @@ fn main() -> anyhow::Result<()> {
             d,
             d0: lean.d0.clone(),
         };
+        // CONE_PROBE=<file of `n s` lines>: the generators with K = 0 that a chain map must be
+        // known on to be read on the cells of those stems and filtrations, against all of them.
+        if let Ok(path) = std::env::var("CONE_PROBE") {
+            cone_probe(&base, &plain, &std::fs::read_to_string(path)?, max_n);
+            return Ok(());
+        }
         let gl = ext::motivic_twisted::GammaLinear::new(&base, &source, max_t);
         // E1_RING=<out>: the ring on the E_1 page of this D, with no delta or Ext of K~.
         if std::env::var("E1_RING").is_ok() {
