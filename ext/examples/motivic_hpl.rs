@@ -422,6 +422,12 @@ fn main() -> anyhow::Result<()> {
                 // range, theta HPL_THETA_MARGIN, which must be more
                 let map_margin: i32 =
                     std::env::var("HPL_MAP_MARGIN").map_or(0, |v| v.parse().expect("a margin"));
+                // HPL_H_RING_OUT=<file>: the class of h_j x for every j >= 1 and class x; nothing
+                // after
+                if let Ok(path) = std::env::var("HPL_H_RING_OUT") {
+                    h_ring_out(&options, (&elements, &homology), &transfer, &path)?;
+                    break;
+                }
                 if let Ok(cap) = std::env::var("HPL_MAP_RING") {
                     map_ring_check(
                         &options,
@@ -694,6 +700,47 @@ fn apply(cols: &Columns, cocycle: &[u32]) -> Option<Vec<u32>> {
         out.extend(cols.get(x)?.iter().map(|t| t.0));
     }
     Some(odd(out))
+}
+
+/// Writes to `path` the class of $h_j x$ for every $j \geq 1$ with $h_j$ in range and every class
+/// $x$ with the product in range, as `j x class` with the class as [`TauExt::classify`] gives it,
+/// by [`Transfer::h_columns`], which needs no chain map.
+fn h_ring_out(
+    options: &Options,
+    (elements, homology): (&Elements, &TauExt),
+    transfer: &Transfer<'_, SavedBackbone>,
+    path: &str,
+) -> anyhow::Result<()> {
+    let max_s = options.max_n + 2;
+    let stem = |(a, u, _, _): Element| 2 * u - a;
+    let filtration = |(a, _, _, k): Element| a + k;
+    let cap = (options.max_n + 2) as u32;
+    let start = Instant::now();
+    let mut lines = Vec::new();
+    for j in (1u32..).take_while(|&j| (1 << j) - 1 <= options.max_n) {
+        let keep = |x: Element| stem(x) + (1 << j) - 1 <= options.max_n && filtration(x) < max_s;
+        let cols: Columns = transfer
+            .h_columns(elements, j, cap, keep)
+            .into_iter()
+            .collect();
+        for (i, c) in homology.classes.iter().enumerate() {
+            if c.rep.is_empty() || c.t - c.h + (1 << j) - 1 > options.max_n || c.h + 1 > max_s {
+                continue;
+            }
+            let Some(v) = apply(&cols, &c.rep) else {
+                continue;
+            };
+            let w = c.w + (1 << (j - 1));
+            lines.push(format!("{j} {i} {:?}", homology.classify(&v, w)));
+        }
+    }
+    std::fs::write(path, lines.join("\n") + "\n")?;
+    eprintln!(
+        "{} products by h_j written, {:.1?}",
+        lines.len(),
+        start.elapsed()
+    );
+    Ok(())
 }
 
 /// The products by every class $g$ of level at most one, or `HPL_MAP_LEVEL` (whose cocycle is
